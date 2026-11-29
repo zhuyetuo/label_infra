@@ -80,17 +80,19 @@ const jobIdOfTag = (tag: string): number | null => {
   return m ? Number(m[1]) : null;
 };
 
-/** 把算法服务内部的 train<任务号> 对回平台「训练记录 #N」，两边编号不一致时同时注明避免找不到 */
+/** 把算法服务内部的 train<任务号> 对回平台「训练记录 #N」，并明确标注「服务端 / 端侧」，避免同名混淆 */
 const formatEvalVersion = (modelTag: string, mode: string, mvByJob?: Map<number, ModelVersion>): string => {
   const jobId = jobIdOfTag(`${modelTag}::${mode}`);
   const mv = jobId != null ? mvByJob?.get(jobId) : undefined;
   if (mv) {
-    const post = isSrvMode(mode)
+    const isSrv = isSrvMode(mode);
+    const side = isSrv ? "服务端" : "端侧";
+    const post = isSrv
       ? (INFER_MODE_LABEL[srvPostOf(mode)] ?? srvPostOf(mode))
       : modeLabelOf(mode);
     const mt = (mv.model_type ?? "").trim().toLowerCase();
     const arch = mt === "cnn" ? " [1D-CNN]" : mt === "xgb" ? " [XGB]" : mt === "rf" ? " [RF]" : mt ? ` [${mt.toUpperCase()}]` : "";
-    return `训练记录 #${mv.id}${arch}（train${mv.algo_job_id}）· ${post}`;
+    return `训练记录 #${mv.id}${arch} · ${side}（train${mv.algo_job_id}）· ${post}`;
   }
   return `${modelTag} · ${modeLabelOf(mode)}`;
 };

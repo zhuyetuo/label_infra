@@ -1536,6 +1536,16 @@ async def _run_eval(
         if test_set_id is not None and _eval_progress["produced"]:
             async with SessionLocal() as rdb:
                 await record_test_set_runs(rdb, test_set_id, list(_eval_progress["produced"]), user_id=user_id)
+        if test_set_id is not None and _eval_progress["done"] > 0:
+            # 有新跑或重跑的推理结果时，自动清掉该测试集的旧打分快照缓存，避免切模型命中过期分数
+            try:
+                from pathlib import Path
+                cache_dir = Path(settings.nas_root) / "_smart_label_eval_cache" / f"set_{test_set_id}"
+                if cache_dir.is_dir():
+                    for p in cache_dir.glob("*.json"):
+                        p.unlink(missing_ok=True)
+            except Exception as ce:  # noqa: BLE001
+                _logger.warning("清理测试集 #%s 旧打分缓存失败：%s", test_set_id, ce)
         _eval_progress["status"] = "done"
     except Exception as e:  # noqa: BLE001
         _logger.exception("评测跑批失败")
