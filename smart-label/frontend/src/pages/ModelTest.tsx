@@ -182,10 +182,12 @@ const describeModelArch = (
         const ramCmsisKb = fp?.accel?.ram?.total_without_post
           ? (Number(fp.accel.ram.total_without_post) + postB) / 1024
           : undefined;
+        const rawChip = String(fp?.chip?.name || "");
+        const use5515 = !rawChip || rawChip === "GR5513" || rawChip === "GR5515";
         edgeSpecs = {
-          chipName: fp?.chip?.name ? `${fp.chip.name} (Cortex-M4F @ 64MHz)` : "GR5513 (Cortex-M4F @ 64MHz)",
-          flashTotalKb: Number(fp?.chip?.flash_total || 524288) / 1024,
-          ramAvailKb: Number(fp?.chip?.ram_available || 114688) / 1024,
+          chipName: use5515 ? "GR5515 (Cortex-M4F @ 64MHz)" : `${rawChip} (Cortex-M4F @ 64MHz)`,
+          flashTotalKb: use5515 ? 1024 : Number(fp?.chip?.flash_total || 1048576) / 1024,
+          ramAvailKb: use5515 ? 240 : Number(fp?.chip?.ram_available || 245760) / 1024,
           flashModelKb,
           flashPlainKb,
           flashCmsisKb,
