@@ -1502,7 +1502,10 @@ async def _run_eval(
             for i in range(0, len(todo), chunk):
                 part = todo[i : i + chunk]
                 _eval_progress["current"] = f"{mode} · 补跑 {i + 1}~{i + len(part)} / {len(todo)}" if len(todo) < len(samples) else f"{mode} · {i + 1}~{i + len(part)} / {len(samples)}"
-                batch = [{"path": s.imu_csv_path, "sample_id": s.id} for s in part]
+                batch = [
+                    {"path": s.imu_csv_path, "sample_id": s.id, **({"device_hz": float(s.sample_hz)} if s.sample_hz and float(s.sample_hz) > 0 else {})}
+                    for s in part
+                ]
                 try:
                     results = await edge_client.dispatch_batch(batch, mode)
                 except (algo_client.AlgoServiceError, edge_client.EdgeServiceError) as e:
