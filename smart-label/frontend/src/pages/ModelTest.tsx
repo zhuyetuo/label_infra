@@ -1047,35 +1047,53 @@ const evalColumns = (groupTitle: string, showLabel = false, colorOf?: (k: string
     render: (v: string, row: EvalRow) => (
       <div style={{ lineHeight: 1.35 }}>
         <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={v}>{v}</div>
-        {(row.modelMeta || (row.confMin != null && row.confMin > 0) || (row.minDurSec != null && row.minDurSec > 0) || (row.mergeGapSec != null && row.mergeGapSec > 0)) && (
-          <div style={{ marginTop: 2, display: "flex", gap: 4, flexWrap: "wrap" }}>
-            {row.modelMeta && (
-              <Tag color={row.modelMeta.isDL ? "purple" : "green"} style={{ marginInlineEnd: 0, fontSize: 10, lineHeight: "16px", padding: "0 5px" }}>
-                {row.modelMeta.shortTag}
-              </Tag>
-            )}
-            {row.modelMeta?.extra && (
-              <Tag style={{ marginInlineEnd: 0, fontSize: 10, lineHeight: "16px", padding: "0 5px" }}>
-                {row.modelMeta.extra}
-              </Tag>
-            )}
-            {row.confMin != null && row.confMin > 0 && (
-              <Tag color="blue" style={{ marginInlineEnd: 0, fontSize: 10, lineHeight: "16px", padding: "0 5px" }}>
-                置信≥{Math.round(row.confMin * 100)}%
-              </Tag>
-            )}
-            {row.minDurSec != null && row.minDurSec > 0 && (
-              <Tag color="cyan" style={{ marginInlineEnd: 0, fontSize: 10, lineHeight: "16px", padding: "0 5px" }}>
-                时长≥{row.minDurSec}s
-              </Tag>
-            )}
-            {row.mergeGapSec != null && row.mergeGapSec > 0 && (
-              <Tag color="geekblue" style={{ marginInlineEnd: 0, fontSize: 10, lineHeight: "16px", padding: "0 5px" }}>
-                合并≤{row.mergeGapSec}s
-              </Tag>
-            )}
-          </div>
-        )}
+        {(() => {
+          const m = row.r?.mode ?? "";
+          const isSrv = isSrvMode(m);
+          const modeBadge = m
+            ? (isSrv
+                ? { text: `服务端 · ${INFER_MODE_LABEL[srvPostOf(m)] ?? srvPostOf(m)}`, color: "gold" as const }
+                : m === "board"
+                  ? { text: "端侧 · board", color: "magenta" as const }
+                  : { text: `端侧 · ${modeLabelOf(m)}`, color: "geekblue" as const })
+            : null;
+          const hasAny = !!(row.modelMeta || modeBadge || (row.confMin != null && row.confMin > 0) || (row.minDurSec != null && row.minDurSec > 0) || (row.mergeGapSec != null && row.mergeGapSec > 0));
+          if (!hasAny) return null;
+          return (
+            <div style={{ marginTop: 2, display: "flex", gap: 4, flexWrap: "wrap" }}>
+              {modeBadge && (
+                <Tag color={modeBadge.color} style={{ marginInlineEnd: 0, fontSize: 10, lineHeight: "16px", padding: "0 5px", fontWeight: 600 }}>
+                  {modeBadge.text}
+                </Tag>
+              )}
+              {row.modelMeta && (
+                <Tag color={row.modelMeta.isDL ? "purple" : "green"} style={{ marginInlineEnd: 0, fontSize: 10, lineHeight: "16px", padding: "0 5px" }}>
+                  {row.modelMeta.shortTag}
+                </Tag>
+              )}
+              {row.modelMeta?.extra && (
+                <Tag style={{ marginInlineEnd: 0, fontSize: 10, lineHeight: "16px", padding: "0 5px" }}>
+                  {row.modelMeta.extra}
+                </Tag>
+              )}
+              {row.confMin != null && row.confMin > 0 && (
+                <Tag color="blue" style={{ marginInlineEnd: 0, fontSize: 10, lineHeight: "16px", padding: "0 5px" }}>
+                  置信≥{Math.round(row.confMin * 100)}%
+                </Tag>
+              )}
+              {row.minDurSec != null && row.minDurSec > 0 && (
+                <Tag color="cyan" style={{ marginInlineEnd: 0, fontSize: 10, lineHeight: "16px", padding: "0 5px" }}>
+                  时长≥{row.minDurSec}s
+                </Tag>
+              )}
+              {row.mergeGapSec != null && row.mergeGapSec > 0 && (
+                <Tag color="geekblue" style={{ marginInlineEnd: 0, fontSize: 10, lineHeight: "16px", padding: "0 5px" }}>
+                  合并≤{row.mergeGapSec}s
+                </Tag>
+              )}
+            </div>
+          );
+        })()}
       </div>
     ),
   },
