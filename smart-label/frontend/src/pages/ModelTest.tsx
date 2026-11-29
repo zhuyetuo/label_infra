@@ -153,6 +153,7 @@ const describeModelArch = (
   }
 
   let extra: string | undefined;
+  let strideSec = 0.5;
   if (mv?.dataset_spec) {
     try {
       const sp = JSON.parse(mv.dataset_spec) as Record<string, unknown>;
@@ -162,6 +163,43 @@ const describeModelArch = (
       if (sp.hz != null && sp.hz !== "") parts.push(`${sp.hz}Hz`);
       if (sp.edge_size) parts.push("端侧轻量");
       if (parts.length) extra = parts.join(" · ");
+      if (Number(sp.stride_s) > 0) strideSec = Number(sp.stride_s);
+    } catch { /* ignore */ }
+  }
+
+  let edgeSpecs: ModelArchMeta["edgeSpecs"];
+  if (!isSrvMode(mode) && mv?.metrics) {
+    try {
+      const m = JSON.parse(mv.metrics) as Record<string, any>;
+      const ed = m?.edge;
+      const fp = ed?.footprint;
+      if (ed && (fp || ed.flash_bytes)) {
+        const flashModelKb = (Number(fp?.flash?.model || ed.flash_bytes || 0)) / 1024;
+        const flashPlainKb = (Number(fp?.flash?.total_without_golden || ed.flash_bytes || 0)) / 1024;
+        const flashCmsisKb = fp?.accel?.flash?.total_without_golden ? Number(fp.accel.flash.total_without_golden) / 1024 : undefined;
+        const ramPlainKb = (Number(fp?.ram?.total || ed.ram_bytes || 0)) / 1024;
+        const postB = Number(fp?.ram?.post_state ?? 4800);
+        const ramCmsisKb = fp?.accel?.ram?.total_without_post
+          ? (Number(fp.accel.ram.total_without_post) + postB) / 1024
+          : undefined;
+        edgeSpecs = {
+          chipName: fp?.chip?.name ? `${fp.chip.name} (Cortex-M4F @ 64MHz)` : "GR5513 (Cortex-M4F @ 64MHz)",
+          flashTotalKb: Number(fp?.chip?.flash_total || 524288) / 1024,
+          ramAvailKb: Number(fp?.chip?.ram_available || 114688) / 1024,
+          flashModelKb,
+          flashPlainKb,
+          flashCmsisKb,
+          ramPlainKb,
+          ramCmsisKb,
+          macsPerWindow: fp?.inference?.macs_per_window ? Number(fp.inference.macs_per_window) : undefined,
+          hostPlainUs: fp?.inference?.host_us_per_window ? Number(fp.inference.host_us_per_window) : undefined,
+          hostCmsisUs: fp?.accel?.host_us_per_window ? Number(fp.accel.host_us_per_window) : undefined,
+          strideSec,
+          agreeWithFloat: ed.agree_with_float != null ? Number(ed.agree_with_float) : undefined,
+          cmsisAgree: fp?.accel?.agree_with_plain != null ? Number(fp.accel.agree_with_plain) : undefined,
+          isBoardMode: mode === "board",
+        };
+      }
     } catch { /* ignore */ }
   }
 
@@ -171,6 +209,7 @@ const describeModelArch = (
     shortTag: `${paradigm} · ${archName}`,
     isDL,
     extra,
+    edgeSpecs,
   };
 };
 

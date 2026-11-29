@@ -3,6 +3,24 @@ import type { Coverage, TestItem, TestSet } from "@/api/modelTests";
 import type { Dog } from "@/api/dogs";
 import { analyzeIouAndEdge } from "@/utils/evalMetrics";
 
+export interface EdgeBoardSpecs {
+  chipName: string;
+  flashTotalKb: number;
+  ramAvailKb: number;
+  flashModelKb: number;
+  flashPlainKb: number;
+  flashCmsisKb?: number;
+  ramPlainKb: number;
+  ramCmsisKb?: number;
+  macsPerWindow?: number;
+  hostPlainUs?: number;
+  hostCmsisUs?: number;
+  strideSec: number;
+  agreeWithFloat?: number;
+  cmsisAgree?: number;
+  isBoardMode?: boolean;
+}
+
 export interface ModelArchMeta {
   /** 深度学习 / 机器学习 */
   paradigm: "深度学习" | "机器学习" | "未知架构";
@@ -13,6 +31,8 @@ export interface ModelArchMeta {
   isDL: boolean;
   /** 训练输入规格，如 6轴 · 20Hz · 端侧轻量 */
   extra?: string;
+  /** 端侧板端资源占用、推理时间与耗电预估（仅端侧模型有） */
+  edgeSpecs?: EdgeBoardSpecs;
 }
 
 export interface ReportEvalRow {
@@ -405,6 +425,64 @@ export function buildTestReportHtml(input: TestReportInput): string {
     const cls = m.isDL ? "pill-purple" : m.paradigm === "机器学习" ? "pill-green" : "pill-gray";
     const extraHtml = withExtra && m.extra ? ` <span class="pill pill-gray">${esc(m.extra)}</span>` : "";
     return `<span class="pill ${cls}">${esc(m.shortTag)}</span>${extraHtml}`;
+  };
+
+  const renderEdgeSpecsBlock = (sp?: EdgeBoardSpecs): string => {
+    if (!sp) return "";
+    const flashRem = Math.max(1, sp.flashTotalKb - 104);
+    const ramRem = Math.max(1, sp.ramAvailKb - 22);
+    const flashPct = ((sp.flashPlainKb / flashRem) * 100).toFixed(1);
+    const ramPct = ((sp.ramPlainKb / ramRem) * 100).toFixed(1);
+    const flashLine = sp.flashCmsisKb
+      ? `纯 C ${sp.flashPlainKb.toFixed(1)} KB（模型 ${sp.flashModelKb.toFixed(1)} KB）/ CMSIS-NN ${sp.flashCmsisKb.toFixed(1)} KB`
+      : `${sp.flashPlainKb.toFixed(1)} KB（模型 ${sp.flashModelKb.toFixed(1)} KB）`;
+    const ramLine = sp.ramCmsisKb
+      ? `纯 C ${sp.ramPlainKb.toFixed(1)} KB / CMSIS-NN ${sp.ramCmsisKb.toFixed(1)} KB（含后处理，权重驻留 Flash 不占 RAM）`
+      : `${sp.ramPlainKb.toFixed(1)} KB（含后处理，权重驻留 Flash 不占 RAM）`;
+
+    let timeLine = "静止/未佩戴（动作门拦截）< 0.2 ms/窗";
+    let powerLine = "含动作门休眠（约 70% 时间不跑模型）";
+    if (sp.macsPerWindow && sp.macsPerWindow > 0) {
+      const macM = (sp.macsPerWindow / 1e6).toFixed(2);
+      const strideMs = Math.max(100, sp.strideSec * 1000);
+      // GR5513 Cortex-M4F @ 64MHz：优化后纯 C 约 3.8~5.2 cycles/MAC；CMSIS-NN 约 1.5~2.3 cycles/MAC
+      const plainLo = Math.round((sp.macsPerWindow * 3.8) / 64000);
+      const plainHi = Math.round((sp.macsPerWindow * 5.2) / 64000);
+      const cmsisLo = Math.round((sp.macsPerWindow * 1.5) / 64000);
+      const cmsisHi = Math.round((sp.macsPerWindow * 2.3) / 64000);
+      const plainMid = (plainLo + plainHi) / 2;
+      const cmsisMid = (cmsisLo + cmsisHi) / 2;
+      const dutyPlain = Math.min(1, plainMid / strideMs);
+      const dutyCmsis = Math.min(1, cmsisMid / strideMs);
+      // Active ~4.5 mA @ 3.3V，日常约 30% 活动时间跑 CNN，70% 静止/睡眠由动作门直接短路
+      const maPlain = dutyPlain * 4.5 * 0.3;
+      const maCmsis = dutyCmsis * 4.5 * 0.3;
+      const mwPlain = maPlain * 3.3;
+      const mwCmsis = maCmsis * 3.3;
+      const realtimePlain = plainHi <= strideMs ? "✓ 实时" : "⚠ 建议开 CMSIS-NN";
+      timeLine = `每窗 ${macM}M MACs（步长 ${sp.strideSec}s）· 纯 C ~${plainLo}~${plainHi} ms（${realtimePlain}）/ CMSIS-NN ~${cmsisLo}~${cmsisHi} ms · 静止 <0.2 ms`;
+      powerLine = `全天 24h 推理增量：纯 C ~${maPlain.toFixed(2)} mA（${mwPlain.toFixed(1)} mW）/ CMSIS-NN ~${maCmsis.toFixed(2)} mA（${mwCmsis.toFixed(1)} mW）`;
+    }
+
+    const quantParts: string[] = [];
+    if (sp.agreeWithFloat != null) quantParts.push(`int8 与 float 一致率 ${(sp.agreeWithFloat * 100).toFixed(2)}%`);
+    if (sp.cmsisAgree != null) quantParts.push(`CMSIS-NN 判决一致率 ${(sp.cmsisAgree * 100).toFixed(1)}%`);
+    quantParts.push(`占剩余 Flash ${flashPct}% / 剩余 RAM ${ramPct}%`);
+
+    return `
+      <div style="margin-top:12px;padding-top:10px;border-top:1px dashed rgba(148,163,184,0.35)">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;gap:8px;flex-wrap:wrap">
+          <span style="font-size:13px;font-weight:700;color:var(--accent,#60a5fa)">端侧板端资源、推理耗时与耗电预估</span>
+          <span class="muted" style="font-size:11px">目标芯片：${esc(sp.chipName)} · arm-none-eabi-gcc -Os 实测体积</span>
+        </div>
+        <div class="meta-grid">
+          <div class="meta-item"><span class="meta-k">Flash 占用（不含自检）</span><span class="meta-v">${esc(flashLine)}</span></div>
+          <div class="meta-item"><span class="meta-k">RAM 占用（运行内存）</span><span class="meta-v">${esc(ramLine)}</span></div>
+          <div class="meta-item"><span class="meta-k">推理时间预估（64MHz）</span><span class="meta-v">${esc(timeLine)}</span></div>
+          <div class="meta-item"><span class="meta-k">耗电预估（含动作门）</span><span class="meta-v">${esc(powerLine)}</span></div>
+        </div>
+        <div class="muted" style="margin-top:6px;font-size:11px">量化与资源占比：${esc(quantParts.join(" · "))}（耗电按 Active 4.5mA @ 3.3V、全天 30% 活动期触发 CNN / 70% 静止期动作门拦截估算）</div>
+      </div>`;
   };
 
   // 多模型对比表
@@ -1110,6 +1188,7 @@ export function buildTestReportHtml(input: TestReportInput): string {
       <div class="meta-item"><span class="meta-k">数据场地</span><span class="meta-v">${esc(sitesTxt)}</span></div>
       <div class="meta-item"><span class="meta-k">测试人 / 创建人</span><span class="meta-v">${esc(reporter || testSet.creator_name || "-")} / ${esc(testSet.creator_name || "-")}</span></div>
     </div>
+    ${renderEdgeSpecsBlock(primary?.modelMeta?.edgeSpecs)}
     ${testSet.note ? `<div class="muted" style="margin-top:10px;padding-top:8px;border-top:1px solid #f1f5f9">测试说明：${esc(testSet.note)}</div>` : ""}
   </div>
 
