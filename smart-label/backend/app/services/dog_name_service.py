@@ -24,6 +24,7 @@
 
 from __future__ import annotations
 
+from datetime import date as _date
 import logging
 import re
 import time
@@ -39,10 +40,70 @@ from app.services import site_layout
 _logger = logging.getLogger("smart-label.dog")
 _IMU_RE = re.compile(r"_imu(\d+)$", re.IGNORECASE)
 
-_TTL_S = 300.0
+_TTL_S = 15.0
 _cache: dict[str, str] = {}
 _site_cache: dict[tuple[str, str], str] = {}
+_dated_rules: list[tuple[str, str | None, str | None, str, str | None]] = []
 _cache_at: float = 0.0
+
+
+def invalidate_dog_map_cache() -> None:
+    """狗档案变更后立刻失效本地缓存，确保全局改名即时生效。"""
+    global _cache_at
+    _cache_at = 0.0
+
+
+def _iso_date(v) -> str | None:
+    if v is None:
+        return None
+    if isinstance(v, _date):
+        return v.isoformat()
+    s = str(v).strip()
+    return s[:10] if len(s) >= 10 else None
+
+
+def _is_retired_today(row, today_iso: str) -> bool:
+    if len(row) < 6:
+        return False
+    end_d = _iso_date(row[5])
+    return bool(end_d and end_d < today_iso)
+
+
+def build_dated_rules(dog_rows) -> list[tuple[str, str | None, str | None, str, str | None]]:
+    """提取带佩戴起止日期的 (imu, start_iso, end_iso, name, site_key) 规则列表。"""
+    rules: list[tuple[str, str | None, str | None, str, str | None]] = []
+    for row in dog_rows:
+        if len(row) < 6:
+            continue
+        dog_code, name, imu = row[0], row[1], row[2]
+        site = site_layout.site_key_of_name(row[3])
+        start_d = _iso_date(row[4])
+        end_d = _iso_date(row[5])
+        name = (name or "").strip()
+        if not name or (start_d is None and end_d is None):
+            continue
+        for key in imu_keys_of_dog(imu, dog_code):
+            rules.append((key, start_d, end_d, name, site))
+    return rules
+
+
+def dated_dog_name_for_imu(imu: str, date_str: str | None, site: str | None = None) -> str | None:
+    """按日期查已缓存的换狗规则（如 2026-11-27 及以前 IMU15/16=久久，11-28 起=富贵）。"""
+    if not imu or not date_str or not _dated_rules:
+        return None
+    imu_u = str(imu).strip().upper()
+    d = str(date_str).strip()[:10]
+    for key, start_d, end_d, name, r_site in _dated_rules:
+        if key != imu_u:
+            continue
+        if site and r_site and r_site != site:
+            continue
+        if start_d and d < start_d:
+            continue
+        if end_d and d > end_d:
+            continue
+        return name
+    return None
 
 
 def imu_of(sample_code: str | None) -> str | None:
@@ -89,7 +150,10 @@ def merge_imu_map(remote: dict[str, str], dog_rows) -> dict[str, str]:
     """
     mapping = dict(remote)
     claimed: dict[str, tuple[str, str | None]] = {}
+    today_iso = _date.today().isoformat()
     for row in dog_rows:
+        if _is_retired_today(row, today_iso):
+            continue
         dog_code, name, imu = row[0], row[1], row[2]
         site = site_layout.site_key_of_name(row[3]) if len(row) > 3 else None
         name = (name or "").strip()
@@ -117,8 +181,9 @@ def merge_imu_map(remote: dict[str, str], dog_rows) -> dict[str, str]:
 def site_imu_map(dog_rows) -> dict[tuple[str, str], str]:
     """(场地键, "IMU9") → 狗名。场所没填 / 认不出的狗不进这张表（全局那张里有它）。"""
     out: dict[tuple[str, str], str] = {}
+    today_iso = _date.today().isoformat()
     for row in dog_rows:
-        if len(row) < 4:
+        if len(row) < 4 or _is_retired_today(row, today_iso):
             continue
         site = site_layout.site_key_of_name(row[3])
         name = (row[1] or "").strip()
@@ -134,7 +199,7 @@ class DogIndex:
     「IMU → 狗」的表——拼的那张不分场地，项圈搬到新狗场、新狗一建档，老狗场的
     历史数据就全显示成新狗的名字了（日常统计、皮肤跟踪都这么错过）。
 
-    rows: (dog_code, name, imu, site) 元组，就是 dogs 表查出来的样子。
+    rows: (dog_code, name, imu, site[, imu_start_date, imu_end_date]) 元组，就是 dogs 表查出来的样子。
     name(imu, site)：认得出场地就按 (场地, IMU) 查；认不出才退回全局那张
     （同一个 IMU 跨场地撞号时，在合作的场地那只优先）。
     """
@@ -143,10 +208,24 @@ class DogIndex:
         rows = list(rows)
         self.by_site = site_imu_map(rows)
         self.global_map = merge_imu_map({}, rows)
+        self.dated_rules = build_dated_rules(rows)
 
-    def name(self, imu: str | None, site: str | None = None) -> str | None:
+    def name(self, imu: str | None, site: str | None = None, date_str: str | None = None) -> str | None:
         if not imu:
             return None
+        if date_str and self.dated_rules:
+            imu_u = str(imu).strip().upper()
+            d = str(date_str).strip()[:10]
+            for key, start_d, end_d, nm, r_site in self.dated_rules:
+                if key != imu_u:
+                    continue
+                if site and r_site and r_site != site:
+                    continue
+                if start_d and d < start_d:
+                    continue
+                if end_d and d > end_d:
+                    continue
+                return nm
         if site and (site, imu) in self.by_site:
             return self.by_site[(site, imu)]
         return self.global_map.get(imu)
@@ -154,7 +233,9 @@ class DogIndex:
 
 async def dog_index(db) -> DogIndex:
     """当前狗档案的 DogIndex。调用方传自己的 session，不新开。"""
-    rows = (await db.execute(select(Dog.dog_code, Dog.name, Dog.imu, Dog.site))).all()
+    rows = (
+        await db.execute(select(Dog.dog_code, Dog.name, Dog.imu, Dog.site, Dog.imu_start_date, Dog.imu_end_date))
+    ).all()
     return DogIndex(rows)
 
 
@@ -165,7 +246,7 @@ async def site_imu_dog_map() -> dict[tuple[str, str], str]:
 
 
 async def imu_dog_map() -> dict[str, str]:
-    global _cache, _site_cache, _cache_at
+    global _cache, _site_cache, _dated_rules, _cache_at
     now = time.monotonic()
     if _cache and now - _cache_at < _TTL_S:
         return _cache
@@ -186,10 +267,13 @@ async def imu_dog_map() -> dict[str, str]:
 
     try:
         async with SessionLocal() as db:
-            rows = (await db.execute(select(Dog.dog_code, Dog.name, Dog.imu, Dog.site))).all()
+            rows = (
+                await db.execute(select(Dog.dog_code, Dog.name, Dog.imu, Dog.site, Dog.imu_start_date, Dog.imu_end_date))
+            ).all()
         # 撞号怎么处理见 merge_imu_map：同场地撞了告警，跨场地是正常的
         mapping = merge_imu_map(mapping, rows)
         _site_cache = site_imu_map(rows)
+        _dated_rules = build_dated_rules(rows)
     except Exception as e:  # noqa: BLE001 查库失败也不能把任务列表带崩
         _logger.warning("读本地狗档案失败，只用远端对照表：%s", e)
 

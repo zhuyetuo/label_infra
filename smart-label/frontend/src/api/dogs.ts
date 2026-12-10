@@ -7,16 +7,27 @@ export interface Dog {
   breed: string | null;
   /** 这只狗戴的哪个机位（IMU1…）；留空按 dog_code 推断 */
   imu: string | null;
+  /** 项圈佩戴起止日期（同设备换狗时用于按日期区分历史与新狗） */
+  imu_start_date?: string | null;
+  imu_end_date?: string | null;
   /** 别名，逗号分隔：NAS 照片目录名、拼音、小名 */
   aliases: string | null;
   /** 场所：影棚 / 狗场 */
   site: string | null;
+  /** 笼位/房间（如 1号笼 / 1号房） */
+  location?: string | null;
   /** 体型：大 / 中 / 小。不按体重自动分——同样 13kg，法斗是中型，小体金毛是大型幼犬 */
   size: string | null;
-  /** 当前皮肤状况：正常 / 轻度 / 中度 / 重度。人工判断，用来挑数据 */
+  /** 最新皮肤评估：S0 / S1 / S2 */
   skin_level: string | null;
-  /** 入档时的皮肤情况：建档时看到的样子，不随治疗变（skin_level 是现在的） */
+  skin_level_date?: string | null;
+  /** 自动同步自「皮肤评估」兽医看图最新评级 */
+  vet_skin_level?: string | null;
+  vet_skin_date?: string | null;
+  vet_skin_raters?: string[];
+  /** 入库皮肤评估：S0 / S1 / S2（建档当天基线，不随治疗变） */
   intake_skin_level: string | null;
+  intake_skin_date?: string | null;
   intake_skin_note: string | null;
   /** 出生日期。年龄不存数字存生日——存「3岁」第二年就错了 */
   birth_date: string | null;
@@ -41,6 +52,7 @@ export const createDog = (body: {
   imu?: string;
   aliases?: string;
   site?: string;
+  location?: string;
   size?: string;
   skin_level?: string;
   intake_skin_level?: string;
@@ -50,7 +62,30 @@ export const createDog = (body: {
 }) =>
   request.post<never, Dog>("/dogs", body);
 
-export const updateDog = (id: number, body: Partial<Pick<Dog, "name" | "breed" | "imu" | "aliases" | "site" | "size" | "skin_level" | "intake_skin_level" | "intake_skin_note" | "birth_date" | "remark">>) =>
+export const updateDog = (
+  id: number,
+  body: Partial<
+    Pick<
+      Dog,
+      | "name"
+      | "breed"
+      | "imu"
+      | "imu_start_date"
+      | "imu_end_date"
+      | "aliases"
+      | "site"
+      | "location"
+      | "size"
+      | "skin_level"
+      | "skin_level_date"
+      | "intake_skin_level"
+      | "intake_skin_date"
+      | "intake_skin_note"
+      | "birth_date"
+      | "remark"
+    >
+  >
+) =>
   request.patch<never, Dog>(`/dogs/${id}`, body);
 
 export const deleteDog = (id: number) => request.delete<never, null>(`/dogs/${id}`);
@@ -104,3 +139,81 @@ export const dogPhotoUrl = (dogId: number, filename: string, token: string) =>
 /** 标 / 取消「重点护理」（皮肤跟踪重点盯的几只；管理员） */
 export const setDogCareFocus = (id: number, on: boolean) =>
   request.put<never, { id: number; care_focus: boolean }>(`/dogs/${id}/care-focus`, { on });
+
+/** 日常护理 / 治疗记录专项 */
+export interface CareLogDog {
+  id: number;
+  dog_code: string;
+  name: string;
+  intake_skin_level: string | null;
+  intake_skin_date: string | null;
+  intake_skin_note: string | null;
+  skin_level: string | null;
+  imu: string | null;
+  imu_start_date: string | null;
+  imu_end_date: string | null;
+  remark: string | null;
+}
+
+export interface CareLogEvent {
+  id: number;
+  site: string;
+  event_date: string | null;
+  date_label: string;
+  category: string | null;
+  title: string;
+  note: string | null;
+  entries: Record<string, { done: boolean; note: string | null }>;
+}
+
+export interface CareLogMatrix {
+  site: string;
+  site_counts?: Record<string, number>;
+  dogs: CareLogDog[];
+  events: CareLogEvent[];
+}
+
+export interface DogCareTimelineItem {
+  event_id: number;
+  event_date: string | null;
+  date_label: string;
+  category: string | null;
+  title: string;
+  note: string | null;
+}
+
+export const getCareLogs = (site: string) =>
+  request.get<never, CareLogMatrix>("/dogs/care-logs", { params: { site } });
+
+export const createCareEvent = (body: {
+  site: string;
+  event_date?: string | null;
+  date_label?: string | null;
+  category?: string | null;
+  title: string;
+  note?: string | null;
+  dog_ids: number[];
+}) => request.post<never, { id: number; date_label: string; title: string }>("/dogs/care-logs/events", body);
+
+export const updateCareEvent = (
+  eventId: number,
+  body: {
+    event_date?: string | null;
+    date_label?: string | null;
+    category?: string | null;
+    title?: string;
+    note?: string | null;
+  }
+) => request.patch<never, { id: number }>(`/dogs/care-logs/events/${eventId}`, body);
+
+export const deleteCareEvent = (eventId: number) =>
+  request.delete<never, null>(`/dogs/care-logs/events/${eventId}`);
+
+export const toggleCareEntry = (eventId: number, dogId: number, body: { done: boolean; note?: string | null }) =>
+  request.put<never, { event_id: number; dog_id: number; done: boolean }>(
+    `/dogs/care-logs/events/${eventId}/dogs/${dogId}`,
+    body
+  );
+
+export const listDogCareLogs = (dogId: number) =>
+  request.get<never, DogCareTimelineItem[]>(`/dogs/${dogId}/care-logs`);

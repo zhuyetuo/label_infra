@@ -12,6 +12,7 @@ import { addMeasurement, createDog, deleteDog, listDogs, updateDog, type Dog } f
 import { listSamples } from "@/api/samples";
 import { listTasks } from "@/api/tasks";
 import { TASK_STATUS_META } from "@/utils/taskStatus";
+import DogCarePanel, { DogCareTimeline } from "@/components/DogCarePanel";
 import { getSavedText, saveText } from "@/utils/persistedSize";
 import { usePersistedSort } from "@/utils/persistedSort";
 import { useResizableColumns } from "@/utils/resizableColumns";
@@ -43,11 +44,27 @@ const SITE_OPTIONS = SITES.map((x) => ({ value: x, label: siteLabel(x) }));
 // 也不按体重自动算——同样 13kg，法斗是中型，小体金毛是大型幼犬，光看数字分不出来
 const SIZES = ["大", "中", "小"] as const;
 const SIZE_COLOR: Record<string, string> = { 大: "volcano", 中: "gold", 小: "cyan" };
-// 当前皮肤状况。「正常」是必须有的一档：不然"皮肤好"和"还没评过"就分不开了，
-// 而挑训练数据时这两件事完全不同——前者是可用的阴性样本，后者是不知道。
-// 按严重程度从轻到重排，颜色跟着走，扫一眼就知道该盯哪几只。
-const SKIN_LEVELS = ["正常", "轻度", "中度", "重度"] as const;
-const SKIN_COLOR: Record<string, string> = { 正常: "green", 轻度: "gold", 中度: "orange", 重度: "red" };
+// 皮肤评估统一采用 S0 / S1 / S2 三档（与「皮肤评估」热力图及兽医照片评级一致）
+const SKIN_LEVELS = ["S0", "S1", "S2"] as const;
+const SKIN_COLOR: Record<string, string> = {
+  S0: "green",
+  S1: "gold",
+  S2: "red",
+  正常: "green",
+  轻度: "gold",
+  中度: "red",
+  重度: "red",
+};
+const SKIN_LABEL: Record<string, string> = {
+  S0: "S0 正常",
+  S1: "S1 轻度",
+  S2: "S2 严重",
+  正常: "S0 正常",
+  轻度: "S1 轻度",
+  中度: "S2 严重",
+  重度: "S2 严重",
+};
+const SKIN_OPTIONS = SKIN_LEVELS.map((x) => ({ value: x, label: SKIN_LABEL[x] }));
 const SITE_TAB_KEY = "smart-label:dogs-site-tab";
 
 /**
@@ -76,6 +93,7 @@ function InlineText({
     <Input
       size="small"
       autoFocus
+      style={{ width: "100%", minWidth: 96 }}
       value={v}
       placeholder={placeholder}
       onChange={(e) => setV(e.target.value)}
@@ -117,6 +135,7 @@ function InlineNumber({
     <Input
       size="small"
       autoFocus
+      style={{ width: "100%", minWidth: 96 }}
       value={v}
       suffix={<span style={{ fontSize: 11, opacity: 0.6 }}>{unit}</span>}
       onChange={(e) => setV(e.target.value)}
@@ -194,7 +213,7 @@ export default function Dogs() {
   }, [dogs, samples]);
   // 记住的那个标签现在没有了（比如改名前存的「狗场」）→ 回到「全部」，别停在一个空表上
   const siteTab =
-    savedSiteTab === "all" || !dogs || overview.sites.some((s) => s.site === savedSiteTab) ? savedSiteTab : "all";
+    savedSiteTab === "all" || savedSiteTab === "__care__" || !dogs || overview.sites.some((s) => s.site === savedSiteTab) ? savedSiteTab : "all";
 
   // 当前标签页要显示哪些狗
   const shown = useMemo(
@@ -331,9 +350,13 @@ export default function Dogs() {
         items={[
           { key: "all", label: `全部 ${overview.all.total}` },
           ...overview.sites.map((s) => ({ key: s.site, label: `${siteLabel(s.site)} ${s.total}` })),
+          { key: "__care__", label: "🩺 护理/治疗记录" },
         ]}
       />
 
+      {siteTab === "__care__" ? (
+        <DogCarePanel canEdit={canEdit} sites={SITES} siteLabel={siteLabel} />
+      ) : (
       <Table
         rowKey="id"
         loading={isLoading}
@@ -345,6 +368,38 @@ export default function Dogs() {
           // 以前只有"有样本"才能展开；现在展开里还有体重记录，没样本的狗也得能展开记
           expandedRowRender: (d: Dog) => (
             <div onClick={(e) => e.stopPropagation()}>
+              <DogCareTimeline dogId={d.id} />
+              <div style={{ marginBottom: 12 }}>
+                <Typography.Text strong style={{ fontSize: 12 }}>
+                  项圈佩戴起止日期（同笼换狗时填写，历史与新狗按日期自动区分）
+                </Typography.Text>
+                <div style={{ marginTop: 6 }}>
+                  <Space size={12} wrap>
+                    <Space size={6}>
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>开始佩戴：</Typography.Text>
+                      <DatePicker
+                        size="small"
+                        allowClear
+                        disabled={!canEdit}
+                        placeholder="留空=一直生效"
+                        value={d.imu_start_date ? dayjs(d.imu_start_date) : null}
+                        onChange={(v) => saveField(d, { imu_start_date: v ? v.format("YYYY-MM-DD") : null })}
+                      />
+                    </Space>
+                    <Space size={6}>
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>停止佩戴：</Typography.Text>
+                      <DatePicker
+                        size="small"
+                        allowClear
+                        disabled={!canEdit}
+                        placeholder="留空=仍在使用"
+                        value={d.imu_end_date ? dayjs(d.imu_end_date) : null}
+                        onChange={(v) => saveField(d, { imu_end_date: v ? v.format("YYYY-MM-DD") : null })}
+                      />
+                    </Space>
+                  </Space>
+                </div>
+              </div>
               <Typography.Text strong style={{ fontSize: 12 }}>
                 体重 / 颈围记录
               </Typography.Text>
@@ -371,12 +426,17 @@ export default function Dogs() {
         // 最宽的内容算表宽，而展开行里那两张嵌套表格也算内容——一展开，父表就被
         // 撑到几千像素，剩余宽度全灌进末尾那根空列，看起来就是"只剩编号和名字，
         // 右边一大片空白"。给死数字就跟展开的内容彻底脱钩了。
-        scroll={{ x: 1600 }}
+        scroll={{
+          x:
+            1920 -
+            (shown.some((d) => d.latest_weight_kg != null) ? 0 : 110) -
+            (shown.some((d) => d.latest_neck_cm != null) ? 0 : 110),
+        }}
         columns={dogWidth.applyResize<Dog>(dogSort.applySort<Dog>([
           {
             title: "编号",
             dataIndex: "dog_code",
-            width: 100,
+            width: 90,
             defaultSortOrder: "ascend" as const,
             // 数字编号按数字比，不按字典序——字典序下 10 会排到 2 前面。
             // 非数字的编号（以后可能有）排在数字后面，内部按字典序
@@ -393,12 +453,14 @@ export default function Dogs() {
           {
             title: "名字",
             dataIndex: "name",
+            width: 120,
             render: (v: string | null, d: Dog) =>
               cell(d, "name", <InlineText value={v} placeholder="名字" onSave={(x) => saveField(d, { name: x })} onDone={doneEditing} />, v || "-"),
           },
           {
             title: "品种",
             dataIndex: "breed",
+            width: 130,
             render: (v: string | null, d: Dog) =>
               cell(d, "breed", <InlineText value={v} placeholder="品种" onSave={(x) => saveField(d, { breed: x })} onDone={doneEditing} />, v || "-"),
           },
@@ -422,18 +484,30 @@ export default function Dogs() {
                   onDone={doneEditing}
                 />,
                 v ? (
-                  // 两个设备各显示一个 Tag，比 "IMU5, IMU9" 一串好认
-                  <Space size={2} wrap>
-                    {v
-                      .replace(/，/g, ",")
-                      .split(",")
-                      .map((x) => x.trim())
-                      .filter(Boolean)
-                      .map((x) => (
-                        <Tag key={x} style={{ marginRight: 0 }}>
-                          {/^\d+$/.test(x) ? `IMU${x}` : x.toUpperCase()}
-                        </Tag>
-                      ))}
+                  // 两个设备各显示一个 Tag，比 "IMU5, IMU9" 一串好认；若填了佩戴起止日期一并标出
+                  <Space direction="vertical" size={2}>
+                    <Space size={2} wrap>
+                      {v
+                        .replace(/，/g, ",")
+                        .split(",")
+                        .map((x) => x.trim())
+                        .filter(Boolean)
+                        .map((x) => (
+                          <Tag key={x} style={{ marginRight: 0, opacity: d.imu_end_date ? 0.55 : 1 }}>
+                            {/^\d+$/.test(x) ? `IMU${x}` : x.toUpperCase()}
+                          </Tag>
+                        ))}
+                    </Space>
+                    {d.imu_end_date && (
+                      <Tag color="default" style={{ margin: 0, fontSize: 10 }}>
+                        已停用 · 至 {d.imu_end_date}
+                      </Tag>
+                    )}
+                    {!d.imu_end_date && d.imu_start_date && (
+                      <Tag color="blue" style={{ margin: 0, fontSize: 10 }}>
+                        {d.imu_start_date} 起
+                      </Tag>
+                    )}
                   </Space>
                 ) : /^\d+$/.test(d.dog_code) ? (
                   <span style={{ opacity: 0.5 }}>IMU{d.dog_code}（按编号）</span>
@@ -450,6 +524,7 @@ export default function Dogs() {
             ),
             key: "aliases",
             dataIndex: "aliases",
+            width: 120,
             render: (v: string | null, d: Dog) =>
               cell(d, "aliases", <InlineText value={v} placeholder="bibi, BB" onSave={(x) => saveField(d, { aliases: x })} onDone={doneEditing} />, v || "-"),
           },
@@ -487,65 +562,73 @@ export default function Dogs() {
                 )
               ),
           },
-          {
-            title: "体重",
-            key: "weight",
-            width: 110,
-            sorter: (a: Dog, b: Dog) => (a.latest_weight_kg ?? -1) - (b.latest_weight_kg ?? -1),
-            // 显示最新一次；体重会变，所以要带上是什么时候量的
-            render: (_: unknown, d: Dog) =>
-              cell(
-                d,
-                "weight",
-                <Tooltip title="填进去 = 记一条今天的体重，以前量的都还在（展开这一行能看）">
-                  <span>
-                    <InlineNumber
-                      value={d.latest_weight_kg}
-                      unit="kg"
-                      onSave={(n) => saveMeasure(d, { weight_kg: n })}
-                      onDone={doneEditing}
-                    />
-                  </span>
-                </Tooltip>,
-                d.latest_weight_kg == null ? (
-                  <Typography.Text type="secondary">—</Typography.Text>
-                ) : (
-                  // 日期不写在格子里：一列十行全跟着一个"09-08"，看的人真正关心的
-                  // 是体重本身，日期鼠标放上去再说
-                  <Tooltip title={`${d.latest_measured_on} 量的，共 ${d.n_measurements} 次记录；展开这一行看变化`}>
-                    <span>{d.latest_weight_kg} kg</span>
-                  </Tooltip>
-                )
-              ),
-          },
-          {
-            title: "颈围",
-            key: "neck",
-            // 点开是个输入框，90 装不下数字加单位
-            width: 110,
-            // 跟体重一列同一套：没量过的排最后，不要混在小数里
-            sorter: (a: Dog, b: Dog) => (a.latest_neck_cm ?? -1) - (b.latest_neck_cm ?? -1),
-            render: (_: unknown, d: Dog) =>
-              cell(
-                d,
-                "neck",
-                <Tooltip title="填进去 = 记一条今天的颈围，以前量的都还在">
-                  <span>
-                    <InlineNumber
-                      value={d.latest_neck_cm}
-                      unit="cm"
-                      onSave={(n) => saveMeasure(d, { neck_cm: n })}
-                      onDone={doneEditing}
-                    />
-                  </span>
-                </Tooltip>,
-                d.latest_neck_cm == null ? (
-                  <Typography.Text type="secondary">—</Typography.Text>
-                ) : (
-                  `${d.latest_neck_cm} cm`
-                )
-              ),
-          },
+          ...(shown.some((d) => d.latest_weight_kg != null)
+            ? [
+                {
+                  title: "体重",
+                  key: "weight",
+                  width: 110,
+                  sorter: (a: Dog, b: Dog) => (a.latest_weight_kg ?? -1) - (b.latest_weight_kg ?? -1),
+                  // 显示最新一次；体重会变，所以要带上是什么时候量的
+                  render: (_: unknown, d: Dog) =>
+                    cell(
+                      d,
+                      "weight",
+                      <Tooltip title="填进去 = 记一条今天的体重，以前量的都还在（展开这一行能看）">
+                        <span>
+                          <InlineNumber
+                            value={d.latest_weight_kg}
+                            unit="kg"
+                            onSave={(n) => saveMeasure(d, { weight_kg: n })}
+                            onDone={doneEditing}
+                          />
+                        </span>
+                      </Tooltip>,
+                      d.latest_weight_kg == null ? (
+                        <Typography.Text type="secondary">—</Typography.Text>
+                      ) : (
+                        // 日期不写在格子里：一列十行全跟着一个"09-08"，看的人真正关心的
+                        // 是体重本身，日期鼠标放上去再说
+                        <Tooltip title={`${d.latest_measured_on} 量的，共 ${d.n_measurements} 次记录；展开这一行看变化`}>
+                          <span>{d.latest_weight_kg} kg</span>
+                        </Tooltip>
+                      )
+                    ),
+                },
+              ]
+            : []),
+          ...(shown.some((d) => d.latest_neck_cm != null)
+            ? [
+                {
+                  title: "颈围",
+                  key: "neck",
+                  // 点开是个输入框，90 装不下数字加单位
+                  width: 110,
+                  // 跟体重一列同一套：没量过的排最后，不要混在小数里
+                  sorter: (a: Dog, b: Dog) => (a.latest_neck_cm ?? -1) - (b.latest_neck_cm ?? -1),
+                  render: (_: unknown, d: Dog) =>
+                    cell(
+                      d,
+                      "neck",
+                      <Tooltip title="填进去 = 记一条今天的颈围，以前量的都还在">
+                        <span>
+                          <InlineNumber
+                            value={d.latest_neck_cm}
+                            unit="cm"
+                            onSave={(n) => saveMeasure(d, { neck_cm: n })}
+                            onDone={doneEditing}
+                          />
+                        </span>
+                      </Tooltip>,
+                      d.latest_neck_cm == null ? (
+                        <Typography.Text type="secondary">—</Typography.Text>
+                      ) : (
+                        `${d.latest_neck_cm} cm`
+                      )
+                    ),
+                },
+              ]
+            : []),
           {
             title: "体型",
             dataIndex: "size",
@@ -580,35 +663,65 @@ export default function Dogs() {
           },
           {
             title: (
-              <Tooltip title="建档那天看到的皮肤情况：等级 + 说明（部位、症状、在不在用药）。不随治疗变——是这只狗带着什么问题进来的，看后面 C 值 / 档位走势的起点。右边「皮肤」是现在的">
-                <span>入档皮肤</span>
+              <Tooltip title="入库当天的皮肤评估（S0 正常 / S1 轻度 / S2 严重）+ 入库评估日期 + 说明。固定作为起点基线，不随治疗变化">
+                <span>入库皮肤评估</span>
               </Tooltip>
             ),
             key: "intake_skin_level",
             dataIndex: "intake_skin_level",
-            width: 220,
+            width: 245,
             render: (v: string | null, d: Dog) => (
-              <div>
-                {cell(
-                  d,
-                  "intake_skin_level",
-                  <Select
-                    size="small"
-                    autoFocus
-                    defaultOpen
-                    allowClear
-                    style={{ width: "100%" }}
-                    value={v ?? undefined}
-                    placeholder="正常/轻度…"
-                    options={SKIN_LEVELS.map((x) => ({ value: x, label: x }))}
-                    onChange={(x) => {
-                      saveField(d, { intake_skin_level: x ?? null });
-                      doneEditing();
-                    }}
-                    onBlur={doneEditing}
-                  />,
-                  v ? <Tag color={SKIN_COLOR[v]}>{v}</Tag> : <Typography.Text type="secondary">未填</Typography.Text>
-                )}
+              <Space direction="vertical" size={3} style={{ width: "100%" }}>
+                <Space size={6} wrap>
+                  {cell(
+                    d,
+                    "intake_skin_level",
+                    <Select
+                      size="small"
+                      autoFocus
+                      defaultOpen
+                      allowClear
+                      style={{ width: 105 }}
+                      value={v ?? undefined}
+                      placeholder="S0/S1/S2"
+                      options={SKIN_OPTIONS}
+                      onChange={(x) => {
+                        saveField(d, {
+                          intake_skin_level: x ?? null,
+                          ...(x && !d.intake_skin_date ? { intake_skin_date: d.imu_start_date || dayjs().format("YYYY-MM-DD") } : {}),
+                        });
+                        doneEditing();
+                      }}
+                      onBlur={doneEditing}
+                    />,
+                    v ? (
+                      <Tag color={SKIN_COLOR[v]} style={{ margin: 0 }}>
+                        {SKIN_LABEL[v] || v}
+                      </Tag>
+                    ) : (
+                      <Typography.Text type="secondary">未填</Typography.Text>
+                    )
+                  )}
+                  {cell(
+                    d,
+                    "intake_skin_date",
+                    <DatePicker
+                      size="small"
+                      autoFocus
+                      open
+                      style={{ width: 120 }}
+                      value={d.intake_skin_date ? dayjs(d.intake_skin_date) : null}
+                      onChange={(val) => {
+                        saveField(d, { intake_skin_date: val ? val.format("YYYY-MM-DD") : null });
+                        doneEditing();
+                      }}
+                      onOpenChange={(o) => !o && doneEditing()}
+                    />,
+                    <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                      {d.intake_skin_date ? `入库 ${d.intake_skin_date}` : "点填入库日期"}
+                    </Typography.Text>
+                  )}
+                </Space>
                 {cell(
                   d,
                   "intake_skin_note",
@@ -628,71 +741,147 @@ export default function Dogs() {
                     {d.intake_skin_note || "（点这里写说明）"}
                   </Typography.Text>
                 )}
-              </div>
+              </Space>
             ),
           },
           {
             title: (
-              <Tooltip title="这只狗现在大概什么皮肤状况，人工判断。挑数据用：重度的那几只抓挠明显更多，训练和验证时想单独看或单独排除都得先能筛出来。跟「皮肤评估」那一页按次记录的详细数据不是一回事，那边是每次评估的原始记录">
-                <span>皮肤</span>
+              <Tooltip title="自动同步自「皮肤评估」兽医看图片最新评级（同日多人不一致取最重档）；尚未有看图评级时可手动填写">
+                <span>最新皮肤评估</span>
               </Tooltip>
             ),
             key: "skin_level",
             dataIndex: "skin_level",
-            width: 110,
+            width: 175,
             // 按严重程度排，不按字典序；没评过的排最后，别混在等级里
             sorter: (a: Dog, b: Dog) => {
-              const rank = (v: string | null) =>
+              const rank = (v: string | null | undefined) =>
                 v ? SKIN_LEVELS.indexOf(v as (typeof SKIN_LEVELS)[number]) : SKIN_LEVELS.length;
-              return rank(a.skin_level) - rank(b.skin_level);
+              return rank(a.vet_skin_level ?? a.skin_level) - rank(b.vet_skin_level ?? b.skin_level);
             },
-            render: (v: string | null, d: Dog) =>
-              cell(
-                d,
-                "skin_level",
-                <Select
-                  size="small"
-                  autoFocus
-                  defaultOpen
-                  allowClear
-                  style={{ width: "100%" }}
-                  value={v ?? undefined}
-                  placeholder="正常/轻度…"
-                  options={SKIN_LEVELS.map((x) => ({ value: x, label: x }))}
-                  onChange={(x) => {
-                    saveField(d, { skin_level: x ?? null });
-                    doneEditing();
-                  }}
-                  onBlur={doneEditing}
-                />,
-                v ? <Tag color={SKIN_COLOR[v]}>{v}</Tag> : <Typography.Text type="secondary">未评</Typography.Text>
-              ),
+            render: (v: string | null, d: Dog) => {
+              if (d.vet_skin_level) {
+                const raters = (d.vet_skin_raters || []).join("、");
+                return (
+                  <Tooltip
+                    title={`自动同步自兽医看图评估${d.vet_skin_date ? `（${d.vet_skin_date}）` : ""}${raters ? ` · 评级人：${raters}` : ""}`}
+                  >
+                    <Space direction="vertical" size={2}>
+                      <Tag color={SKIN_COLOR[d.vet_skin_level]} style={{ margin: 0 }}>
+                        {SKIN_LABEL[d.vet_skin_level] || d.vet_skin_level}
+                      </Tag>
+                      <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                        看图 {d.vet_skin_date || ""}
+                      </Typography.Text>
+                    </Space>
+                  </Tooltip>
+                );
+              }
+              return (
+                <Space direction="vertical" size={2}>
+                  {cell(
+                    d,
+                    "skin_level",
+                    <Select
+                      size="small"
+                      autoFocus
+                      defaultOpen
+                      allowClear
+                      style={{ width: 105 }}
+                      value={v ?? undefined}
+                      placeholder="S0/S1/S2"
+                      options={SKIN_OPTIONS}
+                      onChange={(x) => {
+                        saveField(d, {
+                          skin_level: x ?? null,
+                          ...(x ? { skin_level_date: d.skin_level_date || dayjs().format("YYYY-MM-DD") } : {}),
+                        });
+                        doneEditing();
+                      }}
+                      onBlur={doneEditing}
+                    />,
+                    v ? (
+                      <Tag color={SKIN_COLOR[v]} style={{ margin: 0 }}>
+                        {SKIN_LABEL[v] || v}
+                      </Tag>
+                    ) : (
+                      <Typography.Text type="secondary">未评</Typography.Text>
+                    )
+                  )}
+                  {cell(
+                    d,
+                    "skin_level_date",
+                    <DatePicker
+                      size="small"
+                      autoFocus
+                      open
+                      style={{ width: 120 }}
+                      value={d.skin_level_date ? dayjs(d.skin_level_date) : null}
+                      onChange={(val) => {
+                        saveField(d, { skin_level_date: val ? val.format("YYYY-MM-DD") : null });
+                        doneEditing();
+                      }}
+                      onOpenChange={(o) => !o && doneEditing()}
+                    />,
+                    <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                      {d.skin_level_date ? `截至 ${d.skin_level_date}` : "暂无看图评级"}
+                    </Typography.Text>
+                  )}
+                </Space>
+              );
+            },
           },
           {
-            title: "场所",
+            title: (
+              <Tooltip title="所在场所及具体位置（博朗旺为笼位如 1号笼，深圳雷诺为房间如 1号房）">
+                <span>场所 / 位置</span>
+              </Tooltip>
+            ),
             dataIndex: "site",
-            width: 140,
-            render: (v: string | null, d: Dog) =>
-              cell(
-                d,
-                "site",
-                <Select
-                  size="small"
-                  autoFocus
-                  defaultOpen
-                  allowClear
-                  style={{ width: "100%" }}
-                  value={v ?? undefined}
-                  placeholder="场所"
-                  options={SITE_OPTIONS}
-                  onChange={(x) => {
-                    saveField(d, { site: x ?? null });
-                    doneEditing();
-                  }}
-                  onBlur={doneEditing}
-                />,
-                v ? <Tag>{v}</Tag> : <Typography.Text type="secondary">未填</Typography.Text>
-              ),
+            width: 155,
+            render: (v: string | null, d: Dog) => (
+              <Space direction="vertical" size={2}>
+                {cell(
+                  d,
+                  "site",
+                  <Select
+                    size="small"
+                    autoFocus
+                    defaultOpen
+                    allowClear
+                    style={{ width: 135 }}
+                    value={v ?? undefined}
+                    placeholder="场所"
+                    options={SITE_OPTIONS}
+                    onChange={(x) => {
+                      saveField(d, { site: x ?? null });
+                      doneEditing();
+                    }}
+                    onBlur={doneEditing}
+                  />,
+                  v ? <Tag style={{ margin: 0 }}>{v}</Tag> : <Typography.Text type="secondary">未填</Typography.Text>
+                )}
+                {cell(
+                  d,
+                  "location",
+                  <InlineText
+                    value={d.location ?? ""}
+                    placeholder={v === "深圳雷诺狗场" ? "如 1号房" : "如 1号笼"}
+                    onSave={(x) => saveField(d, { location: x || null })}
+                    onDone={doneEditing}
+                  />,
+                  d.location ? (
+                    <Typography.Text style={{ fontSize: 12 }}>{d.location}</Typography.Text>
+                  ) : v && v !== "公司影棚" ? (
+                    <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                      {v === "深圳雷诺狗场" ? "点填房号" : "点填笼位"}
+                    </Typography.Text>
+                  ) : (
+                    <Typography.Text type="secondary" style={{ fontSize: 11 }}>—</Typography.Text>
+                  )
+                )}
+              </Space>
+            ),
           },
           {
             title: "照片/视频",
@@ -743,6 +932,7 @@ export default function Dogs() {
           },
         ]))}
       />
+      )}
 
       <Modal
         title="新建狗档案"
@@ -787,17 +977,17 @@ export default function Dogs() {
           </Form.Item>
           <Form.Item
             name="skin_level"
-            label="皮肤"
-            tooltip="正常 / 轻度 / 中度 / 重度，人工判断当前状况。「正常」和留空不是一回事：留空是还没评过"
+            label="最新皮肤评估"
+            tooltip="S0 正常 / S1 轻度 / S2 严重（与皮肤评估标准一致）"
           >
-            <Select allowClear placeholder="正常 / 轻度 / 中度 / 重度" options={SKIN_LEVELS.map((x) => ({ value: x, label: x }))} />
+            <Select allowClear placeholder="S0 正常 / S1 轻度 / S2 严重" options={SKIN_OPTIONS} />
           </Form.Item>
           <Form.Item
             name="intake_skin_level"
-            label="入档时皮肤"
-            tooltip="建档这天看到的皮肤情况，以后不随治疗改（上面「皮肤」是现在的）"
+            label="入库皮肤评估"
+            tooltip="入库当天看到的皮肤等级（S0/S1/S2），作为基线不随治疗改变"
           >
-            <Select allowClear placeholder="正常 / 轻度 / 中度 / 重度" options={SKIN_LEVELS.map((x) => ({ value: x, label: x }))} />
+            <Select allowClear placeholder="S0 正常 / S1 轻度 / S2 严重" options={SKIN_OPTIONS} />
           </Form.Item>
           <Form.Item name="intake_skin_note" label="入档时皮肤说明">
             <Input.TextArea autoSize={{ minRows: 2, maxRows: 5 }} placeholder="哪里红 / 掉毛 / 有没有破皮结痂，在不在用药" />

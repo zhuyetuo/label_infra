@@ -23,8 +23,11 @@ class Dog(Base):
     # 这只狗戴的是哪个机位（IMU1…）。样本编号里只有机位号，皮肤评估那边的
     # 「比熊-BB」又是另一套叫法，靠这一列把两边对上
     imu: Mapped[str | None] = mapped_column(String(20), nullable=True, comment="机位号，如 IMU1")
+    imu_start_date: Mapped[_date | None] = mapped_column(Date, nullable=True, comment="项圈开始佩戴日期（同设备换狗用）")
+    imu_end_date: Mapped[_date | None] = mapped_column(Date, nullable=True, comment="项圈停止佩戴日期（同设备换狗用）")
     # 这只狗在哪个场所，存全称（见 site_layout.SITES）。以前塞在备注里，没法按场所筛选和统计
     site: Mapped[str | None] = mapped_column(String(50), nullable=True, comment="场所：公司影棚 / 深圳雷诺狗场 / 佛山博朗旺狗场")
+    location: Mapped[str | None] = mapped_column(String(50), nullable=True, comment="笼位/房间，如 1号笼 / 1号房")
     # 体型：大 / 中 / 小。不按体重自动分——同样 13kg，法斗是中型，小体金毛是大型幼犬，
     # 光看数字分不出来；而抓挠的幅度和频率跟体型直接相关，得能按它分组看
     size: Mapped[str | None] = mapped_column(String(10), nullable=True, comment="体型：大 / 中 / 小")
@@ -32,10 +35,12 @@ class Dog(Base):
     # 一个人工判断，给挑数据用——重度的那几只抓挠明显更多，训练和验证时想单独
     # 看或单独排除都得先能筛出来。跟皮肤评估那一页按周记录的详细数据不是一回事，
     # 那边是每次评估的原始记录，这里只是档案上的一个当前状态。
-    skin_level: Mapped[str | None] = mapped_column(String(10), nullable=True, comment="皮肤状况：正常/轻度/中度/重度")
+    skin_level: Mapped[str | None] = mapped_column(String(10), nullable=True, comment="最新皮肤评估：S0/S1/S2")
+    skin_level_date: Mapped[_date | None] = mapped_column(Date, nullable=True, comment="最新皮肤评估日期")
     # 入档时的皮肤情况：建档那天兽医 / 饲养员看到的样子。skin_level 会随治疗变，
     # 这一份不变——是"这只狗是带着什么问题进来的"，看后面 C 值 / 档位走势时的起点
-    intake_skin_level: Mapped[str | None] = mapped_column(String(10), nullable=True, comment="入档时皮肤：正常/轻度/中度/重度")
+    intake_skin_level: Mapped[str | None] = mapped_column(String(10), nullable=True, comment="入库皮肤评估：S0/S1/S2")
+    intake_skin_date: Mapped[_date | None] = mapped_column(Date, nullable=True, comment="入库皮肤评估日期")
     intake_skin_note: Mapped[str | None] = mapped_column(String(500), nullable=True, comment="入档时皮肤情况说明：部位、症状、在不在用药")
     # 存出生日期而不是年龄：年龄天天在长，存下来第二天就不对了
     birth_date: Mapped[_date | None] = mapped_column(Date, nullable=True, comment="出生日期，年龄按它现算")

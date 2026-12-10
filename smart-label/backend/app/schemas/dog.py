@@ -11,11 +11,16 @@ class DogOut(BaseModel):
     name: str | None
     breed: str | None
     imu: str | None
+    imu_start_date: date | None = None
+    imu_end_date: date | None = None
     aliases: str | None
     site: str | None
+    location: str | None = None
     size: str | None
     skin_level: str | None
+    skin_level_date: date | None = None
     intake_skin_level: str | None = None
+    intake_skin_date: date | None = None
     intake_skin_note: str | None = None
     birth_date: date | None
     remark: str | None
@@ -34,11 +39,16 @@ class DogCreate(BaseModel):
     name: str | None = None
     breed: str | None = None
     imu: str | None = None
+    imu_start_date: date | None = None
+    imu_end_date: date | None = None
     aliases: str | None = None
     site: str | None = None
+    location: str | None = None
     size: str | None = None
     skin_level: str | None = None
+    skin_level_date: date | None = None
     intake_skin_level: str | None = None
+    intake_skin_date: date | None = None
     intake_skin_note: str | None = None
     birth_date: date | None = None
     remark: str | None = None
@@ -48,11 +58,16 @@ class DogUpdate(BaseModel):
     name: str | None = None
     breed: str | None = None
     imu: str | None = None
+    imu_start_date: date | None = None
+    imu_end_date: date | None = None
     aliases: str | None = None
     site: str | None = None
+    location: str | None = None
     size: str | None = None
     skin_level: str | None = None
+    skin_level_date: date | None = None
     intake_skin_level: str | None = None
+    intake_skin_date: date | None = None
     intake_skin_note: str | None = None
     birth_date: date | None = None
     remark: str | None = None
