@@ -24,6 +24,7 @@ import math
 import os
 import re
 import threading
+import time
 from collections import OrderedDict
 
 import numpy as np
@@ -126,29 +127,60 @@ def _parse_timestamp(ts_raw: pd.Series) -> pd.Series:
 # 解析好的 DataFrame 按 (路径, mtime, 大小) 缓存几份：打开一个样本会连着来
 # meta / series / rows 三个请求，AI 预标注也要读起点时间，一份 18 万行的 CSV
 # 解析一次要一两秒，重复解析三四遍纯浪费。文件变了（mtime/大小变）自动失效。
-_DF_CACHE_MAX = 8
+_DF_CACHE_MAX = 24
 _df_cache: "OrderedDict[tuple[str, float, int], pd.DataFrame]" = OrderedDict()
+# path -> (cached_at_monotonic, key) 避免拖拽波形时高频打 SMB stat()
+_stat_cache: dict[str, tuple[float, tuple[str, float, int]]] = {}
+_STAT_TTL_SEC = 10.0
 _df_cache_lock = threading.Lock()
+# 单飞锁：同一个 CSV 并发进来 meta + series 时，只由第一个线程读 SMB，其余等结果直接命中缓存
+_inflight_locks: dict[tuple[str, float, int], threading.Lock] = {}
 
 
 def _load_dataframe(csv_path: str) -> pd.DataFrame:
-    try:
-        st = os.stat(csv_path)
-    except OSError as exc:
-        raise ImuReadError(f"读取CSV失败: {exc}") from exc
-    key = (csv_path, st.st_mtime, st.st_size)
+    now = time.monotonic()
+    key: tuple[str, float, int] | None = None
     with _df_cache_lock:
-        df = _df_cache.get(key)
-        if df is not None:
+        sc = _stat_cache.get(csv_path)
+        if sc is not None and now - sc[0] < _STAT_TTL_SEC:
+            key = sc[1]
+            df = _df_cache.get(key)
+            if df is not None:
+                _df_cache.move_to_end(key)
+                return df
+    if key is None:
+        try:
+            st = os.stat(csv_path)
+        except OSError as exc:
+            raise ImuReadError(f"读取CSV失败: {exc}") from exc
+        key = (csv_path, st.st_mtime, st.st_size)
+        with _df_cache_lock:
+            _stat_cache[csv_path] = (now, key)
+            if len(_stat_cache) > 256:
+                _stat_cache.clear()
+            df = _df_cache.get(key)
+            if df is not None:
+                _df_cache.move_to_end(key)
+                return df
+            lock = _inflight_locks.setdefault(key, threading.Lock())
+    else:
+        with _df_cache_lock:
+            lock = _inflight_locks.setdefault(key, threading.Lock())
+
+    with lock:
+        with _df_cache_lock:
+            df = _df_cache.get(key)
+            if df is not None:
+                _df_cache.move_to_end(key)
+                return df
+        df = _load_dataframe_uncached(csv_path)
+        with _df_cache_lock:
+            _df_cache[key] = df
             _df_cache.move_to_end(key)
-            return df
-    df = _load_dataframe_uncached(csv_path)
-    with _df_cache_lock:
-        _df_cache[key] = df
-        _df_cache.move_to_end(key)
-        while len(_df_cache) > _DF_CACHE_MAX:
-            _df_cache.popitem(last=False)
-    return df
+            while len(_df_cache) > _DF_CACHE_MAX:
+                old_k, _ = _df_cache.popitem(last=False)
+                _inflight_locks.pop(old_k, None)
+        return df
 
 
 def _load_dataframe_uncached(csv_path: str) -> pd.DataFrame:

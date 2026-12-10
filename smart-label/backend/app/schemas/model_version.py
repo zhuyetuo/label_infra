@@ -95,6 +95,7 @@ class ModelVersionOut(BaseModel):
     model_version: str | None
     model_path: str | None
     error: str | None
+    note: str | None = None
     dataset_spec: str
     metrics: str | None
     listed: bool = False
@@ -125,3 +126,7 @@ class PrelabelResult(BaseModel):
     n_windows: int
     # 时间戳为空/换算出来时长非正的片段数，前端提示用
     skipped: int
+
+
+class ModelVersionNoteIn(BaseModel):
+    note: str | None = None

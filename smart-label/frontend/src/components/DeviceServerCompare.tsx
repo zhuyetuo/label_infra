@@ -129,10 +129,10 @@ const groupName = (g: ModelChoice["group"], devAxes: 3 | 6): string => ({
 const MODEL_KEY = "smart-label:device-debug-model";
 
 // 板子是 4 类；服务端模型类别可能更细，比对时按名字归一下（甩动类并进活动——板子的后处理也是这么做的）
-const TO_BOARD: Record<string, string> = { "甩身体": "活动", "甩头/抖身": "活动", "甩动": "活动", "行走": "活动", "奔跑": "活动" };
+const TO_BOARD: Record<string, string> = { "静止/休息": "睡觉", "休息": "睡觉", "静止": "睡觉", "甩身体": "活动", "甩头/抖身": "活动", "甩动": "活动", "行走": "活动", "奔跑": "活动" };
 const norm = (l: string) => TO_BOARD[l] ?? l;
 const COLORS: Record<string, string> = { "睡觉": "#4c72b0", "未佩戴": "#8c8c8c", "活动": "#55a868", "抓挠": "#c44e52" };
-const colorOf = (l: string) => COLORS[l] ?? "#dd8452";
+const colorOf = (l: string) => COLORS[norm(l)] ?? COLORS[l] ?? "#dd8452";
 
 /**
  * 一条时间轴。**必须定义在组件外面**：写在组件里的话每次渲染都是一个新的组件类型，
@@ -157,7 +157,7 @@ return (
 );
 }
 
-export default function DeviceServerCompare({ getSamples, boardEvents, segs, hz, connected, board = true, axes = 3 }: {
+export default function DeviceServerCompare({ getSamples, boardEvents, segs, hz, connected, board = true, axes = 3, preferredModel }: {
   getSamples: () => DevSample[];
   boardEvents: BoardEvent[];
   segs: PcSegment[];
@@ -167,6 +167,8 @@ export default function DeviceServerCompare({ getSamples, boardEvents, segs, hz,
   board?: boolean;
   /** 设备有几轴：项圈 3（只有加速度），WitMotion 6。推荐模型按它挑 */
   axes?: 3 | 6;
+  /** 设备固件默认对应的模型 tag（如 5515 默认 train82），没手动选过时优先用它 */
+  preferredModel?: string;
 }) {
   const { token } = theme.useToken();
   const { data: models } = useQuery({
@@ -176,15 +178,20 @@ export default function DeviceServerCompare({ getSamples, boardEvents, segs, hz,
   });
   const { data: versions } = useQuery({ queryKey: ["model-versions"], queryFn: listModelVersions, staleTime: 60_000 });
   const choices = useMemo(() => buildChoices(models ?? [], versions ?? [], hz, axes), [models, versions, hz, axes]);
-  // 选过的记住；没选过（或选的那版已经没了）就用推荐的那个
+  const storageKey = `${MODEL_KEY}:${axes}:${hz}`;
+  // 选过的记住；没选过（或选的那版已经没了）就优先用设备固件对应的 preferredModel，其次推荐模型
   const [picked, setPickedState] = useState<string | undefined>(() => {
-    try { return localStorage.getItem(`${MODEL_KEY}:${axes}`) || undefined; } catch { return undefined; }
+    try { return localStorage.getItem(storageKey) || undefined; } catch { return undefined; }
   });
+  useEffect(() => {
+    try { setPickedState(localStorage.getItem(storageKey) || undefined); } catch { setPickedState(undefined); }
+  }, [storageKey]);
   const setModel = (v: string | undefined) => {
     setPickedState(v);
-    try { if (v) localStorage.setItem(`${MODEL_KEY}:${axes}`, v); else localStorage.removeItem(`${MODEL_KEY}:${axes}`); } catch { /* ignore */ }
+    try { if (v) localStorage.setItem(storageKey, v); else localStorage.removeItem(storageKey); } catch { /* ignore */ }
   };
-  const recommended = choices.find((c) => c.group === "best");
+  const preferred = preferredModel ? choices.find((c) => c.tag === preferredModel) : undefined;
+  const recommended = preferred ?? choices.find((c) => c.group === "best");
   const model = picked && choices.some((c) => c.tag === picked) ? picked : recommended?.tag;
   const cur = choices.find((c) => c.tag === model) ?? choices.find((c) => c.isDefault);
   const [post, setPost] = useState(false);   // false = 逐窗口原始；true = 后处理（服务端 viterbi / 端侧走板上那份 C）
@@ -207,10 +214,17 @@ export default function DeviceServerCompare({ getSamples, boardEvents, segs, hz,
   });
   const edgeModels = edge?.models ?? [];
   const [edgePicked, setEdgePicked] = useState<string | undefined>(undefined);
-  const edgeMatch = cur?.jobId != null ? edgeModels.find((m) => m.train?.job_id === cur.jobId) : undefined;
+  const edgeMatch = cur ? edgeModels.find((m) => (cur.jobId != null && m.train?.job_id === cur.jobId) || m.tag === cur.tag) : undefined;
   const edgeTag = edgePicked === "__off" ? undefined : (edgePicked && edgeModels.some((m) => m.tag === edgePicked) ? edgePicked : edgeMatch?.tag);
-  const vidOfJob = (j?: number) => (j == null ? undefined : (versions ?? []).find((v) => v.algo_job_id === j)?.id);
-  const edgeLabel = (m: EdgeModel) => `${m.tag}${m.train ? ` · 训练记录 #${vidOfJob(m.train.job_id) ?? "?"}` : ""}${m.kind ? ` · ${m.kind === "sk" ? "sklearn" : `C ${m.kind}`}` : ""}${m.hz ? ` · ${m.hz}Hz` : ""}`;
+  const vidOfJob = (j?: number | null) => (j == null ? undefined : (versions ?? []).find((v) => v.algo_job_id === j)?.id);
+  const edgeLabel = (m: EdgeModel) => {
+    const vidFromJob = vidOfJob(m.train?.job_id);
+    const tagNum = /^train(\d+)$/.exec(m.tag)?.[1];
+    const vidFromTag = tagNum ? (versions ?? []).find((v) => v.algo_job_id === Number(tagNum) || v.id === Number(tagNum))?.id : undefined;
+    const vid = vidFromJob ?? vidFromTag;
+    const trainPart = vid != null ? ` · 训练记录 #${vid}` : (m.train?.job_id != null ? ` · 算法 #${m.train.job_id}` : " · 离线实验");
+    return `${m.tag}${m.train ? trainPart : ""}${m.kind ? ` · ${m.kind === "sk" ? "sklearn" : `C ${m.kind}`}` : ""}${m.hz ? ` · ${m.hz}Hz` : ""}`;
+  };
 
   const run = async () => {
     if (busyRef.current) return;

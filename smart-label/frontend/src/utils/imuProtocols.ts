@@ -192,3 +192,113 @@ export function assessRate(devMs: number[], hostMs: number[], expectHz: number, 
   r.ok = !p.length;
   return r;
 }
+
+// ── GR5515 自制项圈（CNN_DBG，见 recv.py） ──────────────────────────────────
+export const PC5515 = {
+  name: "CNN_DBG",
+  service: "a6ed0201-d344-460a-8075-b9e8ec90d71b",
+  tx: "a6ed0202-d344-460a-8075-b9e8ec90d71b", // Notify: 板子 → PC（0xA5 帧）
+  rx: "a6ed0203-d344-460a-8075-b9e8ec90d71b", // Write : PC → 板子（流开关 & 信息请求）
+  FRAME_SYNC: 0xa5,
+  TYPE: { INFO: 0x00, RESULT: 0x01, WINDOW: 0x02, IMU: 0x03 } as const,
+  CMD: { WINDOW_STREAM: 0x10, RESULT_STREAM: 0x11, REQUEST_INFO: 0x12, IMU_STREAM: 0x13 } as const,
+  LSB_PER_G: 3276.8,
+  CLASS_NAMES: ["未佩戴", "静止/休息", "活动", "抓挠"] as const,
+  // 5515 类别 [0=unworn, 1=rest, 2=active, 3=scratch] → BEHAV_NAMES [0=睡觉, 1=未佩戴, 2=活动, 3=抓挠]
+  CLASS_TO_BOARD_CLS: [1, 0, 2, 3] as const,
+};
+
+export interface Pc5515Info {
+  outScale: number;
+  outZp: number;
+  nCh: number;
+  nT: number;
+  nClasses: number;
+  inScale: number;
+  hop: number;
+}
+export interface Pc5515Result {
+  winIdx: number;
+  cls: number;
+  src: "gate" | "cnn";
+  conf: number;
+  scores: number[];
+  probs: number[];
+}
+export interface Pc5515ImuSample {
+  seq: number;
+  tick: number;
+  raw: [number, number, number];
+  ax: number;
+  ay: number;
+  az: number;
+}
+export type Pc5515Frame =
+  | { type: "info"; info: Pc5515Info }
+  | { type: "result"; result: Pc5515Result }
+  | { type: "imu"; firstSeq: number; samples: Pc5515ImuSample[] }
+  | { type: "window"; winIdx: number };
+
+export function parse5515Frame(b: Uint8Array): Pc5515Frame | null {
+  if (b.length < 2 || b[0] !== PC5515.FRAME_SYNC) return null;
+  const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  const ftype = b[1];
+  if (ftype === PC5515.TYPE.INFO) {
+    if (b.length < 16) return null;
+    return {
+      type: "info",
+      info: {
+        outScale: dv.getFloat32(2, true),
+        outZp: dv.getInt8(6),
+        nCh: b[7],
+        nT: b[8],
+        nClasses: b[9],
+        inScale: dv.getFloat32(10, true),
+        hop: b[14],
+      },
+    };
+  }
+  if (ftype === PC5515.TYPE.RESULT) {
+    if (b.length < 20) return null;
+    const winIdx = dv.getUint32(2, true);
+    const cls = b[6];
+    const src = b[7] ? "gate" : "cnn";
+    const scores = [dv.getInt8(8), dv.getInt8(9), dv.getInt8(10), dv.getInt8(11)];
+    const probs = [
+      dv.getUint16(12, true) / 65535,
+      dv.getUint16(14, true) / 65535,
+      dv.getUint16(16, true) / 65535,
+      dv.getUint16(18, true) / 65535,
+    ];
+    const conf = cls < probs.length ? probs[cls] : 0;
+    return { type: "result", result: { winIdx, cls, src, conf, scores, probs } };
+  }
+  if (ftype === PC5515.TYPE.IMU) {
+    if (b.length < 8) return null;
+    const firstSeq = dv.getUint32(2, true);
+    const n = b[6];
+    if (b.length < 8 + n * 10) return null;
+    const samples: Pc5515ImuSample[] = [];
+    for (let i = 0; i < n; i++) {
+      const off = 8 + i * 10;
+      const tick = dv.getUint32(off, true);
+      const axRaw = dv.getInt16(off + 4, true);
+      const ayRaw = dv.getInt16(off + 6, true);
+      const azRaw = dv.getInt16(off + 8, true);
+      samples.push({
+        seq: firstSeq + i,
+        tick,
+        raw: [axRaw, ayRaw, azRaw],
+        ax: axRaw / PC5515.LSB_PER_G,
+        ay: ayRaw / PC5515.LSB_PER_G,
+        az: azRaw / PC5515.LSB_PER_G,
+      });
+    }
+    return { type: "imu", firstSeq, samples };
+  }
+  if (ftype === PC5515.TYPE.WINDOW) {
+    if (b.length < 11) return null;
+    return { type: "window", winIdx: dv.getUint32(2, true) };
+  }
+  return null;
+}

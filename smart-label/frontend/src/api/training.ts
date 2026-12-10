@@ -82,6 +82,7 @@ export interface ModelVersion {
   model_version: string | null;
   model_path: string | null;
   error: string | null;
+  note?: string | null;
   dataset_spec: string;
   metrics: string | null;
   /** 启用了才出现在项目的「版本」下拉里 */
@@ -467,6 +468,40 @@ export async function downloadEdgeBundle(
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
+export interface EdgeBundleRecord {
+  filename: string;
+  kind: EdgeBundleKind;
+  size_bytes: number;
+  sha256: string;
+  created_at: string;
+  post_params?: EdgePostParams;
+  note?: string;
+}
+
+export const listEdgeBundles = (id: number) =>
+  request.get<never, EdgeBundleRecord[]>(`/model-versions/${id}/edge-bundles`);
+
+export async function downloadArchivedEdgeBundle(id: number, filename: string) {
+  const blob = await request.get<never, Blob>(
+    `/model-versions/${id}/edge-bundles/${encodeURIComponent(filename)}`,
+    { responseType: "blob", timeout: 120000 },
+  );
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+export const updateEdgeBundleNote = (id: number, filename: string, note: string) =>
+  request.patch<never, EdgeBundleRecord>(
+    `/model-versions/${id}/edge-bundles/${encodeURIComponent(filename)}`,
+    { note },
+  );
+
 /** 导出到端侧：算法机转成板上那份 C、算端侧 F1、端侧服务重新加载。要几十秒到一两分钟 */
 export const exportModelEdge = (id: number) =>
   request.post<never, { tag: string; spec: string; edge: EdgeMetrics; reloaded: boolean; reload_error: string | null }>(
@@ -534,3 +569,43 @@ export function downloadDataBundle(id: number, token: string) {
   a.click();
   a.remove();
 }
+
+export const updateModelVersionNote = (id: number, note: string) =>
+  request.patch<never, ModelVersion>(`/model-versions/${id}/note`, { note });
+
+
+export interface EdgeDeliveryRecord {
+  id: string;
+  delivered_at: string;
+  version_id: number;
+  algo_job_id: number;
+  model_type: string;
+  kind: string;
+  filename: string;
+  size_bytes: number;
+  status: string;
+  recipient: string;
+  summary: string;
+  has_archive?: boolean;
+}
+
+export const listEdgeDeliveries = () =>
+  request.get<never, EdgeDeliveryRecord[]>("/model-versions/edge-deliveries");
+
+export const createEdgeDelivery = (body: {
+  version_id: number;
+  algo_job_id?: number;
+  model_type: string;
+  kind?: string;
+  status: string;
+  recipient?: string;
+  summary: string;
+}) => request.post<never, EdgeDeliveryRecord>("/model-versions/edge-deliveries", body);
+
+export const updateEdgeDelivery = (
+  id: string,
+  body: { status?: string; recipient?: string; summary?: string },
+) => request.patch<never, EdgeDeliveryRecord>(`/model-versions/edge-deliveries/${encodeURIComponent(id)}`, body);
+
+export const deleteEdgeDelivery = (id: string) =>
+  request.delete<never, { deleted: boolean }>(`/model-versions/edge-deliveries/${encodeURIComponent(id)}`);

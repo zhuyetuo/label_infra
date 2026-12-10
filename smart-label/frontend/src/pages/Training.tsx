@@ -18,6 +18,7 @@ import TrainLogModal from "@/components/TrainLogModal";
 import SizeCurveModal from "@/components/SizeCurveModal";
 import TrainCurvesModal, { type TrainCurves } from "@/components/TrainCurvesModal";
 import EdgeFootprint from "@/components/EdgeFootprint";
+import EdgeDeliveryLedger from "@/components/EdgeDeliveryLedger";
 import { TRACKS, TRACK_NAME } from "@/utils/labelTree";
 import { fmtSecs } from "@/utils/fmtDuration";
 import { NEG_GROUPS, negClassesOf, negGroupOf } from "@/utils/negMining";
@@ -37,12 +38,13 @@ import {
   getDatasetSegments,
   dedupeDataset,
   deleteDataset,
-  activateModel, cancelModelVersion, dataBundleInfo, downloadDataBundle, downloadEdgeBundle, type EdgeBundleKind, exportModelEdge, setModelListed, type EdgeMetrics, type SizeCurve, deleteModelVersion, exportDataset, listDatasets, listModelVersions, submitTrain,
+  activateModel, cancelModelVersion, dataBundleInfo, downloadDataBundle, downloadEdgeBundle, downloadArchivedEdgeBundle, listEdgeBundles, listEdgeDeliveries, updateEdgeBundleNote, type EdgeBundleKind, type EdgeBundleRecord, type EdgeDeliveryRecord, exportModelEdge, setModelListed, type EdgeMetrics, type SizeCurve, deleteModelVersion, exportDataset, listDatasets, listModelVersions, submitTrain,
   trainRemap,
   type ModelVersion, type TrainDataset,
   type DatasetStats,
   type TrainReview,
   type TrainDiag,
+  updateModelVersionNote,
 } from "@/api/training";
 
 /**
@@ -226,6 +228,88 @@ export default function Training() {
     refetchInterval: (q) =>
       (q.state.data ?? []).some((v: ModelVersion) => v.status === "queued" || v.status === "running") ? 10_000 : false,
   });
+  const { data: edgeDeliveries = [] } = useQuery({
+    queryKey: ["edge-deliveries"],
+    queryFn: listEdgeDeliveries,
+  });
+  const deliveriesByVersion = useMemo(() => {
+    const map = new Map<number, EdgeDeliveryRecord[]>();
+    for (const d of edgeDeliveries) {
+      if (!d.version_id) continue;
+      const arr = map.get(d.version_id) ?? [];
+      arr.push(d);
+      map.set(d.version_id, arr);
+    }
+    return map;
+  }, [edgeDeliveries]);
+
+  const confirmDeleteVersion = (v: ModelVersion) => {
+    const recs = deliveriesByVersion.get(v.id) ?? [];
+    const deliveredRecs = recs.filter((r) => r.status === "delivered");
+    const baselineRecs = recs.filter((r) => r.status === "baseline");
+    const isProtected = deliveredRecs.length > 0 || baselineRecs.length > 0;
+    const tagLabel = deliveredRecs.length > 0 ? "已交付刘工" : "对照基准";
+
+    Modal.confirm({
+      title: isProtected
+        ? `⚠️ 危险操作：第 #${v.id} 版（train${v.algo_job_id}）${tagLabel}，确定要删？`
+        : `删除第 #${v.id} 版模型（train${v.algo_job_id}）？`,
+      width: isProtected ? 540 : 440,
+      content: (
+        <div style={{ marginTop: 8 }}>
+          {isProtected && (
+            <Alert
+              type="error"
+              showIcon
+              style={{ marginBottom: 12 }}
+              message={`该版本在端侧交付台账中标记为「${tagLabel}」`}
+              description={
+                <div style={{ fontSize: 12 }}>
+                  {(deliveredRecs.length > 0 ? deliveredRecs : baselineRecs).map((r) => (
+                    <div key={r.id}>
+                      • {r.delivered_at}（{r.recipient || "刘工"}）：{r.summary || "端侧交付包"}
+                    </div>
+                  ))}
+                  <div style={{ marginTop: 6, fontWeight: 600 }}>
+                    删除后模型权重会永久丢失，后续无法基于此版本重新打包或复现！
+                  </div>
+                </div>
+              }
+            />
+          )}
+          <div>
+            算法机上这一版的模型、预处理数据、日志都会删掉，这条训练记录也会一并删除，删了找不回来。
+          </div>
+        </div>
+      ),
+      okText: "继续删除（进入二次确认）",
+      cancelText: "取消",
+      okButtonProps: { danger: true },
+      onOk: () => {
+        Modal.confirm({
+          title: `二次最终确认：永久删除第 #${v.id} 版？`,
+          content: (
+            <div>
+              <div>此操作不可撤销！确定要彻底删除第 #{v.id} 版（train{v.algo_job_id}）的所有文件与记录吗？</div>
+              {isProtected && (
+                <div style={{ color: "#cf1322", fontWeight: 600, marginTop: 8 }}>
+                  再次提醒：该模型已标记为「{tagLabel}」，强烈建议保留！
+                </div>
+              )}
+            </div>
+          ),
+          okText: "确认永久删除",
+          cancelText: "我再想想",
+          okButtonProps: { danger: true },
+          onOk: async () => {
+            const r = await deleteModelVersion(v.id);
+            message.success(`已删除，清掉了 ${r.deleted.length} 处文件`);
+            qc.invalidateQueries({ queryKey: ["model-versions"] });
+          },
+        });
+      },
+    });
+  };
   const { data: projects } = useQuery({ queryKey: ["projects"], queryFn: listProjects });
 
   // 数据集里的「各类别段数」只有名字和数量（meta.labels 就是 {名字: 段数}），
@@ -1224,8 +1308,91 @@ export default function Training() {
   const [exportingEdge, setExportingEdge] = useState<number | null>(null);
   const [downloadingEdge, setDownloadingEdge] = useState<number | null>(null);
   const [bundling, setBundling] = useState<number | null>(null);
-  const edgeZipName = (v: ModelVersion, kind: EdgeBundleKind = "src") =>
-    `edge_${v.model_type || "rf"}_train${v.algo_job_id}_v${v.id}${kind === "lib" ? "_lib" : ""}.zip`;
+  const [noteModal, setNoteModal] = useState<ModelVersion | null>(null);
+  const [noteDraft, setNoteDraft] = useState("");
+  const [savingNote, setSavingNote] = useState(false);
+  const saveNote = async () => {
+    if (!noteModal) return;
+    setSavingNote(true);
+    try {
+      await updateModelVersionNote(noteModal.id, noteDraft);
+      message.success("备注已保存");
+      setNoteModal(null);
+      qc.invalidateQueries({ queryKey: ["model-versions"] });
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : "保存备注失败");
+    } finally {
+      setSavingNote(false);
+    }
+  };
+  const renderModelHoverTip = (v: ModelVersion) => {
+    let spec: Record<string, unknown> = {};
+    try { spec = JSON.parse(v.dataset_spec || "{}"); } catch { /* ignore */ }
+    const m = metricsOf(v) as Record<string, unknown> | null;
+    const edge = m?.edge as Record<string, unknown> | undefined;
+    const fp = edge?.footprint as Record<string, unknown> | undefined;
+    const flash = fp?.flash as Record<string, number> | undefined;
+    const ram = fp?.ram as Record<string, number> | undefined;
+    const inf = fp?.inference as Record<string, number | string> | undefined;
+    const mp = (spec.model_params as Record<string, unknown> | undefined) || {};
+    const hz = spec.hz ? `${spec.hz}Hz` : "";
+    const axes = spec.axes ? `${spec.axes}轴` : "";
+    const win = spec.window_s ? `窗${spec.window_s}s` : "";
+    const stride = spec.stride_s ? `步长${spec.stride_s}s` : "";
+    const arch = mp.filters ? `CNN [${Array.isArray(mp.filters) ? mp.filters.join(",") : mp.filters}] k=${mp.kernel_size ?? "?"}` : (v.model_type || "").toUpperCase();
+    const gate = (m?.motion_gate || (v.model_type === "cnn" && spec.still_motion_g)) ? "有静止门控" : "无门控";
+    const flashKb = flash?.total_without_golden ? `${(flash.total_without_golden / 1024).toFixed(1)}KB` : null;
+    const modelKb = flash?.model ? `${(flash.model / 1024).toFixed(1)}KB` : null;
+    const ramKb = ram?.total ? `${(ram.total / 1024).toFixed(1)}KB` : null;
+    const macs = typeof inf?.macs_per_window === "number" ? `${(inf.macs_per_window / 1e3).toFixed(0)}K MACs` : null;
+    const edgeF1 = typeof edge?.macro_f1 === "number" ? `端侧 Macro-F1 ${(edge.macro_f1 * 100).toFixed(1)}%` : null;
+    const scratchF1 = typeof (edge?.per_class as Record<string, Record<string, number>> | undefined)?.["抓挠"]?.["f1-score"] === "number"
+      ? `抓挠 F1 ${(((edge!.per_class as Record<string, Record<string, number>>)["抓挠"]["f1-score"]) * 100).toFixed(1)}%`
+      : null;
+    return (
+      <div style={{ fontSize: 12, lineHeight: 1.6, maxWidth: 380 }}>
+        {v.note && (
+          <div style={{ marginBottom: 6, paddingBottom: 6, borderBottom: "1px solid rgba(255,255,255,0.2)", whiteSpace: "pre-wrap", color: "#fde68a", fontWeight: 500 }}>
+            📝 {v.note}
+          </div>
+        )}
+        <div><b>配置：</b>{[axes, hz, win, stride, arch, gate].filter(Boolean).join(" · ")}</div>
+        {(flashKb || ramKb || macs) && (
+          <div><b>端侧资源：</b>{[modelKb && `权重 ${modelKb}`, flashKb && `Flash ${flashKb}`, ramKb && `RAM ${ramKb}`, macs].filter(Boolean).join(" · ")}</div>
+        )}
+        {(edgeF1 || scratchF1) && (
+          <div><b>端侧验证：</b>{[edgeF1, scratchF1].filter(Boolean).join(" · ")}</div>
+        )}
+        <div style={{ marginTop: 4, opacity: 0.75 }}>点击下方「备注」可随时编辑此条记录的说明</div>
+      </div>
+    );
+  };
+  const [bundleHistoryVer, setBundleHistoryVer] = useState<ModelVersion | null>(null);
+  const [bundleHistoryList, setBundleHistoryList] = useState<EdgeBundleRecord[]>([]);
+  const [bundleHistoryLoading, setBundleHistoryLoading] = useState(false);
+  const [editingBundleNote, setEditingBundleNote] = useState<Record<string, string>>({});
+
+  const openBundleHistory = async (v: ModelVersion) => {
+    setBundleHistoryVer(v);
+    setBundleHistoryLoading(true);
+    try {
+      const list = await listEdgeBundles(v.id);
+      setBundleHistoryList(list || []);
+      const notes: Record<string, string> = {};
+      for (const item of list || []) notes[item.filename] = item.note || "";
+      setEditingBundleNote(notes);
+    } catch (e) {
+      message.error(`读取历史导出记录失败：${String(e)}`);
+    } finally {
+      setBundleHistoryLoading(false);
+    }
+  };
+
+  const edgeZipName = (v: ModelVersion, kind: EdgeBundleKind = "src") => {
+    const d = new Date();
+    const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}_${String(d.getHours()).padStart(2, "0")}${String(d.getMinutes()).padStart(2, "0")}`;
+    return `edge_${v.model_type || "rf"}_train${v.algo_job_id}_v${v.id}${kind === "lib" ? "_lib" : ""}_${stamp}.zip`;
+  };
   /** 从模型测试页 localStorage 中读取该模型最近一次调优好的后处理参数，打包时自动带入固件 */
   const savedPostParamsFor = (v: ModelVersion) => {
     try {
@@ -1275,7 +1442,10 @@ export default function Training() {
       {/* 说明收进问号，放在页签栏最右边，不占一整块地方 */}
       <Tabs
         activeKey={tab}
-        onChange={setTab}
+        onChange={(k) => {
+          setTab(k);
+          if (k === "runs") qc.invalidateQueries({ queryKey: ["edge-deliveries"] });
+        }}
         tabBarExtraContent={
           <Tooltip overlayStyle={{ maxWidth: 460 }} title={<div><b>AI 辅助标注闭环</b><div style={{ marginTop: 4 }}>AI 预标注（稳定版）→ 人工在工作台确认/纠正片段、逐条处理「疑似片段」→ 这里把审核通过的标注导成数据集 → 提交训练 → 训练完「启用」，下一轮预标注就用新模型。</div></div>}>
           <QuestionCircleOutlined style={{ color: "#888", cursor: "help", fontSize: 15 }} />
@@ -1460,18 +1630,67 @@ export default function Training() {
                   {
                     title: "ID",
                     dataIndex: "id",
-                    width: 50,
-                    render: (id: number, v: ModelVersion) => (
-                      <div>
-                        <div>{id}</div>
-                        {/* 启用状态用颜色标出来：不显眼的话得逐行去操作列里反推「现在停没停」 */}
-                        {v.status === "done" && v.model_path && (
-                          <Tag color={v.listed ? "green" : "default"} style={{ marginInlineEnd: 0, marginTop: 2 }}>
-                            {v.listed ? "启用" : "停用"}
-                          </Tag>
-                        )}
-                      </div>
-                    ),
+                    width: 112,
+                    render: (id: number, v: ModelVersion) => {
+                      const recs = deliveriesByVersion.get(id) ?? [];
+                      const deliveredRecs = recs.filter((r) => r.status === "delivered");
+                      const baselineRecs = recs.filter((r) => r.status === "baseline");
+                      return (
+                        <div>
+                          <div style={{ fontWeight: deliveredRecs.length ? 600 : undefined }}>{id}</div>
+                          {/* 启用状态用颜色标出来：不显眼的话得逐行去操作列里反推「现在停没停」 */}
+                          {v.status === "done" && v.model_path && (
+                            <Tag color={v.listed ? "green" : "default"} style={{ marginInlineEnd: 0, marginTop: 2 }}>
+                              {v.listed ? "启用" : "停用"}
+                            </Tag>
+                          )}
+                          {deliveredRecs.length > 0 && (
+                            <Tooltip
+                              title={
+                                <div>
+                                  <div style={{ fontWeight: 600, marginBottom: 4 }}>已交付刘工（点击查看台账）</div>
+                                  {deliveredRecs.map((r) => (
+                                    <div key={r.id} style={{ fontSize: 12 }}>
+                                      • {r.delivered_at}：{r.summary || "端侧交付包"}
+                                    </div>
+                                  ))}
+                                </div>
+                              }
+                            >
+                              <Tag
+                                color="#cf1322"
+                                style={{ marginInlineEnd: 0, marginTop: 4, fontWeight: 600, cursor: "pointer", display: "block", width: "fit-content" }}
+                                onClick={() => setTab("deliveries")}
+                              >
+                                🚀 已交付刘工
+                              </Tag>
+                            </Tooltip>
+                          )}
+                          {deliveredRecs.length === 0 && baselineRecs.length > 0 && (
+                            <Tooltip
+                              title={
+                                <div>
+                                  <div style={{ fontWeight: 600, marginBottom: 4 }}>对照基准版本（点击查看台账）</div>
+                                  {baselineRecs.map((r) => (
+                                    <div key={r.id} style={{ fontSize: 12 }}>
+                                      • {r.delivered_at}：{r.summary || "对照基准"}
+                                    </div>
+                                  ))}
+                                </div>
+                              }
+                            >
+                              <Tag
+                                color="purple"
+                                style={{ marginInlineEnd: 0, marginTop: 4, fontWeight: 600, cursor: "pointer", display: "block", width: "fit-content" }}
+                                onClick={() => setTab("deliveries")}
+                              >
+                                📌 对照基准
+                              </Tag>
+                            </Tooltip>
+                          )}
+                        </div>
+                      );
+                    },
                   },
                   {
                     title: "状态",
@@ -1869,13 +2088,28 @@ export default function Training() {
                     },
                   },
                   {
-                    title: "标签 / 时间",
-                    width: 120,
+                    title: "标签 / 备注",
+                    width: 170,
                     render: (_, v: ModelVersion) => (
-                      <div style={{ fontSize: 12 }}>
-                        <div>{v.model_version || "-"}</div>
-                        <div style={{ color: "#888" }}>{v.created_at?.replace("T", " ").slice(5, 16)}</div>
-                      </div>
+                      <Tooltip title={renderModelHoverTip(v)} overlayStyle={{ maxWidth: 420 }} placement="left">
+                        <div style={{ fontSize: 12, cursor: "help" }}>
+                          <div style={{ fontWeight: 500 }}>{v.model_version || "-"}</div>
+                          {v.note ? (
+                            <div style={{ color: "#1677ff", maxWidth: 165, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              📝 {v.note}
+                            </div>
+                          ) : null}
+                          <div style={{ color: "#888", display: "flex", alignItems: "center", gap: 6 }}>
+                            <span>{v.created_at?.replace("T", " ").slice(5, 16)}</span>
+                            <a
+                              onClick={(e) => { e.stopPropagation(); setNoteModal(v); setNoteDraft(v.note || ""); }}
+                              style={{ fontSize: 11 }}
+                            >
+                              {v.note ? "改备注" : "+备注"}
+                            </a>
+                          </div>
+                        </div>
+                      </Tooltip>
                     ),
                   },
                   {
@@ -1967,10 +2201,18 @@ export default function Training() {
                               disabled={(downloadingEdge != null && downloadingEdge !== v.id) || exportingEdge === v.id}
                               menu={{
                                 items: [
-                                  { key: "src", label: "源码包（内部）", title: "板上 C 源码 + 这版模型 + PC 命令行测试程序 + README，Linux 上 make test 就能跑" },
-                                  { key: "lib", label: "编译库（保密，给外部）", title: "只有编译好的 .a + 头文件 + PC 验证工具，不含源码" },
+                                  { key: "src", label: "源码包（内部，含日期戳）", title: "板上 C 源码 + 这版模型 + PC 命令行测试程序 + README，Linux 上 make test 就能跑" },
+                                  { key: "lib", label: "编译库（保密，给外部，含日期戳）", title: "只有编译好的 .a + 头文件 + PC 验证工具，不含源码" },
+                                  { type: "divider" },
+                                  { key: "history", label: "历史导出记录（按日期归档）" },
                                 ],
-                                onClick: ({ key }) => oneClickEdgeBundle(v, key as EdgeBundleKind),
+                                onClick: ({ key }) => {
+                                  if (key === "history") {
+                                    void openBundleHistory(v);
+                                  } else {
+                                    void oneClickEdgeBundle(v, key as EdgeBundleKind);
+                                  }
+                                },
                               }}
                             >
                               <Tooltip title="还没导出到端侧的会先自动导出">
@@ -2069,22 +2311,11 @@ export default function Training() {
                               </Button>
                             </Popconfirm>
                           ) : (
-                            /* 删掉效果不好的那一版。每一版各存各的，删一版只删它自己；
+                            /* 删掉效果不好的那一版（二次弹窗确认；已交付刘工/对照基准会强警告防误删）。
                                正在用的那个算法服务会拒绝，原因原样显示 */
-                            <Popconfirm
-                              title={`删掉第 ${v.id} 版？`}
-                              description="算法机上这一版的模型、预处理数据、日志都会删掉，这条记录也一起删，删了找不回来"
-                              okButtonProps={{ danger: true }}
-                              onConfirm={async () => {
-                                const r = await deleteModelVersion(v.id);
-                                message.success(`已删除，清掉了 ${r.deleted.length} 处文件`);
-                                qc.invalidateQueries({ queryKey: ["model-versions"] });
-                              }}
-                            >
-                              <Button size="small" type="link" danger>
-                                删除
-                              </Button>
-                            </Popconfirm>
+                            <Button size="small" type="link" danger onClick={() => confirmDeleteVersion(v)}>
+                              删除
+                            </Button>
                           )}
                         </Space>
                       );
@@ -2093,6 +2324,11 @@ export default function Training() {
                 ]}
               />
             ),
+          },
+          {
+            key: "deliveries",
+            label: "端侧交付台账",
+            children: <EdgeDeliveryLedger versions={versions || []} />,
           },
         ]}
       />
@@ -3473,7 +3709,24 @@ export default function Training() {
       />
 
       <Modal title={`训练详情 #${detail?.id ?? ""}`} open={detail != null} onCancel={() => setDetail(null)} footer={null} width={720}>
-        {detail && (
+        <Modal
+        open={!!noteModal}
+        title={noteModal ? `编辑备注 · #${noteModal.id} ${noteModal.model_version || ""}` : "编辑备注"}
+        okText="保存"
+        cancelText="取消"
+        confirmLoading={savingNote}
+        onOk={saveNote}
+        onCancel={() => setNoteModal(null)}
+        destroyOnClose
+      >
+        <Input.TextArea
+          rows={4}
+          value={noteDraft}
+          onChange={(e) => setNoteDraft(e.target.value)}
+          placeholder="记录这个模型的定位、测试集表现、上板耗时/耗电、适用芯片等关键信息（鼠标悬停在训练记录标签上即可看到）"
+        />
+      </Modal>
+      {detail && (
           <Descriptions column={1} size="small" bordered>
             <Descriptions.Item label="状态">
               <Tag color={STATUS_META[detail.status].color}>{STATUS_META[detail.status].label}</Tag>
@@ -3812,6 +4065,78 @@ export default function Training() {
             </Typography.Paragraph>
           </>
         )}
+      </Modal>
+      <Modal
+        title={bundleHistoryVer ? `端侧包历史导出记录 · #${bundleHistoryVer.id}（${`train${bundleHistoryVer.algo_job_id}`}）` : "端侧包历史导出记录"}
+        open={!!bundleHistoryVer}
+        width={860}
+        onCancel={() => setBundleHistoryVer(null)}
+        footer={null}
+      >
+        <Table
+          rowKey="filename"
+          size="small"
+          loading={bundleHistoryLoading}
+          pagination={false}
+          locale={{ emptyText: "还没有归档记录（以后每次点「下载端侧包」会自动按年月日时分归档在这里）" }}
+          dataSource={bundleHistoryList}
+          columns={[
+            { title: "导出时间", dataIndex: "created_at", width: 155 },
+            {
+              title: "类型",
+              dataIndex: "kind",
+              width: 72,
+              render: (k: string) => <Tag color={k === "lib" ? "purple" : "blue"} style={{ margin: 0 }}>{k === "lib" ? "编译库" : "源码包"}</Tag>,
+            },
+            {
+              title: "文件名（含年月日时分）",
+              dataIndex: "filename",
+              render: (fn: string, r: EdgeBundleRecord) => (
+                <div>
+                  <div style={{ fontSize: 12, fontWeight: 600 }}>{fn}</div>
+                  <div style={{ fontSize: 11, opacity: 0.65 }}>
+                    {(r.size_bytes / 1024).toFixed(1)} KB · sha256: {r.sha256}
+                  </div>
+                </div>
+              ),
+            },
+            {
+              title: "版本说明 / 备注",
+              width: 240,
+              render: (_: unknown, r: EdgeBundleRecord) => (
+                <Space.Compact size="small" style={{ width: "100%" }}>
+                  <Input
+                    placeholder="例：1s步长+长FIFO，已发刘工"
+                    value={editingBundleNote[r.filename] ?? ""}
+                    onChange={(e) => setEditingBundleNote((prev) => ({ ...prev, [r.filename]: e.target.value }))}
+                  />
+                  <Button
+                    onClick={async () => {
+                      if (!bundleHistoryVer) return;
+                      await updateEdgeBundleNote(bundleHistoryVer.id, r.filename, editingBundleNote[r.filename] ?? "");
+                      message.success("备注已保存");
+                    }}
+                  >
+                    存
+                  </Button>
+                </Space.Compact>
+              ),
+            },
+            {
+              title: "操作",
+              width: 90,
+              render: (_: unknown, r: EdgeBundleRecord) => (
+                <Button
+                  size="small"
+                  type="primary"
+                  onClick={() => bundleHistoryVer && void downloadArchivedEdgeBundle(bundleHistoryVer.id, r.filename)}
+                >
+                  重下
+                </Button>
+              ),
+            },
+          ]}
+        />
       </Modal>
     </div>
   );

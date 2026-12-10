@@ -28,7 +28,7 @@ from app.models.sample import Sample
 from app.models.task import Task
 from app.models.user import User, UserRole
 from app.schemas.envelope import ok
-from app.schemas.model_version import ModelVersionOut, TrainSubmitIn
+from app.schemas.model_version import ModelVersionNoteIn, ModelVersionOut, TrainSubmitIn
 from app.services.ai_prelabel_service import _csv_start_of
 from app.services import algo_client, data_pool, edge_client
 from app.services.training_export_service import (
@@ -51,6 +51,57 @@ router = APIRouter(
 # 不对公网暴露（跟 docker-compose 里 algo-service 只在内部网络能访问后端是
 # 同一个信任边界，见 label_infra README 关于 ALGO_SERVICE_URL 的部署说明）
 callback_router = APIRouter(prefix="/model-versions", tags=["model-versions"])
+
+
+class _EdgeDeliveryCreateIn(BaseModel):
+    version_id: int
+    algo_job_id: int | None = None
+    model_type: str = "cnn"
+    kind: str = "lib"
+    filename: str = ""
+    size_bytes: int = 0
+    status: str = "delivered"
+    recipient: str = "刘工（嵌入式）"
+    summary: str = ""
+    delivered_at: str | None = None
+
+
+class _EdgeDeliveryUpdateIn(BaseModel):
+    status: str | None = None
+    recipient: str | None = None
+    summary: str | None = None
+    delivered_at: str | None = None
+    filename: str | None = None
+
+
+@router.get("/edge-deliveries")
+async def list_edge_deliveries():
+    from app.services import edge_bundle_archive
+    return ok(edge_bundle_archive.list_deliveries())
+
+
+@router.post("/edge-deliveries")
+async def create_edge_delivery(body: _EdgeDeliveryCreateIn):
+    from app.services import edge_bundle_archive
+    return ok(edge_bundle_archive.add_delivery(body.model_dump()))
+
+
+@router.patch("/edge-deliveries/{delivery_id}")
+async def update_edge_delivery(delivery_id: str, body: _EdgeDeliveryUpdateIn):
+    from app.services import edge_bundle_archive
+    rec = edge_bundle_archive.update_delivery(delivery_id, body.model_dump(exclude_none=True))
+    if rec is None:
+        raise HTTPException(status_code=404, detail="交付记录不存在")
+    return ok(rec)
+
+
+@router.delete("/edge-deliveries/{delivery_id}")
+async def delete_edge_delivery(delivery_id: str):
+    from app.services import edge_bundle_archive
+    if not edge_bundle_archive.delete_delivery(delivery_id):
+        raise HTTPException(status_code=404, detail="交付记录不存在")
+    return ok({"deleted": True})
+
 
 _logger = logging.getLogger("smart-label.model_versions")
 
@@ -284,6 +335,23 @@ async def remove_dataset(name: str):
     return ok(msg="已删除")
 
 
+@router.patch("/{version_id}/note")
+async def update_model_version_note(
+    version_id: int,
+    body: ModelVersionNoteIn,
+    db: AsyncSession = Depends(get_db),
+):
+    row = await db.get(ModelVersion, version_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"model_version #{version_id} 不存在")
+    val = (body.note or "").strip()
+    row.note = val if val else None
+    await db.flush()
+    out = ModelVersionOut.model_validate(row).model_dump()
+    await db.commit()
+    return ok(out)
+
+
 @router.post("/{version_id}/listed")
 async def set_listed(version_id: int, on: bool = True, db: AsyncSession = Depends(get_db)):
     """启用/停用：只决定它出不出现在项目的「版本」下拉里，不动 AI 服务的默认模型。"""
@@ -447,9 +515,59 @@ async def edge_bundle(
         )
     except algo_client.AlgoServiceError as e:
         raise HTTPException(status_code=502, detail=str(e)) from e
-    suffix = "_lib" if kind == "lib" else ""
-    return Response(content=data, media_type="application/zip",
-                    headers={"Content-Disposition": f'attachment; filename="edge_train{row.algo_job_id}_v{row.id}{suffix}.zip"'})
+    from app.services import edge_bundle_archive
+
+    filename = edge_bundle_archive.make_timestamped_filename(
+        row.model_type or "rf", row.algo_job_id, row.id, kind
+    )
+    edge_bundle_archive.archive_bundle(
+        row.id,
+        filename,
+        data,
+        kind,
+        post_params={"min_dur_s": min_dur_s, "min_conf": min_conf, "merge_gap_s": merge_gap_s}, model_type=row.model_type or "cnn", algo_job_id=row.algo_job_id,
+    )
+    return Response(
+        content=data,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+class _EdgeBundleNoteIn(BaseModel):
+    note: str = ""
+
+
+@router.get("/{version_id}/edge-bundles")
+async def list_edge_bundles(version_id: int):
+    from app.services import edge_bundle_archive
+    return ok(edge_bundle_archive.list_bundles(version_id))
+
+
+@router.get("/{version_id}/edge-bundles/{filename}")
+async def download_archived_edge_bundle(version_id: int, filename: str):
+    from fastapi.responses import Response
+    from app.services import edge_bundle_archive
+
+    data = edge_bundle_archive.read_bundle(version_id, filename)
+    if data is None:
+        raise HTTPException(status_code=404, detail="归档端侧包不存在")
+    safe = filename.split("/")[-1].split("\\")[-1]
+    return Response(
+        content=data,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{safe}"'},
+    )
+
+
+@router.patch("/{version_id}/edge-bundles/{filename}")
+async def update_edge_bundle_note(version_id: int, filename: str, body: _EdgeBundleNoteIn):
+    from app.services import edge_bundle_archive
+
+    rec = edge_bundle_archive.update_note(version_id, filename, body.note)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="归档记录不存在")
+    return ok(rec)
 
 
 @router.post("/{version_id}/export-edge")

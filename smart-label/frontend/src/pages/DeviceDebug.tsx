@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Alert, Button, Card, Checkbox, Col, InputNumber, Popover, Row, Segmented, Space, Statistic, Table, Tag, Tooltip, Typography, message, theme,
+  Alert, Button, Card, Checkbox, Col, InputNumber, Popover, Row, Segmented, Space, Statistic, Switch, Table, Tag, Tooltip, Typography, message, theme,
 } from "antd";
 import uPlot from "uplot";
 import { QuestionCircleOutlined } from "@ant-design/icons";
@@ -9,8 +9,8 @@ import DeviceClockCompare from "@/components/DeviceClockCompare";
 import DeviceSelfTest from "@/components/DeviceSelfTest";
 import "uplot/dist/uPlot.min.css";
 import {
-  BEHAV_NAMES, CMD, DP, PC, WIT, WitStream, assessRate, buildAckFrame, buildTimeFrame, parseDps, parseFrame, parseSegments,
-  type PcSegment, type RateAssess,
+  BEHAV_NAMES, CMD, DP, PC, PC5515, WIT, WitStream, assessRate, buildAckFrame, buildTimeFrame, parse5515Frame, parseDps, parseFrame, parseSegments,
+  type Pc5515Info, type Pc5515Result, type PcSegment, type RateAssess,
 } from "@/utils/imuProtocols";
 
 /**
@@ -21,14 +21,14 @@ import {
  * 浏览器只在 https 或 localhost 上开放蓝牙。平台是 http + 局域网 IP 时，要在调试的那台电脑上
  * 把这个地址加进 Chrome 的「当作安全来源」白名单（页面上有步骤）。
  */
-type Kind = "pc" | "wit";
+type Kind = "pc" | "pc5515" | "pc5515_srv" | "wit";
 interface Sample { host: number; dev: number | null; ax: number; ay: number; az: number; gx?: number; gy?: number; gz?: number }
 
 const KEEP_S = 600;         // 保留最近这么多秒（服务端预测要拿最近几分钟的原始采样去跑）
 const PLOT_S = 10;
 
 // Web Bluetooth 的类型 TS 自带的 lib 里没有，这里只声明用到的那几样
-type BtChar = { startNotifications(): Promise<BtChar>; addEventListener(t: string, f: (e: Event) => void): void; writeValueWithoutResponse?(v: BufferSource): Promise<void>; writeValue(v: BufferSource): Promise<void>; value?: DataView; properties: { notify: boolean } };
+type BtChar = { startNotifications(): Promise<BtChar>; addEventListener(t: string, f: (e: Event) => void): void; writeValueWithoutResponse?(v: BufferSource): Promise<void>; writeValueWithResponse?(v: BufferSource): Promise<void>; writeValue(v: BufferSource): Promise<void>; value?: DataView; properties: { notify: boolean } };
 type BtService = { getCharacteristic(u: string): Promise<BtChar>; getCharacteristics(): Promise<BtChar[]> };
 type BtServer = { connected: boolean; getPrimaryService(u: string): Promise<BtService>; disconnect(): void };
 type BtDevice = {
@@ -43,7 +43,16 @@ const LAST_KEY = "smart-label:ble-last";
 
 export default function DeviceDebug() {
   const { token } = theme.useToken();
-  const [kind, setKind] = useState<Kind>("pc");
+  const [kind, setKindState] = useState<Kind>(() => {
+    try {
+      const v = localStorage.getItem("smart-label:device-debug-kind");
+      return v === "pc" || v === "pc5515" || v === "pc5515_srv" || v === "wit" ? v : "pc";
+    } catch { return "pc"; }
+  });
+  const setKind = (v: Kind) => {
+    setKindState(v);
+    try { localStorage.setItem("smart-label:device-debug-kind", v); } catch {}
+  };
   const [expectHz, setExpectHz] = useState<number>(31.25);
   const [status, setStatus] = useState<"idle" | "connecting" | "connected">("idle");
   const [devName, setDevName] = useState<string>("");
@@ -51,6 +60,50 @@ export default function DeviceDebug() {
   const [showGyro, setShowGyro] = useState(false);
   const [log, setLog] = useState<string[]>([]);
   const [behav, setBehav] = useState<{ cls: number; conf: number; at: number } | null>(null);
+  const [info5515, setInfo5515] = useState<Pc5515Info | null>(null);
+  const [res5515, setRes5515] = useState<(Pc5515Result & { at: number }) | null>(null);
+  const [appRelay, setAppRelay] = useState<{ device_name?: string | null; protocol?: string; auto_ack?: boolean; raw_stream?: boolean; live_07?: boolean; time_synced?: boolean; clock_drift_s?: number | null; board_time_s?: number | null; connected?: boolean } | null>(null);
+  const [appSegs, setAppSegs] = useState<Array<{ seq: number; start: number; dur_s: number; cls: number; cls_name?: string; conf: number; flags: number; start_ms: number | null; acked?: boolean }>>([]);
+  const [appFrames, setAppFrames] = useState<Array<{ id: number; ts: number; dir: string; cmd: string; len: number; hex: string; summary: string }>>([]);
+  const [appFrameFilter, setAppFrameFilter] = useState<"biz" | "all">("biz");
+  const [relayCtrl, setRelayCtrl] = useState<{ enabled: boolean; agent_online: boolean; agent_status: string }>({ enabled: false, agent_online: false, agent_status: "offline" });
+  const [relayCtrlBusy, setRelayCtrlBusy] = useState(false);
+  const appFidRef = useRef(-1);
+  const sendSrvCmd = async (body: Record<string, unknown>, okMsg?: string) => {
+    try {
+      const r = await fetch(`http://${window.location.hostname}:8289/cmd`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      if (okMsg) message.success(okMsg);
+    } catch (e) {
+      message.error(`下发指令失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+  const toggleWinRelay = async (enabled: boolean) => {
+    setRelayCtrlBusy(true);
+    try {
+      const r = await fetch(`http://${window.location.hostname}:8289/relay/control`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled }),
+      });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const d = await r.json() as { enabled?: boolean; agent_online?: boolean };
+      setRelayCtrl((prev) => ({ ...prev, enabled: !!d.enabled, agent_online: d.agent_online ?? prev.agent_online }));
+      if (enabled) {
+        if (d.agent_online === false) {
+          message.warning("已开启推流开关，但 Windows 后台中继当前未在线");
+        } else {
+          message.success("已通知 Windows 后台开始推流到服务器");
+        }
+      } else {
+        message.info("已停止 Windows 后台推流");
+      }
+    } catch (e) {
+      message.error(`控制推流失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setRelayCtrlBusy(false);
+    }
+  };
   // 板子 0x07 的历史：跟服务端预测放一条时间轴上比
   const [boardEvents, setBoardEvents] = useState<BoardEvent[]>([]);
   const [segs, setSegs] = useState<PcSegment[]>([]);
@@ -70,6 +123,9 @@ export default function DeviceDebug() {
   const server = useRef<BtServer | null>(null);
   const rx = useRef<BtChar | null>(null);
   const lastSeq = useRef(0);
+  const baseMs5515 = useRef<number | null>(null);
+  const expectHzRef = useRef(expectHz);
+  expectHzRef.current = expectHz;
   const plotEl = useRef<HTMLDivElement>(null);
   const plot = useRef<uPlot | null>(null);
   const connectedAt = useRef(0);
@@ -77,7 +133,7 @@ export default function DeviceDebug() {
   const supported = !!bt() && window.isSecureContext;
   const addLog = (s: string) => setLog((l) => [`${new Date().toLocaleTimeString()}  ${s}`, ...l].slice(0, 200));
 
-  useEffect(() => setExpectHz(kind === "pc" ? 31.25 : 50), [kind]);
+  useEffect(() => setExpectHz(kind === "pc" ? 31.25 : (kind === "pc5515" || kind === "pc5515_srv") ? 25 : 50), [kind]);
 
   const write = async (frame: Uint8Array) => {
     const c = rx.current;
@@ -150,6 +206,49 @@ export default function DeviceDebug() {
   const autoAckRef = useRef(autoAck);
   autoAckRef.current = autoAck;
 
+  const writeWithResp = async (frame: Uint8Array) => {
+    const c = rx.current;
+    if (!c) return;
+    const buf = frame.slice().buffer as ArrayBuffer;
+    try {
+      if (c.writeValueWithResponse) await c.writeValueWithResponse(buf);
+      else await c.writeValue(buf);
+    } catch (e) {
+      addLog(`写入失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  const on5515Notify = (e: Event) => {
+    const dv = (e.target as unknown as BtChar).value!;
+    const f = parse5515Frame(new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength));
+    if (!f) return;
+    if (f.type === "info") {
+      setInfo5515(f.info);
+      addLog(`5515 信息帧：ch=${f.info.nCh} t=${f.info.nT} cls=${f.info.nClasses} hop=${f.info.hop} in_scale=${f.info.inScale.toPrecision(5)} out_scale=${f.info.outScale.toPrecision(5)} zp=${f.info.outZp}`);
+      return;
+    }
+    if (f.type === "result") {
+      const now = Date.now();
+      setRes5515({ ...f.result, at: now });
+      const mappedCls = PC5515.CLASS_TO_BOARD_CLS[f.result.cls] ?? -1;
+      const confPct = Math.round(f.result.conf * 100);
+      setBoardEvents((old) => [...old, { ts: now, cls: mappedCls, conf: confPct }].slice(-2000));
+      selfBehavSink.current?.push(now);
+      return;
+    }
+    if (f.type === "imu") {
+      const host = performance.now();
+      const dtMs = 1000 / (expectHzRef.current || 25);
+      for (const sm of f.samples) {
+        if (baseMs5515.current == null) {
+          baseMs5515.current = Date.now() - sm.tick * dtMs;
+        }
+        const dev = Math.round(baseMs5515.current + sm.tick * dtMs);
+        push({ host, dev, ax: sm.ax, ay: sm.ay, az: sm.az });
+      }
+    }
+  };
+
   const witStream = useRef(new WitStream());
   const onWitNotify = (e: Event) => {
     const dv = (e.target as unknown as BtChar).value!;
@@ -174,9 +273,12 @@ export default function DeviceDebug() {
   // 重连时浏览器可能给回同一个特征对象，再挂一次每个样本就收两遍（全是 0 ms 间隔）
   const pcRef = useRef(onPcNotify);
   pcRef.current = onPcNotify;
+  const pc5515Ref = useRef(on5515Notify);
+  pc5515Ref.current = on5515Notify;
   const witRef = useRef(onWitNotify);
   witRef.current = onWitNotify;
   const pcHandler = useRef((e: Event) => pcRef.current(e)).current;
+  const pc5515Handler = useRef((e: Event) => pc5515Ref.current(e)).current;
   const witHandler = useRef((e: Event) => witRef.current(e)).current;
   const hooked = useRef(new WeakSet<object>());
   const listen = async (c: BtChar, h: (e: Event) => void) => {
@@ -206,6 +308,16 @@ export default function DeviceDebug() {
         addLog("TX2（0203）订阅不了：这个固件可能没开原始采样镜像");
       }
       await timeSync();
+    } else if (kind === "pc5515") {
+      const svc = await srv.getPrimaryService(PC5515.service);
+      rx.current = await svc.getCharacteristic(PC5515.rx);
+      const tx = await svc.getCharacteristic(PC5515.tx);
+      await listen(tx, pc5515Handler);
+      await writeWithResp(Uint8Array.from([PC5515.CMD.WINDOW_STREAM, 0]));
+      await writeWithResp(Uint8Array.from([PC5515.CMD.RESULT_STREAM, 1]));
+      await writeWithResp(Uint8Array.from([PC5515.CMD.IMU_STREAM, 1]));
+      await writeWithResp(Uint8Array.from([PC5515.CMD.REQUEST_INFO, 0]));
+      addLog("已开启 5515 原始 IMU 流 + 实时推理结果流");
     } else {
       rx.current = null;
       witStream.current = new WitStream();
@@ -254,6 +366,9 @@ export default function DeviceDebug() {
     lastSeq.current = 0;
     setSegs([]);
     setBehav(null);
+    setInfo5515(null);
+    setRes5515(null);
+    baseMs5515.current = null;
     setBoardEvents([]);
     setNoRawHint(false);
     await attach(dev);
@@ -264,9 +379,13 @@ export default function DeviceDebug() {
     if (!b) return;
     setStatus("connecting");
     try {
-      const dev = await b.requestDevice(kind === "pc"
-        ? { filters: [{ namePrefix: "HICC" }, { services: [PC.service] }], optionalServices: [PC.service] }
-        : { filters: [{ namePrefix: "WT" }], optionalServices: WIT.services });
+      const dev = await b.requestDevice(
+        kind === "pc"
+          ? { filters: [{ namePrefix: "HICC" }, { services: [PC.service] }], optionalServices: [PC.service] }
+          : kind === "pc5515"
+            ? { filters: [{ namePrefix: "CNN" }, { services: [PC5515.service] }], optionalServices: [PC5515.service] }
+            : { filters: [{ namePrefix: "WT" }], optionalServices: WIT.services }
+      );
       await useDevice(dev);
     } catch (e) {
       setStatus("idle");
@@ -326,8 +445,131 @@ export default function DeviceDebug() {
     window.addEventListener("beforeunload", h);
     return () => window.removeEventListener("beforeunload", h);
   }, [status]);
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent("smart-label:ble-status", { detail: { connected: status === "connected", devName } }));
+  }, [status, devName]);
 
   const disconnect = () => { userClosed.current = true; server.current?.disconnect(); setStatus("idle"); };
+  // 5515 服务器实时流模式：每秒自动从 8289 端口增量拉取 pc/recv.py 推上来的数据，完全无需浏览器蓝牙弹窗
+  const srvCursor = useRef<{ session: string; seq: number; win: number }>({ session: "", seq: -1, win: -1 });
+  const [srvStreamActive, setSrvStreamActive] = useState(false);
+  useEffect(() => {
+    if (kind !== "pc5515_srv") {
+      setSrvStreamActive(false);
+      return;
+    }
+    let alive = true;
+    srvCursor.current = { session: "", seq: -1, win: -1 };
+    baseMs5515.current = null;
+    samples.current = [];
+    total.current = 0;
+    resetSess();
+    setBoardEvents([]);
+    setRes5515(null);
+    setInfo5515(null);
+    const streamBase = `http://${window.location.hostname}:8289`;
+    const poll = async () => {
+      try {
+        const cur = srvCursor.current;
+        const url = `${streamBase}/since?seq=${cur.seq}&win=${cur.win}&fid=${appFidRef.current}&session=${encodeURIComponent(cur.session)}`;
+        const r = await fetch(url);
+        if (!alive || !r.ok) return;
+        const d = await r.json() as {
+          ok?: boolean; session?: string | null; active?: boolean;
+          info?: { out_scale?: number; out_zp?: number; n_ch?: number; n_t?: number; n_classes?: number; in_scale?: number; hop?: number } | null;
+          imu?: Array<{ seq: number; tick: number; ax_g?: number; ay_g?: number; az_g?: number; ax?: number; ay?: number; az?: number; ts?: number }>;
+          results?: Array<{ window: number; class_id: number; src: string; conf: number; probs: number[]; ts?: number }>;
+          segments?: Array<{ seq: number; start: number; dur_s: number; cls: number; cls_name?: string; conf: number; flags: number; start_ms: number | null; acked?: boolean }>;
+          frames?: Array<{ id: number; ts: number; dir: string; cmd: string; len: number; hex: string; summary: string }>;
+          relay?: { device_name?: string | null; protocol?: string; auto_ack?: boolean; raw_stream?: boolean; live_07?: boolean; time_synced?: boolean; clock_drift_s?: number | null; board_time_s?: number | null; connected?: boolean } | null;
+          relay_control?: { enabled: boolean; agent_online: boolean; agent_status: string } | null;
+        };
+        if (!alive) return;
+        const act = !!d.active;
+        setSrvStreamActive(act);
+        setStatus(act ? "connected" : "idle");
+        if (act) setDevName(d.relay?.device_name ? `${d.relay.device_name} (实时流)` : "5515 (实时流)");
+        if (d.relay) setAppRelay(d.relay);
+        if (d.relay_control) setRelayCtrl(d.relay_control);
+        if (d.segments) {
+          setAppSegs(d.segments);
+          setSegs(d.segments.map((sg) => ({
+            seq: sg.seq, start: sg.start, durS: sg.dur_s,
+            cls: PC5515.CLASS_TO_BOARD_CLS[sg.cls] ?? sg.cls,
+            conf: sg.conf, flags: sg.flags, startMs: sg.start_ms,
+          })));
+        }
+        if (d.frames && d.frames.length) {
+          appFidRef.current = d.frames[d.frames.length - 1].id;
+          setAppFrames((old) => [...d.frames!.slice().reverse(), ...old].slice(0, 120));
+        }
+        if (d.session && d.session !== cur.session) {
+          cur.session = d.session;
+          cur.seq = -1;
+          cur.win = -1;
+          appFidRef.current = -1;
+          baseMs5515.current = null;
+          samples.current = [];
+          total.current = 0;
+          resetSess();
+          setBoardEvents([]);
+          setAppFrames([]);
+          addLog(`已接入 5515 服务器实时流：${d.session}`);
+        }
+        if (d.info && d.info.out_scale != null) {
+          setInfo5515({
+            outScale: d.info.out_scale,
+            outZp: d.info.out_zp ?? 0,
+            nCh: d.info.n_ch ?? 5,
+            nT: d.info.n_t ?? 100,
+            nClasses: d.info.n_classes ?? 4,
+            inScale: d.info.in_scale ?? 1,
+            hop: d.info.hop ?? 24,
+          });
+        }
+        const host = performance.now();
+        const dtMs = 1000 / (expectHzRef.current || 25);
+        for (const sm of d.imu ?? []) {
+          if (baseMs5515.current == null) {
+            const tsMs = sm.ts ? sm.ts * 1000 : Date.now();
+            baseMs5515.current = tsMs - sm.tick * dtMs;
+          }
+          const dev = Math.round(baseMs5515.current + sm.tick * dtMs);
+          const ax = sm.ax_g ?? sm.ax ?? 0;
+          const ay = sm.ay_g ?? sm.ay ?? 0;
+          const az = sm.az_g ?? sm.az ?? 0;
+          push({ host, dev, ax, ay, az });
+          if (sm.seq > cur.seq) cur.seq = sm.seq;
+        }
+        for (const rs of d.results ?? []) {
+          const at = rs.ts ? Math.round(rs.ts * 1000) : Date.now();
+          setRes5515({
+            winIdx: rs.window,
+            cls: rs.class_id,
+            src: rs.src === "gate" ? "gate" : "cnn",
+            conf: rs.conf,
+            scores: [0, 0, 0, 0],
+            probs: rs.probs,
+            at,
+          });
+          const mappedCls = PC5515.CLASS_TO_BOARD_CLS[rs.class_id] ?? -1;
+          setBoardEvents((old) => [...old, { ts: at, cls: mappedCls, conf: Math.round(rs.conf * 100) }].slice(-2000));
+          selfBehavSink.current?.push(at);
+          if (rs.window > cur.win) cur.win = rs.window;
+        }
+      } catch {
+        if (alive) {
+          setSrvStreamActive(false);
+          setStatus("idle");
+        }
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => { void poll(); }, 1000);
+    return () => { alive = false; window.clearInterval(timer); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [kind]);
+
   useEffect(() => () => { userClosed.current = true; server.current?.disconnect(); }, []);
 
   // 每秒评估一次 + 刷新波形（不在每个样本上重画）
@@ -378,9 +620,9 @@ export default function DeviceDebug() {
     rec.current = null;
     setRecording(false);
     if (!rows.length) { message.info("没录到数据"); return; }
-    const head = kind === "pc" ? "t_dev_ms,ax_g,ay_g,az_g,t_host_ms" : "t_chip_ms,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,t_host_ms";
+    const head = kind !== "wit" ? "t_dev_ms,ax_g,ay_g,az_g,t_host_ms" : "t_chip_ms,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,t_host_ms";
     const t0 = performance.timeOrigin;
-    const lines = rows.map((s) => kind === "pc"
+    const lines = rows.map((s) => kind !== "wit"
       ? `${s.dev ?? ""},${s.ax.toFixed(4)},${s.ay.toFixed(4)},${s.az.toFixed(4)},${Math.round(t0 + s.host)}`
       : `${s.dev ?? ""},${s.ax.toFixed(4)},${s.ay.toFixed(4)},${s.az.toFixed(4)},${s.gx?.toFixed(2)},${s.gy?.toFixed(2)},${s.gz?.toFixed(2)},${Math.round(t0 + s.host)}`);
     const blob = new Blob([[head, ...lines].join("\n")], { type: "text/csv" });
@@ -404,9 +646,32 @@ export default function DeviceDebug() {
     <div>
       <Space wrap style={{ marginBottom: 12 }}>
         <Typography.Title level={4} style={{ margin: 0 }}>设备调试</Typography.Title>
-        <Segmented value={kind} onChange={(v) => setKind(v as Kind)} disabled={status !== "idle"}
-          options={[{ value: "pc", label: "自制项圈" }, { value: "wit", label: "WitMotion" }]} />
-        {status === "connected"
+        <Segmented value={kind} onChange={(v) => setKind(v as Kind)} disabled={status !== "idle" && kind !== "pc5515_srv"}
+          options={[
+            { value: "pc", label: "自制项圈 5513" },
+            { value: "pc5515", label: "自制项圈 5515" },
+            { value: "pc5515_srv", label: "5515 实时流" },
+            { value: "wit", label: "WitMotion" },
+          ]} />
+        {kind === "pc5515_srv" ? (
+          <Space size={8} wrap>
+            {relayCtrl.enabled || srvStreamActive ? (
+              <>
+                <Button danger loading={relayCtrlBusy} onClick={() => void toggleWinRelay(false)}>停止 Win 推流</Button>
+                {srvStreamActive
+                  ? <Tag color="success" style={{ margin: 0, padding: "3px 10px", fontSize: 13 }}>● Win 推流在线（{appRelay?.device_name || "HICC_PetCollar"}）</Tag>
+                  : <Tag color="processing" style={{ margin: 0, padding: "3px 10px", fontSize: 13 }}>◌ Win 后台正在连接 5515...</Tag>}
+              </>
+            ) : (
+              <>
+                <Button type="primary" loading={relayCtrlBusy} onClick={() => void toggleWinRelay(true)}>启动 Win 推流</Button>
+                {relayCtrl.agent_online
+                  ? <Tag color="default" style={{ margin: 0, padding: "3px 10px", fontSize: 13 }}>○ Windows 后台待机就绪（点按钮即连）</Tag>
+                  : <Tag color="warning" style={{ margin: 0, padding: "3px 10px", fontSize: 13 }}>○ Windows 中继未运行</Tag>}
+              </>
+            )}
+          </Space>
+        ) : status === "connected"
           ? <Button danger onClick={disconnect}>断开 {devName}</Button>
           : <Button type="primary" loading={status === "connecting"} disabled={!supported} onClick={connect}>连接设备</Button>}
         {status === "idle" && canQuick && (
@@ -443,7 +708,7 @@ export default function DeviceDebug() {
         )}
       </Space>
 
-      {!supported && (
+      {!supported && kind !== "pc5515_srv" && (
         <Alert type="warning" showIcon style={{ marginBottom: 12 }}
           // http 页面上 Chrome 根本不给 navigator.bluetooth，所以先判是不是 http，别误报成「浏览器不支持」
           message={!window.isSecureContext
@@ -519,6 +784,30 @@ export default function DeviceDebug() {
               ) : <Typography.Text type="secondary">还没收到（约 5 秒一条）</Typography.Text>}
             </Card>
           )}
+          {(kind === "pc5515" || kind === "pc5515_srv") && (
+            <Card size="small" title="当前行为（5515 实时推理）" style={{ marginTop: 12 }}>
+              {res5515 ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <Space wrap>
+                    <Tag color={res5515.cls === 3 ? "red" : res5515.cls === 2 ? "orange" : res5515.cls === 1 ? "green" : "default"} style={{ fontSize: 16, padding: "4px 12px" }}>
+                      {PC5515.CLASS_NAMES[res5515.cls] ?? `?${res5515.cls}`}
+                    </Tag>
+                    <Tag color={res5515.src === "gate" ? "blue" : "purple"}>{res5515.src === "gate" ? "gate 门控" : "cnn 模型"}</Tag>
+                    <span>{(res5515.conf * 100).toFixed(1)}%</span>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>win #{res5515.winIdx} · {new Date(res5515.at).toLocaleTimeString()}</Typography.Text>
+                  </Space>
+                  <div style={{ fontSize: 12, color: token.colorTextSecondary }}>
+                    概率：{PC5515.CLASS_NAMES.map((n, i) => `${n} ${(res5515.probs[i] * 100).toFixed(1)}%`).join(" · ")}
+                  </div>
+                  {info5515 && (
+                    <div style={{ fontSize: 11, color: token.colorTextTertiary }}>
+                      量化信息：ch={info5515.nCh} t={info5515.nT} hop={info5515.hop} in_scale={info5515.inScale.toPrecision(4)} out_scale={info5515.outScale.toPrecision(4)} zp={info5515.outZp}
+                    </div>
+                  )}
+                </div>
+              ) : <Typography.Text type="secondary">还没收到（连上后自动开启结果流）</Typography.Text>}
+            </Card>
+          )}
         </Col>
       </Row>
       <Row gutter={12}>
@@ -553,10 +842,125 @@ export default function DeviceDebug() {
         device={devName} expectHz={expectHz} hasRaw={count > 0 && !noRawHint} />
       {kind === "pc" ? (
         <DeviceServerCompare getSamples={() => samples.current} boardEvents={boardEvents} segs={segs} hz={expectHz} connected={status === "connected"} />
+      ) : (kind === "pc5515" || kind === "pc5515_srv") ? (
+        <DeviceServerCompare board={true} axes={3} preferredModel="train82" boardEvents={boardEvents} segs={segs} hz={expectHz} connected={status === "connected"}
+          getSamples={() => samples.current.map((x) => ({ ...x, dev: x.dev ?? performance.timeOrigin + x.host }))} />
       ) : (
         // WitMotion：没有板子的识别结果，只比服务端 / 端侧；时间用接收端的，带角速度（6 轴模型能用上）
         <DeviceServerCompare board={false} axes={6} boardEvents={[]} segs={[]} hz={expectHz} connected={status === "connected"}
           getSamples={() => samples.current.map((x) => ({ ...x, dev: x.dev ?? performance.timeOrigin + x.host }))} />
+      )}
+      {kind === "pc5515_srv" && (
+        <Card
+          size="small"
+          style={{ marginTop: 12 }}
+          title={
+            <Space size={8} wrap>
+              <span>App 联调模拟器（55 AA 正式协议 · 双向透传）</span>
+              <Tag color={appRelay?.connected ? "success" : "default"}>{appRelay?.device_name ?? "未连接"}</Tag>
+              <Tag color={appRelay?.time_synced ? "blue" : "warning"}>{appRelay?.time_synced ? "已校时 (UTC)" : "未校时"}</Tag>
+              {appRelay?.clock_drift_s != null && (
+                <Tooltip title={`板子时钟与本机时间差（正=板子快，负=板子慢）；板子时刻 ${appRelay.board_time_s ? new Date(appRelay.board_time_s * 1000).toLocaleTimeString() : "--"}`}>
+                  <Tag color={Math.abs(appRelay.clock_drift_s) < 2 ? "success" : Math.abs(appRelay.clock_drift_s) < 10 ? "warning" : "error"}>
+                    时钟差 {appRelay.clock_drift_s >= 0 ? "+" : ""}{appRelay.clock_drift_s.toFixed(1)}s
+                  </Tag>
+                </Tooltip>
+              )}
+            </Space>
+          }
+          extra={
+            <Space size={12} wrap>
+              <Button size="small" type="primary" ghost onClick={() => void sendSrvCmd({ type: "time_sync" }, "已下发 0x06 校时")}>
+                下发 0x06 校时
+              </Button>
+              <Space size={4}>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>自动确认 0x0A</Typography.Text>
+                <Switch size="small" checked={appRelay?.auto_ack ?? true}
+                  onChange={(v) => void sendSrvCmd({ type: "set_auto_ack", enabled: v }, v ? "已开启自动确认 0x0A" : "已关闭自动确认（可测试断连 Flash 补发）")} />
+              </Space>
+              <Space size={4}>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>调试原始流 0x08 (TX2)</Typography.Text>
+                <Switch size="small" checked={appRelay?.raw_stream ?? true}
+                  onChange={(v) => void sendSrvCmd({ type: "set_raw_stream", enabled: v }, v ? "已开启 TX2 0x08 原始流（算法调试模式）" : "已关闭 TX2 0x08（纯正式 App 模式）")} />
+              </Space>
+              <Space size={4}>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>每秒 0x07</Typography.Text>
+                <Switch size="small" checked={appRelay?.live_07 ?? false}
+                  onChange={(v) => {
+                    if (v) setAppFrameFilter("all");
+                    void sendSrvCmd({ type: "set_live_07", enabled: v }, v ? "已开启每秒 0x07 实时刷屏（算法调试）" : "已切换为仅状态变化发 0x07（省电正式模式）");
+                  }} />
+              </Space>
+            </Space>
+          }
+        >
+          <Row gutter={[12, 12]}>
+            <Col xs={24} lg={12}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                <Typography.Text strong style={{ fontSize: 12 }}>0x09 行为片段（Flash 存储 / 断连补发）· {appSegs.length} 条</Typography.Text>
+                <Button size="small" type="text" onClick={() => { setAppSegs([]); void sendSrvCmd({ type: "clear_segments" }); }}>清空</Button>
+              </div>
+              <Table
+                size="small"
+                rowKey="seq"
+                dataSource={appSegs}
+                pagination={{ pageSize: 6, size: "small", hideOnSinglePage: true }}
+                columns={[
+                  { title: "seq", dataIndex: "seq", width: 56 },
+                  {
+                    title: "开始时间", dataIndex: "start_ms", width: 140,
+                    render: (v: number | null, r) => (
+                      <Space size={4}>
+                        <span>{v ? new Date(v).toLocaleTimeString() : "未知"}</span>
+                        <Tag style={{ margin: 0, fontSize: 10 }}>{(r.flags & 1) ? "Unix" : "相对"}</Tag>
+                      </Space>
+                    ),
+                  },
+                  { title: "时长", dataIndex: "dur_s", width: 64, render: (v: number) => `${v}s` },
+                  {
+                    title: "行为", dataIndex: "cls_name", width: 84,
+                    render: (v: string, r) => (
+                      <Tag color={r.cls === 0 ? "default" : r.cls === 1 ? "blue" : r.cls === 2 ? "green" : "red"} style={{ margin: 0 }}>
+                        {v || r.cls}
+                      </Tag>
+                    ),
+                  },
+                  { title: "置信度", dataIndex: "conf", width: 60, render: (v: number) => `${v}%` },
+                  {
+                    title: "0x0A 确认", key: "ack", width: 100,
+                    render: (_: unknown, r) => r.acked
+                      ? <Tag color="success" style={{ margin: 0 }}>已确认</Tag>
+                      : <Button size="small" type="link" style={{ padding: 0 }} onClick={() => void sendSrvCmd({ type: "ack", seq: r.seq }, `已发 0x0A 确认 seq=${r.seq}`)}>发 0x0A 确认</Button>,
+                  },
+                ]}
+              />
+            </Col>
+            <Col xs={24} lg={12}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6, gap: 8 }}>
+                <Typography.Text strong style={{ fontSize: 12 }}>55 AA 00 协议帧抓包（TX / RX）· {appFrames.length} 条</Typography.Text>
+                <Space size={6}>
+                  <Segmented size="small" value={appFrameFilter} onChange={(v) => setAppFrameFilter(v as "biz" | "all")}
+                    options={[{ label: "仅业务包", value: "biz" }, { label: "全部帧", value: "all" }]} />
+                  <Button size="small" type="text" onClick={() => { setAppFrames([]); void sendSrvCmd({ type: "clear_frames" }); }}>清空</Button>
+                </Space>
+              </div>
+              <Table
+                size="small"
+                rowKey="id"
+                dataSource={appFrameFilter === "all" ? appFrames : appFrames.filter((f, idx, arr) => f.cmd !== "0x07" || idx === arr.length - 1 || arr[idx + 1]?.cmd !== "0x07" || arr[idx + 1]?.summary !== f.summary)}
+                scroll={{ y: 220 }}
+                pagination={false}
+                columns={[
+                  { title: "时刻", dataIndex: "ts", width: 76, render: (v: number) => new Date(v * 1000).toLocaleTimeString() },
+                  { title: "方向", dataIndex: "dir", width: 52, render: (v: string) => <Tag color={v === "TX" ? "cyan" : "purple"} style={{ margin: 0 }}>{v}</Tag> },
+                  { title: "命令", dataIndex: "cmd", width: 56 },
+                  { title: "解析", dataIndex: "summary", ellipsis: true },
+                  { title: "原始 Hex", dataIndex: "hex", width: 150, ellipsis: true, render: (v: string) => <Typography.Text code style={{ fontSize: 11 }}>{v}</Typography.Text> },
+                ]}
+              />
+            </Col>
+          </Row>
+        </Card>
       )}
       {kind === "pc" && (
         <Card size="small" title={`行为片段（0x09）· ${segs.length} 条`} style={{ marginTop: 12 }}
