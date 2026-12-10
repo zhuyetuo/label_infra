@@ -195,6 +195,7 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
 
   // ── 单路画面全屏 + 半透明可拖拽 IMU 浮动框（退出全屏自动一并退出）──
   const [fsIdx, setFsIdx] = useState<number | null>(null);
+  const fsPendingIdxRef = useRef<number>(0);
   const [fsHud, setFsHud] = useState({
     x: 80, y: 520, w: 840, opacity: 0.65, collapsed: false,
     fullRange: false, allChannels: false,
@@ -269,9 +270,8 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
         setFsIdx(null);
         return;
       }
-      const wIdx = wrapperRefs.current.findIndex((w) => w === el);
-      if (wIdx >= 0) {
-        setFsIdx(wIdx);
+      if (el === rowRef.current) {
+        setFsIdx(fsPendingIdxRef.current);
         const vw = window.innerWidth || 1280;
         const vh = window.innerHeight || 720;
         const w = Math.min(860, Math.max(460, vw - 80));
@@ -283,11 +283,12 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
         }));
         return;
       }
-      // 若浏览器原生把 <video> 本身全屏了，立刻切回外层 wrapper 全屏，确保浮动框能叠在上面
+      // 若浏览器原生把 <video> 本身全屏了，立刻切回外层 rowRef 全屏，确保浮动框和视角切换条能叠在上面
       const vIdx = refs.current.findIndex((v) => v === el);
-      if (vIdx >= 0 && wrapperRefs.current[vIdx]) {
+      if (vIdx >= 0 && rowRef.current) {
+        fsPendingIdxRef.current = vIdx;
         document.exitFullscreen().then(() => {
-          wrapperRefs.current[vIdx]?.requestFullscreen().catch(() => {});
+          rowRef.current?.requestFullscreen().catch(() => {});
         }).catch(() => {});
       }
     };
@@ -296,13 +297,20 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
   }, []);
 
   const toggleCamFullscreen = (i: number) => {
-    const target = wrapperRefs.current[i];
+    const target = rowRef.current;
     if (!target) return;
-    if (document.fullscreenElement === target) {
+    if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
     } else {
+      fsPendingIdxRef.current = i;
       target.requestFullscreen().catch(() => {});
     }
+  };
+
+  const switchFullscreenCam = (j: number) => {
+    if (j === fsIdx || !videos[j]) return;
+    fsPendingIdxRef.current = j;
+    setFsIdx(j);
   };
 
   const startFsHudDrag = (e: React.MouseEvent, mode: "move" | "resize") => {
@@ -1430,10 +1438,10 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
           onDoubleClick={() => setFlt({ on: false })}
           // 标题栏叠在画面上、半透明，只在鼠标放到浮窗上时出现：平时整个浮窗都是画面
           style={{
-            position: "absolute", top: 0, left: 0, right: 0, zIndex: 4,
-            display: "flex", alignItems: "center", gap: 6, padding: "2px 6px",
+            position: "absolute", top: 0, left: 0, right: 0, zIndex: 30,
+            display: "flex", alignItems: "center", gap: 4, padding: "3px 6px",
             cursor: flt.locked ? "default" : "move", userSelect: "none", color: "#fff", fontSize: 12,
-            background: "linear-gradient(rgba(0,0,0,.6), rgba(0,0,0,0))",
+            background: "linear-gradient(rgba(0,0,0,.72), rgba(0,0,0,0))",
             opacity: fltHover ? 1 : 0, transition: "opacity .15s",
           }}
         >
@@ -1445,8 +1453,8 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
                   <Tooltip key={o.text} title={o.key ? `只看 ${o.key}，放大铺满浮窗（别的几路后台照常同步）` : "几路并排看"}>
                     <span
                       onClick={() => setFlt({ solo: o.key })}
-                      style={{ cursor: "pointer", padding: "0 6px", borderRadius: 3, fontSize: 12, lineHeight: "20px",
-                        background: on ? "rgba(146,84,222,.9)" : "rgba(255,255,255,.12)", color: "#fff" }}
+                      style={{ cursor: "pointer", padding: "0 6px", borderRadius: 3, fontSize: 12, lineHeight: "20px", whiteSpace: "nowrap", flexShrink: 0,
+                        background: on ? "rgba(146,84,222,.9)" : "rgba(255,255,255,.16)", color: "#fff" }}
                     >
                       {o.text}
                     </span>
@@ -1473,12 +1481,16 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
               </span>
             ))}
           </div>
+          <Tooltip title="带 IMU 波形全屏放大当前画面">
+            <Button size="small" type="text" style={{ color: "#fff", flexShrink: 0 }} icon={<ExpandOutlined />}
+              onMouseDown={(e) => e.stopPropagation()} onClick={() => toggleCamFullscreen(soloIdx >= 0 ? soloIdx : 0)} />
+          </Tooltip>
           <Tooltip title={flt.locked ? "解锁：可以拖动 / 改大小" : "锁住位置和大小，免得误拖"}>
-            <Button size="small" type="text" style={{ color: "#fff" }} icon={flt.locked ? <LockOutlined /> : <UnlockOutlined />}
+            <Button size="small" type="text" style={{ color: "#fff", flexShrink: 0 }} icon={flt.locked ? <LockOutlined /> : <UnlockOutlined />}
               onMouseDown={(e) => e.stopPropagation()} onClick={() => setFlt({ locked: !flt.locked })} />
           </Tooltip>
           <Tooltip title="放回页面里">
-            <Button size="small" type="text" style={{ color: "#fff" }} icon={<BlockOutlined />}
+            <Button size="small" type="text" style={{ color: "#fff", flexShrink: 0 }} icon={<BlockOutlined />}
               onMouseDown={(e) => e.stopPropagation()} onClick={() => setFlt({ on: false })} />
           </Tooltip>
         </div>
@@ -1487,7 +1499,9 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
         ref={rowRef}
         className={fill ? "ws-videos-row" : undefined}
         style={
-          fill
+          fsIdx != null
+            ? { display: "flex", width: "100%", height: "100%", background: "#000", position: "relative" }
+            : fill
             ? // justifyContent:center 把整排在水平方向居中：算出来的总宽度可能比容器窄
               // （高度先顶到头的情况），留出来的空隙左右对半分，不会挤到一边。
               // 拖过把手之后 customHeight 生效，三路视频靠 rowSize 的 ResizeObserver
@@ -1514,7 +1528,11 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
             <div
               key={v.label}
               style={
-                fill && !shown(i)
+                fsIdx != null
+                  ? fsIdx === i
+                    ? { width: "100%", height: "100%", flex: "1 1 100%", display: "flex", position: "relative" }
+                    : { display: "none" }
+                  : fill && !shown(i)
                   ? { display: "none" }
                   : fill
                   ? pixelSize
@@ -1529,7 +1547,9 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
                   wrapperRefs.current[i] = el;
                 }}
                 style={
-                  fill
+                  fsIdx === i
+                    ? { width: "100%", height: "100%", display: "flex", overflow: "hidden", position: "relative", background: "#000" }
+                    : fill
                     ? // overflow:hidden 是关键：放大后的画面只能在自己这一格里放大/拖动，
                       // 不能溢出去盖住旁边两路
                       { flex: 1, minWidth: 0, display: "flex", overflow: "hidden", position: "relative", background: "#000" }
@@ -1557,7 +1577,8 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
                       : { width: "100%", maxHeight: "45vh", display: "block", transformOrigin: "center" }),
                   }}
                 />
-                {/* 全屏按钮：全屏外层 wrapper，进入全屏后自动浮出半透明可拖拽 IMU 波形与倍速控制框 */}
+                {/* 全屏按钮：非浮窗模式或已进入全屏时显示在右上角；浮窗模式下已收纳进顶部工具栏，不遮挡解锁按钮 */}
+                {(!floating || fsIdx === i) && (
                 <Tooltip title={fsIdx === i ? "退出全屏（浮动框一并退出）" : "全屏放大画面（带半透明可拖拽 IMU 波形与倍速控制）"}>
                   <button
                     type="button"
@@ -1589,6 +1610,53 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
                     <span>{fsIdx === i ? "退出全屏" : "全屏"}</span>
                   </button>
                 </Tooltip>
+                )}
+                {/* 全屏左上角视角切换条：多视角时直接切视角，不用先退出全屏 */}
+                {fsIdx === i && videos.length > 1 && (
+                  <div
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                    style={{
+                      position: "absolute",
+                      top: 8,
+                      left: 10,
+                      zIndex: 25,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 4,
+                      padding: "3px 5px",
+                      borderRadius: 6,
+                      background: "rgba(0,0,0,0.55)",
+                      border: "1px solid rgba(255,255,255,0.22)",
+                      backdropFilter: "blur(4px)",
+                    }}
+                  >
+                    {videos.map((vv, j) => (
+                      <button
+                        key={vv.label}
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          switchFullscreenCam(j);
+                        }}
+                        style={{
+                          padding: "2px 10px",
+                          borderRadius: 4,
+                          border: "none",
+                          cursor: "pointer",
+                          fontSize: 12,
+                          lineHeight: "20px",
+                          whiteSpace: "nowrap",
+                          background: j === i ? "rgba(146,84,222,0.92)" : "rgba(255,255,255,0.12)",
+                          color: "#fff",
+                          fontWeight: j === i ? 600 : 400,
+                        }}
+                      >
+                        {vv.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 {/* 全屏专属半透明可拖拽浮动框：播放倍速 + 可左右拖动的 IMU 波形；退出全屏自动卸载 */}
                 {fsIdx === i && (
                   <div

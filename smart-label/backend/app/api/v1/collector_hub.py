@@ -1,0 +1,253 @@
+"""采集机实时心跳与多机蓝牙智能漫游 API。"""
+from __future__ import annotations
+
+from datetime import date as _date
+import os
+from pathlib import Path
+import re
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import FileResponse, Response
+from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.deps import get_current_user, require_role
+from app.db.session import get_db
+from app.models.user import User, UserRole
+from app.schemas.envelope import ok
+from app.services import collector_hub_service as hub
+
+SNAP_DIR = hub.HUB_DIR / "snapshots"
+_SAFE_RE = re.compile(r"^[A-Za-z0-9_.\-\u4e00-\u9fff]+$")
+
+# 供采集机通过公司 VPN 无登录态上报心跳与拉取归属指令
+open_router = APIRouter(prefix="/collector", tags=["collector-hub"])
+
+# 供 Web 管理台查看状态、人工切换归属与总开关
+router = APIRouter(
+    prefix="/collector",
+    tags=["collector-hub"],
+    dependencies=[Depends(get_current_user)],
+)
+
+
+class ImuStatusIn(BaseModel):
+    imu: str
+    mac: str = ""
+    dog_name: str = ""
+    connected: bool = False
+    hz: float = 0.0
+    rssi: float | None = None
+    still_sec: float = 0.0
+
+
+class CameraStatusIn(BaseModel):
+    label: str
+    connected: bool = True
+    fps: float = 0.0
+    down_sec: float = 0.0
+
+
+class HeartbeatIn(BaseModel):
+    collector_id: str
+    hostname: str = ""
+    site: str = ""
+    role: str | None = None
+    cameras: list[CameraStatusIn] = Field(default_factory=list)
+    imus: list[ImuStatusIn] = Field(default_factory=list)
+
+
+class PinIn(BaseModel):
+    imu: str
+    collector_id: str = "auto"
+
+
+class ConfigIn(BaseModel):
+    roam_enabled: bool | None = None
+    outdoor_min_rssi: int | None = None
+    auto_sync_nas: bool | None = None
+
+
+@open_router.post("/heartbeat")
+async def collector_heartbeat(body: HeartbeatIn, request: Request):
+    ip = request.client.host if request.client else ""
+    res = hub.process_heartbeat(body.model_dump(), client_ip=ip)
+    return ok(res)
+
+
+_SNAP_MEM: dict[str, bytes] = {}
+_LOCAL_SNAP_DIR = Path("/tmp/collector_snapshots")
+
+
+@open_router.post("/snapshot/{collector_id}/{cam_label}")
+async def upload_camera_snapshot(collector_id: str, cam_label: str, request: Request):
+    if not _SAFE_RE.match(collector_id) or not _SAFE_RE.match(cam_label):
+        raise HTTPException(status_code=400, detail="invalid id")
+    raw = await request.body()
+    if not raw or len(raw) > 512 * 1024:
+        raise HTTPException(status_code=400, detail="invalid image size")
+    key = f"{collector_id}__{cam_label}"
+    _SNAP_MEM[key] = raw
+    try:
+        _LOCAL_SNAP_DIR.mkdir(parents=True, exist_ok=True)
+        dst = _LOCAL_SNAP_DIR / f"{key}.jpg"
+        tmp = dst.with_suffix(".tmp")
+        tmp.write_bytes(raw)
+        os.replace(tmp, dst)
+    except Exception:
+        pass
+    return ok({"saved": True, "bytes": len(raw)})
+
+
+@open_router.get("/snapshot/{collector_id}/{cam_label}")
+async def get_camera_snapshot(collector_id: str, cam_label: str):
+    if not _SAFE_RE.match(collector_id) or not _SAFE_RE.match(cam_label):
+        raise HTTPException(status_code=400, detail="invalid id")
+    key = f"{collector_id}__{cam_label}"
+    raw = _SNAP_MEM.get(key)
+    if raw is None:
+        for d in (_LOCAL_SNAP_DIR, SNAP_DIR):
+            f = d / f"{key}.jpg"
+            try:
+                if f.exists():
+                    raw = f.read_bytes()
+                    if raw:
+                        _SNAP_MEM[key] = raw
+                        break
+            except Exception:
+                continue
+    if not raw:
+        raise HTTPException(status_code=404, detail="no snapshot yet")
+    return Response(content=raw, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@router.get("/status")
+async def collector_status(db: AsyncSession = Depends(get_db)):
+    data = hub.get_hub_status()
+    # 自动按平台狗档案实时补全每个 IMU 对应的真实狗名与品种（直读 dogs 表，改名即刻生效）
+    try:
+        from app.services.dog_name_service import dog_index
+        from app.services.skin_suite_service import _load_dog_profiles, canonical_dog_name
+
+        idx = await dog_index(db)
+        dog_map = idx.global_map
+        profiles = await _load_dog_profiles(db)
+        today_str = _date.today().isoformat()
+        for c in data.get("collectors") or []:
+            for im in c.get("imus") or []:
+                imu_upper = str(im.get("imu") or "").strip().upper()
+                if not imu_upper:
+                    continue
+                dname = canonical_dog_name(imu_upper, dog_map, date_str=today_str)
+                if dname and dname != imu_upper:
+                    im["dog_name"] = dname
+                    prof = profiles.get(dname) or {}
+                    im["dog_breed"] = prof.get("dog_breed", "")
+    except Exception:
+        pass
+    return ok(data)
+
+
+class HandoverIn(BaseModel):
+    imu: str
+    from_collector: str = ""
+    to_collector: str = ""
+    hold_sec: int = 120
+
+
+@router.post("/handover")
+async def collector_handover(body: HandoverIn):
+    try:
+        return ok(hub.force_handover_imu(body.imu, body.from_collector, body.to_collector, body.hold_sec))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/pin")
+async def collector_pin(body: PinIn):
+    return ok(hub.set_imu_pin(body.imu, body.collector_id))
+
+
+class RestartIn(BaseModel):
+    collector_id: str
+    action: str = "restart"
+
+
+class SyncActionIn(BaseModel):
+    action: str
+    collector_id: str = ""
+    day_dir: str = ""
+
+
+@router.post("/config")
+async def collector_config(body: ConfigIn):
+    return ok(hub.set_roam_config(roam_enabled=body.roam_enabled, outdoor_min_rssi=body.outdoor_min_rssi, auto_sync_nas=body.auto_sync_nas))
+
+
+@router.post("/restart", dependencies=[Depends(require_role(UserRole.admin, UserRole.super_admin))])
+async def collector_restart(body: RestartIn, user: User = Depends(get_current_user)):
+    try:
+        res = hub.request_collector_restart(body.collector_id, requested_by=user.username, action=body.action)
+        return ok(res)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/sync-status")
+async def collector_sync_status():
+    return ok(hub.get_sync_status())
+
+
+@router.post("/sync-action", dependencies=[Depends(require_role(UserRole.admin, UserRole.super_admin))])
+async def collector_sync_action(body: SyncActionIn, user: User = Depends(get_current_user)):
+    try:
+        res = hub.request_sync_action(
+            action=body.action,
+            collector_id=body.collector_id,
+            day_dir=body.day_dir,
+            requested_by=user.username,
+        )
+        return ok(res)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+class ImuDiagnoseIn(BaseModel):
+    collector_id: str
+    imu_label: str
+
+
+@router.post("/imu-diagnose")
+async def collector_imu_diagnose(body: ImuDiagnoseIn):
+    import asyncio, json, time, uuid
+
+    cid = body.collector_id.strip()
+    imu = body.imu_label.strip().lower()
+    if not _SAFE_RE.match(cid) or not re.match(r"^imu\d+$", imu):
+        raise HTTPException(status_code=400, detail="invalid collector_id or imu_label")
+    req_id = f"diag_{int(time.time()*1000)}_{uuid.uuid4().hex[:6]}"
+    req_dir = hub.HUB_DIR / "diag_req"
+    res_dir = hub.HUB_DIR / "diag_res"
+    req_dir.mkdir(parents=True, exist_ok=True)
+    res_dir.mkdir(parents=True, exist_ok=True)
+    req_path = req_dir / f"{req_id}.json"
+    res_path = res_dir / f"{req_id}.json"
+    req_path.write_text(json.dumps({"req_id": req_id, "collector_id": cid, "imu_label": imu}), encoding="utf-8")
+
+    deadline = time.time() + 26.0
+    while time.time() < deadline:
+        if res_path.exists():
+            try:
+                data = json.loads(res_path.read_text(encoding="utf-8"))
+                try:
+                    res_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return ok(data)
+            except Exception:
+                pass
+        await asyncio.sleep(0.5)
+    try:
+        req_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    raise HTTPException(status_code=504, detail="远程蓝牙诊断超时（超过 26 秒），请稍后重试")

@@ -79,7 +79,7 @@ LAYOUT: dict[str, dict] = {
     # 佛山博朗旺：两台电脑各 3 间，没有公共区。项圈号跟深圳那批重了（同一批
     # 设备搬过来的），狗不一样——查狗名一定要带场地，见 dog_name_service
     "bolangwang": {
-        "public_cams": set(),
+        "public_cams": {7},
         "imu": {
             9: (1, "dongde"), 10: (1, "dongde"),                  # 东德牧羊犬     1 号单间
             11: (2, "labuladuo"), 12: (2, "labuladuo"),           # 拉布拉多       2 号单间
