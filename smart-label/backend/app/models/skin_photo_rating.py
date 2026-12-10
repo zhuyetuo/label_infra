@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, ForeignKey, String, UniqueConstraint, func
+from sqlalchemy import BigInteger, DateTime, ForeignKey, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -23,5 +23,6 @@ class SkinPhotoRating(Base):
     user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=False, index=True)
     grade: Mapped[str] = mapped_column(String(10), nullable=False, comment="S0 / S1 / S2 / unsure")
     note: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    evidence_photos: Mapped[str | None] = mapped_column(Text, nullable=True, comment="JSON 数组：判定异常所依据的照片文件名")
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())

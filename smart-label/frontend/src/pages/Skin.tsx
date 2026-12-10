@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Alert, Button, Checkbox, DatePicker, Descriptions, Input, InputNumber, Modal, Popconfirm, Progress, Radio, Select, Space, Spin, Table, Tabs, Tag, Tooltip, Typography, message,
+  Alert, Card, Button, Checkbox, DatePicker, Descriptions, Input, InputNumber, Modal, Popconfirm, Progress, Radio, Select, Space, Spin, Table, Tabs, Tag, Tooltip, Typography, message,
   Segmented, Switch,
 } from "antd";
 import { QuestionCircleOutlined } from "@ant-design/icons";
@@ -11,6 +11,7 @@ import { setDogCareFocus } from "@/api/dogs";
 import PhotoGallery from "@/components/PhotoGallery";
 import SkinAccuracy from "@/components/SkinAccuracy";
 import { MlResults, MlSimulate, MlTraining } from "@/components/SkinMl";
+import { SkinModelTrainTab, SkinModelTestTab } from "@/components/SkinSuite";
 import { MlFeatureTable } from "@/components/SkinMlExplain";
 import { SkinStandardHelp, useStandardInset } from "@/components/SkinStandard";
 import DeviceTimeline from "@/components/DeviceTimeline";
@@ -122,20 +123,57 @@ function SkinFull() {
   const [sRes, setSRes] = useState<SResult | null>(null);
   const [sCValue, setSCValue] = useState<number | null>(null);
   const [sCTierHint, setSCTierHint] = useState<string | null>(null);
-  // 两个版本：PM 版（问答/IMU/C 值/S 总分/周报/历史/照片）和 ML 版（模型对比，后续在这里加）
-  const ML_TABS = new Set(["ml-results", "ml-features", "ml-sim", "ml-train", "ml"]);
-  const [version, setVersion] = useState<"pm" | "ml">("pm");
+  // 顶层两大评估模块：照片评估（人工看图评级 + 后续扩展 AI 自动看图评估） / 项圈评估（PM 规则版 + ML 模型版）
+  const [mainMode, setMainMode] = useState<"photo" | "collar">(() => {
+    try {
+      const saved = window.localStorage.getItem("smart-label:skin-main-mode");
+      return saved === "photo" ? "photo" : "collar";
+    } catch {
+      return "collar";
+    }
+  });
+  const switchMainMode = (m: "photo" | "collar") => {
+    setMainMode(m);
+    try { window.localStorage.setItem("smart-label:skin-main-mode", m); } catch {}
+  };
+  const [photoTab, setPhotoTab] = useState<"manual" | "ai">(() => {
+    try { return window.localStorage.getItem("smart-label:skin-photo-tab") === "ai" ? "ai" : "manual"; } catch { return "manual"; }
+  });
+
+  // 项圈评估下分两个版本：PM 版（规则/跟踪/问答/周报）和 ML 版（模型训练/测试）
+  const ML_TABS = new Set(["suite-pool", "suite-train", "suite-test", "suite-timeline", "suite-legacy", "ml-results", "ml-features", "ml-sim", "ml-train", "ml"]);
+  const [version, setVersion] = useState<"pm" | "ml">(() => {
+    try { return window.localStorage.getItem("smart-label:skin-version") === "ml" ? "ml" : "pm"; } catch { return "pm"; }
+  });
   // PM 版里再分两块：auto = 每天每只狗自动跑出来的长期跟踪；manual = 自己编数据验算规则
-  const [pmMode, setPmMode] = useState<"auto" | "manual">("auto");
-  const [pmTab, setPmTab] = useState("tracking");
+  const [pmMode, setPmMode] = useState<"auto" | "manual">(() => {
+    try { return window.localStorage.getItem("smart-label:skin-pm-mode") === "manual" ? "manual" : "auto"; } catch { return "auto"; }
+  });
+  const [pmTab, setPmTab] = useState(() => {
+    try { return window.localStorage.getItem("smart-label:skin-pm-tab") || "tracking"; } catch { return "tracking"; }
+  });
   // 跟踪表点「去填问答」时在弹窗里填：看完不填直接关掉也能回到那张表，
   // 不像切 tab 那样把跟踪表的滚动位置和筛选弄丢
   const [qModal, setQModal] = useState(false);
-  const [mlTab, setMlTab] = useState("ml-results");
+  const [mlTab, setMlTab] = useState(() => {
+    try { return window.localStorage.getItem("smart-label:skin-ml-tab") || "suite-train"; } catch { return "suite-train"; }
+  });
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("smart-label:skin-photo-tab", photoTab);
+      window.localStorage.setItem("smart-label:skin-version", version);
+      window.localStorage.setItem("smart-label:skin-pm-mode", pmMode);
+      window.localStorage.setItem("smart-label:skin-pm-tab", pmTab);
+      window.localStorage.setItem("smart-label:skin-ml-tab", mlTab);
+    } catch {}
+  }, [photoTab, version, pmMode, pmTab, mlTab]);
+  const [suiteRefreshKey, setSuiteRefreshKey] = useState(0);
   const tab = version === "pm" ? pmTab : mlTab;
-  // 各 tab 之间跳转（比如 ML 对比 → 填写问答）时顺带切到对应版本
-  const AUTO_TABS = new Set(["tracking", "charts", "accuracy", "link", "weekly", "history", "photos"]);
+  // 各 tab 之间跳转（比如 ML 对比 → 填写问答）时顺带切到对应模块与版本
+  const AUTO_TABS = new Set(["tracking", "charts", "accuracy", "link", "weekly", "history"]);
   const setTab = (key: string) => {
+    if (key === "photos") { switchMainMode("photo"); setPhotoTab("manual"); return; }
+    switchMainMode("collar");
     if (ML_TABS.has(key)) { setVersion("ml"); setMlTab(key); return; }
     setVersion("pm");
     setPmMode(AUTO_TABS.has(key) ? "auto" : "manual");
@@ -172,73 +210,147 @@ function SkinFull() {
 
   return (
     <div>
-      <Space style={{ marginBottom: 8 }} wrap>
-        <Radio.Group
-          optionType="button"
-          buttonStyle="solid"
-          value={version}
-          onChange={(e) => setVersion(e.target.value)}
-          options={[
-            { label: "PM 版", value: "pm" },
-            { label: "ML 版", value: "ml" },
+      {/* 顶层两大评估模块：照片评估 / 项圈评估 */}
+      <Tabs
+        type="card"
+        size="middle"
+        activeKey={mainMode}
+        onChange={(k) => switchMainMode(k as "photo" | "collar")}
+        style={{ marginBottom: 12 }}
+        items={[
+          { key: "photo", label: "📷 照片评估" },
+          { key: "collar", label: "📡 项圈评估" },
+        ]}
+      />
+
+      {mainMode === "photo" ? (
+        <Tabs
+          activeKey={photoTab}
+          onChange={(k) => setPhotoTab(k as "manual" | "ai")}
+          items={[
+            {
+              key: "manual",
+              label: "人工看图评估",
+              children: (
+                <PhotoGallery
+                  album="skin"
+                  rating
+                  hint="皮肤瘙痒问诊照片（来自素材库 NAS）；兽医/人工看图评级后自动同步至「狗档案 → 最新皮肤评估」并作为项圈模型评估真值"
+                />
+              ),
+            },
+            {
+              key: "ai",
+              label: (
+                <Space size={6}>
+                  <span>AI 自动看图评估</span>
+                  <Tag color="blue" style={{ margin: 0, fontSize: 10, lineHeight: "15px", padding: "0 4px" }}>规划中</Tag>
+                </Space>
+              ),
+              children: (
+                <Card size="small" style={{ maxWidth: 680 }}>
+                  <Space direction="vertical" size={8}>
+                    <Typography.Title level={5} style={{ margin: 0 }}>
+                      AI 皮肤照片自动评估（待接入）
+                    </Typography.Title>
+                    <Typography.Text type="secondary">
+                      后续将接入视觉大模型 / 皮肤病灶识别模型，对每日皮肤照片自动输出 S0 / S1 / S2 分级、病灶区域标注及与兽医人工评级的差异对照。
+                    </Typography.Text>
+                    <div>
+                      <Button size="small" type="primary" onClick={() => setPhotoTab("manual")}>
+                        返回人工看图评估
+                      </Button>
+                    </div>
+                  </Space>
+                </Card>
+              ),
+            },
           ]}
         />
-        {version === "pm" && (
-          <Radio.Group
-            optionType="button"
-            value={pmMode}
-            onChange={(e) => { setPmMode(e.target.value); setPmTab(e.target.value === "auto" ? "tracking" : "q"); }}
-            options={[
-              { label: "每日跟踪（自动）", value: "auto" },
-              { label: "手动验证", value: "manual" },
-            ]}
+      ) : (
+        <>
+          <Space style={{ marginBottom: 8 }} wrap>
+            <Radio.Group
+              optionType="button"
+              buttonStyle="solid"
+              value={version}
+              onChange={(e) => setVersion(e.target.value)}
+              options={[
+                { label: "PM 版", value: "pm" },
+                { label: "ML 版", value: "ml" },
+              ]}
+            />
+            {version === "pm" && (
+              <Radio.Group
+                optionType="button"
+                value={pmMode}
+                onChange={(e) => { setPmMode(e.target.value); setPmTab(e.target.value === "auto" ? "tracking" : "q"); }}
+                options={[
+                  { label: "每日跟踪（自动）", value: "auto" },
+                  { label: "手动验证", value: "manual" },
+                ]}
+              />
+            )}
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              {version === "pm" && pmMode === "auto"
+                ? "每天每只狗自动跑出来：IMU 抓挠统计 → C 值（AI 版 / 人工版）→ 要不要问答 → S 总分。长期跟踪看这里。"
+                : version === "pm"
+                ? "PM 版皮肤评估：问答分 → C 值（IMU 抓挠统计）→ S 总分（C×40% + 皮肤组×35% + 毛发组×25%）。分值规则全部在 imu_train/label_service 里（跟命令行 Gradio 版逐字一致），这里只做界面和记录存储。"
+                : "ML 版：基于项圈 IMU 抓挠特征的模型训练、测试对比与热力日历。"}
+            </Typography.Text>
+          </Space>
+          <Tabs
+            activeKey={tab}
+            onChange={setTab}
+            items={(version === "ml" ? [
+              { key: "suite-train", label: "模型训练", children: <SkinModelTrainTab onModelChanged={() => setSuiteRefreshKey((k) => k + 1)} /> },
+              { key: "suite-test", label: "模型测试", children: <SkinModelTestTab key={suiteRefreshKey} /> },
+              {
+                key: "suite-legacy",
+                label: "旧版",
+                children: (
+                  <Tabs
+                    size="small"
+                    defaultActiveKey="ml-results"
+                    items={[
+                      { key: "ml-results", label: "ML 结果", children: <MlResults /> },
+                      { key: "ml-features", label: "特征维度", children: <MlFeatureTable /> },
+                      { key: "ml-sim", label: "模拟（合成数据）", children: <MlSimulate /> },
+                      { key: "ml-train", label: "旧模型与训练", children: <MlTraining /> },
+                      { key: "ml", label: "逐天调试（老）", children: <MlTab opts={opts} answers={answers} dogName={dogName} onGotoQ={(d, dog) => { setFillDate(d); setDogName(dog); setPmMode("manual"); setVersion("pm"); setPmTab("q"); }} /> },
+                    ]}
+                  />
+                ),
+              },
+            ] : pmMode === "auto" ? [
+              { key: "tracking", label: "每日跟踪表", children: (
+                <TrackingTab opts={opts} onGotoQ={(d, dog) => { setFillDate(d); setDogName(dog); setQModal(true); }} />
+              ) },
+              { key: "charts", label: "趋势图表", children: <ChartsTab /> },
+              { key: "accuracy", label: "准确率（对照兽医）", children: <SkinAccuracy /> },
+              { key: "link", label: "项目联动（AI vs 人工）", children: (
+                <LinkTab opts={opts} onApply={(c, meta) => {
+                  setCIn(c); setCSource(meta.source); setCCompare({ ai: meta.ai, human: meta.human });
+                  if (meta.fill_date) setFillDate(meta.fill_date); if (meta.dog_name) setDogName(meta.dog_name); setImu(meta.imu); setPmMode("manual"); setPmTab("c");
+                }} />
+              ) },
+              { key: "weekly", label: "周报表", children: <WeeklyTab opts={opts} /> },
+              { key: "history", label: "历史记录", children: <HistoryTab /> },
+            ] : [
+              { key: "q", label: "填写问答", children: (
+                <QuestionnaireTab opts={opts} dogName={dogName} setDogName={setDogName} fillDate={fillDate} setFillDate={setFillDate} filler={filler} setFiller={setFiller}
+                  answers={answers} setAnswer={setAnswer} qScore={qScore} imu={imu} cRes={cRes} sRes={sRes} cIn={cIn} cSource={cSource} cCompare={cCompare}
+                  onSaved={() => qc.invalidateQueries({ queryKey: ["skin-records"] })} goto={setTab} />
+              ) },
+              { key: "stats", label: "导入IMU统计数据", children: (
+                <StatsTab opts={opts} onApply={(c, meta) => { setCIn(c); setCSource("stats"); setCCompare({ ai: null, human: null }); if (meta.fill_date) setFillDate(meta.fill_date); if (meta.dog_name) setDogName(meta.dog_name); setImu(meta.imu); setTab("c"); }} />
+              ) },
+              { key: "c", label: "C值计算", children: <CTab cIn={cIn} setCIn={(c) => { setCIn(c); setCSource("manual"); }} cRes={cRes} cSource={cSource} cCompare={cCompare} goto={setTab} /> },
+              { key: "s", label: "S总分", children: <STab sRes={sRes} sCValue={sCValue} setSCValue={(v) => { setSCValue(v); setSCTierHint(null); }} answers={answers} qScore={qScore} goto={setTab} /> },
+            ])}
           />
-        )}
-        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-          {version === "pm" && pmMode === "auto"
-            ? "每天每只狗自动跑出来：IMU 抓挠统计 → C 值（AI 版 / 人工版）→ 要不要问答 → S 总分。长期跟踪看这里。"
-            : version === "pm"
-            ? "PM 版皮肤评估：问答分 → C 值（IMU 抓挠统计）→ S 总分（C×40% + 皮肤组×35% + 毛发组×25%）。分值规则全部在 imu_train/label_service 里（跟命令行 Gradio 版逐字一致），这里只做界面和记录存储。"
-            : "ML 版：模型 A 预测 C 档、模型 B 预测 S 档。看每只狗每天的结果、造数据模拟、补数据重训都在这里。"}
-        </Typography.Text>
-      </Space>
-      <Tabs
-        activeKey={tab}
-        onChange={setTab}
-        items={(version === "ml" ? [
-          { key: "ml-results", label: "ML 结果", children: <MlResults /> },
-          { key: "ml-features", label: "特征维度", children: <MlFeatureTable /> },
-          { key: "ml-sim", label: "模拟（合成数据）", children: <MlSimulate /> },
-          { key: "ml-train", label: "模型与训练", children: <MlTraining /> },
-          { key: "ml", label: "逐天调试（老）", children: <MlTab opts={opts} answers={answers} dogName={dogName} onGotoQ={(d, dog) => { setFillDate(d); setDogName(dog); setPmMode("manual"); setVersion("pm"); setPmTab("q"); }} /> },
-        ] : pmMode === "auto" ? [
-          { key: "tracking", label: "每日跟踪表", children: (
-            <TrackingTab opts={opts} onGotoQ={(d, dog) => { setFillDate(d); setDogName(dog); setQModal(true); }} />
-          ) },
-          { key: "charts", label: "趋势图表", children: <ChartsTab /> },
-          { key: "accuracy", label: "准确率（对照兽医）", children: <SkinAccuracy /> },
-          { key: "link", label: "项目联动（AI vs 人工）", children: (
-            <LinkTab opts={opts} onApply={(c, meta) => {
-              setCIn(c); setCSource(meta.source); setCCompare({ ai: meta.ai, human: meta.human });
-              if (meta.fill_date) setFillDate(meta.fill_date); if (meta.dog_name) setDogName(meta.dog_name); setImu(meta.imu); setPmMode("manual"); setPmTab("c");
-            }} />
-          ) },
-          { key: "weekly", label: "周报表", children: <WeeklyTab opts={opts} /> },
-          { key: "history", label: "历史记录", children: <HistoryTab /> },
-          { key: "photos", label: "皮肤照片", children: <PhotoGallery album="skin" rating hint="皮肤瘙痒问诊照片，来自素材库 NAS" /> },
-        ] : [
-          { key: "q", label: "填写问答", children: (
-            <QuestionnaireTab opts={opts} dogName={dogName} setDogName={setDogName} fillDate={fillDate} setFillDate={setFillDate} filler={filler} setFiller={setFiller}
-              answers={answers} setAnswer={setAnswer} qScore={qScore} imu={imu} cRes={cRes} sRes={sRes} cIn={cIn} cSource={cSource} cCompare={cCompare}
-              onSaved={() => qc.invalidateQueries({ queryKey: ["skin-records"] })} goto={setTab} />
-          ) },
-          { key: "stats", label: "导入IMU统计数据", children: (
-            <StatsTab opts={opts} onApply={(c, meta) => { setCIn(c); setCSource("stats"); setCCompare({ ai: null, human: null }); if (meta.fill_date) setFillDate(meta.fill_date); if (meta.dog_name) setDogName(meta.dog_name); setImu(meta.imu); setTab("c"); }} />
-          ) },
-          { key: "c", label: "C值计算", children: <CTab cIn={cIn} setCIn={(c) => { setCIn(c); setCSource("manual"); }} cRes={cRes} cSource={cSource} cCompare={cCompare} goto={setTab} /> },
-          { key: "s", label: "S总分", children: <STab sRes={sRes} sCValue={sCValue} setSCValue={(v) => { setSCValue(v); setSCTierHint(null); }} answers={answers} qScore={qScore} goto={setTab} /> },
-        ])}
-      />
+        </>
+      )}
 
       <Modal
         title={`填写问答 - ${dogName ?? ""} ${fillDate}`}

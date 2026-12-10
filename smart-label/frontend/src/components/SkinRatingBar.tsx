@@ -38,12 +38,12 @@ export default function SkinRatingBar({
   useEffect(() => setNote(mine?.note ?? ""), [mine?.note]);
   const save = async (grade: SkinGrade | null, n = note) => {
     // 记下改之前的样子：提示条上点「撤回」就还原（点错档、误撤销都能回去）
-    const prev = mine ? { grade: mine.grade, note: mine.note } : null;
-    await putPhotoRating("skin", { folder, dog_folder: dog, grade, note: n || null });
+    const prev = mine ? { grade: mine.grade, note: mine.note, evidence_photos: mine.evidence_photos } : null;
+    await putPhotoRating("skin", { folder, dog_folder: dog, grade, note: n || null, evidence_photos: grade === "S0" ? [] : mine?.evidence_photos });
     onChanged();
     const undo = async () => {
       message.destroy("skin-rate");
-      await putPhotoRating("skin", { folder, dog_folder: dog, grade: prev?.grade ?? null, note: prev?.note ?? null });
+      await putPhotoRating("skin", { folder, dog_folder: dog, grade: prev?.grade ?? null, note: prev?.note ?? null, evidence_photos: prev?.evidence_photos });
       onChanged();
       message.success({ content: `${dog}：已撤回，还原成${prev ? `「${gradeMeta(prev.grade).label}」` : "没评过"}`, key: "skin-rate", duration: 2 });
     };
@@ -67,6 +67,15 @@ export default function SkinRatingBar({
           </Tooltip>
         ))}
       </Radio.Group>
+      {(mine?.grade === "S1" || mine?.grade === "S2") && (
+        (mine.evidence_photos?.length ?? 0) > 0 ? (
+          <Tag color="volcano" style={{ margin: 0 }}>已选 {mine.evidence_photos!.length} 张异常依据图</Tag>
+        ) : (
+          <Tooltip title="点击下方照片左上角的「+异常图」勾选判断依据，让评估有图可查">
+            <Tag color="warning" style={{ margin: 0 }}>未选异常依据图</Tag>
+          </Tooltip>
+        )
+      )}
       {/* 点错了还原成「没评过」（备注一起清掉）。再点一下已选的那档也一样 */}
       {/* 一直显示：评错了点它还原成「没评过」（备注一起清掉）；还没评时是灰的 */}
       <Tooltip title={mine ? "评错了？还原成没评过（备注一起清掉），不算进跟踪表" : "还没评，评了之后点这里能撤回"}>

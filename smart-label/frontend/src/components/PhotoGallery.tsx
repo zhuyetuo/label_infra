@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
-import { Alert, Button, Checkbox, Collapse, Empty, Image, Select, Space, Spin, Table, Tabs, Tag, Tooltip, Typography } from "antd";
+import { useThemeStore } from "@/stores/themeStore";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Alert, Button, Card, Checkbox, Collapse, Empty, Image, Modal, Segmented, Select, Space, Spin, Table, Tabs, Tag, Tooltip, Typography, message } from "antd";
 import { useQuery } from "@tanstack/react-query";
-import { getMaterialPhotoToken, getMaterialPhotoTokens, listMaterialPhotos, thumbUrl, listPhotoFlags, listPhotoRatings, materialPhotoUrl, type Album, type MaterialPhoto } from "@/api/material";
+import { getMaterialPhotoToken, getMaterialPhotoTokens, listMaterialPhotos, thumbUrl, listPhotoFlags, listPhotoRatings, materialPhotoUrl, putPhotoRating, type Album, type MaterialPhoto } from "@/api/material";
 import SkinRatingBar, { SKIN_GRADES } from "@/components/SkinRatingBar";
 import { FlagButton, FlagSummaryButton, flagKey } from "@/components/PhotoFlags";
 import { useAuthStore } from "@/stores/authStore";
@@ -18,6 +19,7 @@ export default function PhotoGallery({ album, hint, filterDate, filterDog, ratin
   /** 每只狗标题栏上挂评级条（S0 / S1 / S2 / 看不清），兽医 / 实习生看图评级用 */
   rating?: boolean;
 }) {
+  const isDark = useThemeStore((s) => s.mode === "dark");
   const { data: raw, isLoading, error } = useQuery({ queryKey: ["material-photos", album], queryFn: () => listMaterialPhotos(album) });
   const userId = useAuthStore((s) => s.userInfo?.id);
   const role = useAuthStore((s) => s.userInfo?.role);
@@ -28,6 +30,27 @@ export default function PhotoGallery({ album, hint, filterDate, filterDog, ratin
   });
   const ratingsOf = (folder: string, dogName: string) =>
     (ratings ?? []).filter((r) => r.folder === folder && r.dog_folder === dogName);
+  const toggleEvidence = async (folder: string, dogName: string, filename: string) => {
+    const mine = ratingsOf(folder, dogName).find((r) => r.user_id === userId);
+    const cur = new Set(mine?.evidence_photos ?? []);
+    const adding = !cur.has(filename);
+    if (adding) cur.add(filename);
+    else cur.delete(filename);
+    const nextGrade = mine?.grade && mine.grade !== "S0" ? mine.grade : "S1";
+    await putPhotoRating(album, {
+      folder,
+      dog_folder: dogName,
+      grade: nextGrade,
+      note: mine?.note ?? null,
+      evidence_photos: Array.from(cur),
+    });
+    refetchRatings();
+    if (adding && (!mine || mine.grade === "S0")) {
+      message.success(`${dogName}：已标为异常依据图（自动设为 S1，可在上方改 S2）`);
+    }
+  };
+  const evidenceByOthers = (folder: string, dogName: string, filename: string) =>
+    ratingsOf(folder, dogName).filter((r) => r.user_id !== userId && (r.evidence_photos ?? []).includes(filename));
   // 我评过的 (日期目录, 狗)：一只狗一天的那十几张照片算「一次评估」，进度按次数算比按张数直观
   const mineDone = useMemo(
     () => new Set((ratings ?? []).filter((r) => r.user_id === userId).map((r) => `${r.folder}\u0000${r.dog_folder}`)),
@@ -36,9 +59,22 @@ export default function PhotoGallery({ album, hint, filterDate, filterDog, ratin
   const isMine = (folder: string, dogName: string) => mineDone.has(`${folder}\u0000${dogName}`);
   const [onlyTodo, setOnlyTodo] = useState(false);
   const [onlyDiff, setOnlyDiff] = useState(false);
+  const [viewMode, setViewMode] = useState<"heatmap" | "list">(() =>
+    getSavedText("smart-label:photos-view-mode", "heatmap") === "list" ? "list" : "heatmap"
+  );
+  const [selectedCell, setSelectedCell] = useState<{ folder: string; dog: string } | null>(null);
+  const [compareFolder, setCompareFolder] = useState<string | null>(null);
+  const [syncScroll, setSyncScroll] = useState(true);
+  const [pairMode, setPairMode] = useState(false);
+  const [pairIdx, setPairIdx] = useState(0);
+  const leftPaneRef = useRef<HTMLDivElement | null>(null);
+  const rightPaneRef = useRef<HTMLDivElement | null>(null);
+  const scrollLockRef = useRef<"left" | "right" | null>(null);
+  const [heatMonth, setHeatMonth] = useState<string>("all");
   // 按评的档筛：S0 / S1 / S2 / 看不清 / 还没人评；可以只看某个人评的（管理员才看得到别人的）
   const [gradeF, setGradeF] = useState<string[]>([]);
   const [raterF, setRaterF] = useState<number | undefined>(undefined);
+  const raterInitRef = useRef(false);
   const gradeMatch = (folder: string, dogName: string) => {
     if (!gradeF.length) return true;
     const rs = ratingsOf(folder, dogName).filter((r) => raterF == null || r.user_id === raterF);
@@ -63,6 +99,14 @@ export default function PhotoGallery({ album, hint, filterDate, filterDog, ratin
   const sources = raw?.sources ?? [];
   // 记住的来源这次没扫到（比如那个狗场目录改名了）→ 回到全部，别停在空页上
   const curSource = source === "all" || sources.some((s) => s.source === source) ? source : "all";
+  useEffect(() => {
+    if (raterInitRef.current || !isAdmin || !raters.length) return;
+    const vet = raters.find((r) => String(r.label).includes("刘雪飞"));
+    if (vet) {
+      setRaterF(vet.value);
+    }
+    raterInitRef.current = true;
+  }, [isAdmin, raters]);
   const inSource = useMemo(
     () => (raw?.folders ?? []).filter((f) => curSource === "all" || f.source === curSource),
     [raw, curSource]
@@ -252,6 +296,21 @@ export default function PhotoGallery({ album, hint, filterDate, filterDog, ratin
         {rating && isAdmin && raters.length > 1 && (
           <Select allowClear placeholder="谁评的（任何人）" style={{ width: 150 }} value={raterF} onChange={setRaterF} options={raters} />
         )}
+        {rating && (
+          <Segmented
+            size="small"
+            value={viewMode}
+            onChange={(v) => {
+              const m = String(v) as "heatmap" | "list";
+              setViewMode(m);
+              saveText("smart-label:photos-view-mode", m);
+            }}
+            options={[
+              { value: "heatmap", label: "🗓 热力日历" },
+              { value: "list", label: "📋 日期列表" },
+            ]}
+          />
+        )}
       </Space>
       {rating && trendRows.length > 0 && (
         <Collapse
@@ -305,23 +364,55 @@ export default function PhotoGallery({ album, hint, filterDate, filterDog, ratin
 
   // 缩略图只渲染（不带预览），预览统一由外层一个 PreviewGroup 接管，这样整页的图
   // 在放大状态下能一路左右翻，不用关掉再点下一张；工具栏里加两个明显的左右按钮
-  const grid = (photos: MaterialPhoto[]) => (
-    <div style={{ display: "flex", flexWrap: "wrap", gap: 12 }}>
+  const grid = (photos: MaterialPhoto[], large = false, splitCols = false) => (
+    <div
+      style={
+        splitCols
+          ? { display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 10 }
+          : large
+            ? { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(290px, 1fr))", gap: 14 }
+            : { display: "flex", flexWrap: "wrap", gap: 12 }
+      }
+    >
       {photos.map((p) => {
         const idx = allPhotos.findIndex((x) => x.rel_path === p.rel_path);
+        const ph = allPhotos[idx];
+        const mineR = rating && ph ? ratingsOf(ph.folder, ph.dog).find((r) => r.user_id === userId) : undefined;
+        const isMyEv = !!(mineR?.evidence_photos ?? []).includes(p.filename);
+        const otherEvs = rating && ph ? evidenceByOthers(ph.folder, ph.dog, p.filename) : [];
+        const hasFlag = !!(rating && ph && flagMap.has(flagKey(ph.folder, ph.dog, p.filename)));
+        const borderCss = isMyEv ? "3px solid #fa541c" : otherEvs.length > 0 ? "2px solid #faad14" : hasFlag ? "3px solid #ff4d4f" : undefined;
+        const boxH = splitCols ? 220 : (large ? 240 : 120);
+        const thumbW = large ? 720 : 360;
         return (
-          <div key={p.rel_path} style={{ width: 160, cursor: "pointer", position: "relative" }} onClick={() => urls[p.rel_path] && setPreview({ open: true, current: idx })}>
-            {rating && allPhotos[idx] && (
-              <div style={{ position: "absolute", top: 4, right: 4, zIndex: 2 }}>
-                <FlagButton album={album} folder={allPhotos[idx].folder} dog={allPhotos[idx].dog} filename={p.filename}
-                  flag={flagMap.get(flagKey(allPhotos[idx].folder, allPhotos[idx].dog, p.filename))} onChanged={() => refetchFlags()} />
+          <div key={p.rel_path} style={{ width: large ? "100%" : 160, cursor: "pointer", position: "relative" }} onClick={() => urls[p.rel_path] && setPreview({ open: true, current: idx })}>
+            {rating && ph && (
+              <div style={{ position: "absolute", top: 6, left: 6, zIndex: 2 }} onClick={(e) => { e.stopPropagation(); void toggleEvidence(ph.folder, ph.dog, p.filename); }}>
+                <Tooltip title={isMyEv ? "点击取消「异常依据图」标记" : "勾选为 S1/S2 异常判断依据图"}>
+                  <Tag color={isMyEv ? "#fa541c" : "default"} style={{ margin: 0, cursor: "pointer", fontSize: large ? 12 : 11, opacity: isMyEv ? 1 : 0.85, padding: large ? "1px 7px" : "0 5px", lineHeight: large ? "20px" : "18px" }}>
+                    {isMyEv ? "✓ 异常依据" : "+ 异常图"}
+                  </Tag>
+                </Tooltip>
               </div>
             )}
-            <div style={{ width: 160, height: 120, background: "var(--sl-fill2)", borderRadius: 4, overflow: "hidden", display: "flex", alignItems: "center", justifyContent: "center",
-              boxSizing: "border-box", border: rating && allPhotos[idx] && flagMap.has(flagKey(allPhotos[idx].folder, allPhotos[idx].dog, p.filename)) ? "3px solid #ff4d4f" : undefined }}>
-              {urls[p.rel_path] ? <img src={thumbUrl(urls[p.rel_path])} alt={p.filename} style={{ maxWidth: 160, maxHeight: 120, objectFit: "contain" }} loading="lazy" /> : <Spin size="small" />}
+            {rating && ph && otherEvs.length > 0 && (
+              <div style={{ position: "absolute", bottom: 24, left: 6, zIndex: 2 }}>
+                <Tag color="gold" style={{ margin: 0, fontSize: 10, padding: "0 4px", lineHeight: "16px" }}>
+                  {otherEvs.map((x) => `${x.user_name}:${x.grade}`).join("/")}
+                </Tag>
+              </div>
+            )}
+            {rating && ph && (
+              <div style={{ position: "absolute", top: 6, right: 6, zIndex: 2 }}>
+                <FlagButton album={album} folder={ph.folder} dog={ph.dog} filename={p.filename}
+                  flag={flagMap.get(flagKey(ph.folder, ph.dog, p.filename))} onChanged={() => refetchFlags()} />
+              </div>
+            )}
+            <div style={{ width: "100%", height: boxH, background: "var(--sl-fill2)", borderRadius: 6, overflow: "hidden", display: "flex", alignItems: "center", justifyContent: "center",
+              boxSizing: "border-box", border: borderCss }}>
+              {urls[p.rel_path] ? <img src={thumbUrl(urls[p.rel_path], thumbW)} alt={p.filename} style={{ width: "100%", height: "100%", objectFit: "contain" }} loading="lazy" /> : <Spin size="small" />}
             </div>
-            <Typography.Text type="secondary" style={{ fontSize: 11 }} ellipsis={{ tooltip: p.filename }}>{p.filename}</Typography.Text>
+            <Typography.Text type="secondary" style={{ fontSize: large ? 12 : 11, display: "block", marginTop: 3 }} ellipsis={{ tooltip: p.filename }}>{p.filename}</Typography.Text>
           </div>
         );
       })}
@@ -371,20 +462,561 @@ export default function PhotoGallery({ album, hint, filterDate, filterDog, ratin
               <Button size="small" disabled={info.current >= info.total - 1} onClick={() => info.actions.onActive?.(1)}>下一张 →</Button>
               {rating && allPhotos[info.current] && (() => {
                 const ph = allPhotos[info.current];
-                return <FlagButton album={album} folder={ph.folder} dog={ph.dog} filename={ph.filename}
-                  flag={flagMap.get(flagKey(ph.folder, ph.dog, ph.filename))} onChanged={() => refetchFlags()} />;
+                const mineR = ratingsOf(ph.folder, ph.dog).find((r) => r.user_id === userId);
+                const isMyEv = !!(mineR?.evidence_photos ?? []).includes(ph.filename);
+                return (
+                  <>
+                    <Button size="small" type={isMyEv ? "primary" : "default"} danger={isMyEv} onClick={() => void toggleEvidence(ph.folder, ph.dog, ph.filename)}>
+                      {isMyEv ? "✓ 已标为异常依据图" : "+ 标为异常依据图"}
+                    </Button>
+                    <FlagButton album={album} folder={ph.folder} dog={ph.dog} filename={ph.filename}
+                      flag={flagMap.get(flagKey(ph.folder, ph.dog, ph.filename))} onChanged={() => refetchFlags()} />
+                  </>
+                );
               })()}
             </Space>
           ),
         }}
       />
+      {rating && !pinned && viewMode === "heatmap" ? (() => {
+        const GRADE_RANK: Record<string, number> = { S0: 0, S1: 1, S2: 2, unsure: -1 };
+        const GRADE_STYLE: Record<string, { bg: string; border: string; color: string; label: string }> = isDark ? {
+          S0: { bg: "rgba(82,196,26,0.22)", border: "rgba(82,196,26,0.6)", color: "#95de64", label: "S0" },
+          S1: { bg: "rgba(250,173,20,0.24)", border: "rgba(250,173,20,0.65)", color: "#ffd666", label: "S1" },
+          S2: { bg: "rgba(255,77,79,0.24)", border: "rgba(255,77,79,0.65)", color: isDark ? "#ff7875" : "#cf1322", label: "S2" },
+          unsure: { bg: "rgba(114,46,209,0.22)", border: "rgba(179,127,235,0.55)", color: "#d3adf7", label: "看不清" },
+        } : {
+          S0: { bg: "#f6ffed", border: "#73d13d", color: "#237804", label: "S0" },
+          S1: { bg: "#fffbe6", border: "#faad14", color: "#ad6800", label: "S1" },
+          S2: { bg: "#fff1f0", border: "#ff7875", color: "#cf1322", label: "S2" },
+          unsure: { bg: "#f9f0ff", border: "#b37feb", color: "#531dab", label: "看不清" },
+        };
+        const shortDate = (folder: string) => {
+          const m = folder.match(/(20\d{2})[-_]?(\d{2})[-_]?(\d{2})/);
+          return m ? `${m[2]}.${m[3]}` : folder.slice(-8);
+        };
+        const fullDate = (folder: string) => {
+          const m = folder.match(/(20\d{2})[-_]?(\d{2})[-_]?(\d{2})/);
+          return m ? `${m[1]}-${m[2]}-${m[3]}` : folder;
+        };
+        const monthOf = (folder: string) => {
+          const m = folder.match(/(20\d{2})[-_]?(\d{2})[-_]?(\d{2})/);
+          return m ? `${m[1]}-${m[2]}` : "其他";
+        };
+        // 按时间从早到晚排列（左早 → 右新），符合时间轴阅读习惯
+        const chronoFolders = [...data.folders].sort((a, b) => fullDate(a.folder).localeCompare(fullDate(b.folder)));
+        const months = Array.from(new Set(chronoFolders.map((f) => monthOf(f.folder)))).sort().reverse();
+        const curMonth = heatMonth !== "all" && months.includes(heatMonth) ? heatMonth : "all";
+        const folders = curMonth === "all" ? chronoFolders : chronoFolders.filter((f) => monthOf(f.folder) === curMonth);
+        const dogSet = new Set<string>();
+        const cellMap = new Map<string, { folder: string; dog: string; photos: MaterialPhoto[] }>();
+        for (const f of folders) {
+          for (const d of f.dogs) {
+            dogSet.add(d.name);
+            cellMap.set(`${f.folder}\u0000${d.name}`, { folder: f.folder, dog: d.name, photos: d.photos });
+          }
+        }
+        const allDogs = Array.from(dogSet).sort((a, b) => a.localeCompare(b, "zh-CN", { numeric: true }));
+
+        const consensusGrade = (folder: string, dogName: string) => {
+          const rs = ratingsOf(folder, dogName).filter((r) => raterF == null || r.user_id === raterF);
+          if (!rs.length) return null;
+          let best = rs[0].grade;
+          for (const r of rs) {
+            if ((GRADE_RANK[r.grade] ?? -2) > (GRADE_RANK[best] ?? -2)) best = r.grade;
+          }
+          return best;
+        };
+
+        const activeCell =
+          selectedCell && cellMap.has(`${selectedCell.folder}\u0000${selectedCell.dog}`)
+            ? cellMap.get(`${selectedCell.folder}\u0000${selectedCell.dog}`)!
+            : null;
+
+        // 给选中狗算上一天 / 下一天（同狗有照片的日期列表）
+        const activeDogDates = activeCell
+          ? folders.filter((f) => cellMap.has(`${f.folder}\u0000${activeCell.dog}`)).map((f) => f.folder)
+          : [];
+        const activeDateIdx = activeCell ? activeDogDates.indexOf(activeCell.folder) : -1;
+
+        return (
+          <div>
+            {/* 图例与提示 */}
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginBottom: 8 }}>
+              <Space size={6} wrap>
+                <Tag color="green" style={{ margin: 0 }}>S0 正常</Tag>
+                <Tag color="gold" style={{ margin: 0 }}>S1 轻度</Tag>
+                <Tag color="red" style={{ margin: 0 }}>S2 中重度</Tag>
+                <Tag color="purple" style={{ margin: 0 }}>看不清</Tag>
+                <Tag style={{ margin: 0, borderStyle: "dashed" }}>待评</Tag>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  · 左早→右新 · 点击任意格子弹窗看图并评级（{allDogs.length} 只狗 × {folders.length} 天）
+                </Typography.Text>
+              </Space>
+              <Space size={6} wrap>
+                {isAdmin && raters.length > 0 && (
+                  <Select
+                    size="small"
+                    allowClear
+                    placeholder="全部共识"
+                    style={{ width: 155 }}
+                    value={raterF}
+                    onChange={(v) => {
+                      raterInitRef.current = true;
+                      setRaterF(v);
+                    }}
+                    options={raters.map((r) => ({
+                      value: r.value,
+                      label: String(r.label).includes("刘雪飞") ? `${r.label}（兽医）` : r.label,
+                    }))}
+                  />
+                )}
+                {months.length > 1 && (
+                  <Segmented
+                    size="small"
+                    value={curMonth}
+                    onChange={(v) => setHeatMonth(String(v))}
+                    options={[
+                      { value: "all", label: `全日期全览 (${chronoFolders.length}天)` },
+                      ...months.map((m) => ({ value: m, label: m })),
+                    ]}
+                  />
+                )}
+              </Space>
+
+            </div>
+
+            {/* 热力日历矩阵 */}
+            <div
+              key={`${curSource}|${curMonth}|${folders.length}`}
+              ref={(el) => {
+                if (el && el.scrollWidth > el.clientWidth && el.dataset.scrolled !== "1") {
+                  el.scrollLeft = el.scrollWidth;
+                  el.dataset.scrolled = "1";
+                }
+              }}
+              style={{
+                overflowX: "auto",
+                border: "1px solid rgba(255,255,255,0.1)",
+                borderRadius: 8,
+                background: "var(--sl-subtle-bg)",
+                marginBottom: 14,
+              }}
+            >
+              <table style={{ borderCollapse: "separate", borderSpacing: 3, width: "max-content", minWidth: "100%" }}>
+                <thead>
+                  <tr>
+                    <th
+                      style={{
+                        position: "sticky",
+                        left: 0,
+                        zIndex: 2,
+                        background: "var(--sl-surface)",
+                        padding: "6px 10px",
+                        textAlign: "left",
+                        fontSize: 12,
+                        fontWeight: 600,
+                        minWidth: 155,
+                        borderBottom: "1px solid var(--sl-border)",
+                      }}
+                    >
+                      狗名 / 统计
+                    </th>
+                    {folders.map((f) => (
+                      <th
+                        key={f.folder}
+                        style={{
+                          padding: "5px 4px",
+                          textAlign: "center",
+                          fontSize: 11,
+                          fontWeight: 600,
+                          minWidth: 54,
+                          whiteSpace: "nowrap",
+                          color: "var(--sl-text)",
+                          borderBottom: "1px solid var(--sl-border)",
+                        }}
+                        title={f.folder}
+                      >
+                        {shortDate(f.folder)}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {allDogs.map((dName) => {
+                    let s0 = 0, s1 = 0, s2 = 0;
+                    for (const f of folders) {
+                      if (!cellMap.has(`${f.folder}\u0000${dName}`)) continue;
+                      const g = consensusGrade(f.folder, dName);
+                      if (g === "S0") s0++;
+                      else if (g === "S1") s1++;
+                      else if (g === "S2") s2++;
+                    }
+                    return (
+                      <tr key={dName}>
+                        <td
+                          style={{
+                            position: "sticky",
+                            left: 0,
+                            zIndex: 1,
+                            background: "var(--sl-surface)",
+                            padding: "5px 10px",
+                            whiteSpace: "nowrap",
+                            borderRight: "1px solid var(--sl-border)",
+                          }}
+                        >
+                          <div style={{ fontWeight: 600, fontSize: 12 }}>{dName}</div>
+                          <div style={{ fontSize: 10, color: "var(--sl-text2)", marginTop: 1 }}>
+                            {s0 > 0 && <span style={{ color: isDark ? "#95de64" : "#237804", marginRight: 5 }}>S0:{s0}</span>}
+                            {s1 > 0 && <span style={{ color: isDark ? "#ffd666" : "#ad6800", marginRight: 5 }}>S1:{s1}</span>}
+                            {s2 > 0 && <span style={{ color: isDark ? "#ff7875" : "#cf1322" }}>S2:{s2}</span>}
+                            {s0 + s1 + s2 === 0 && <span>未评</span>}
+                          </div>
+                        </td>
+                        {folders.map((f) => {
+                          const cell = cellMap.get(`${f.folder}\u0000${dName}`);
+                          if (!cell) {
+                            return (
+                              <td key={f.folder} style={{ textAlign: "center", color: "var(--sl-border2)", fontSize: 12 }}>
+                                ·
+                              </td>
+                            );
+                          }
+                          const g = consensusGrade(f.folder, dName);
+                          const st = g ? GRADE_STYLE[g] : null;
+                          const rs = ratingsOf(f.folder, dName);
+                          const diff = isAdmin && isDiff(f.folder, dName);
+                          const isSel = activeCell?.folder === f.folder && activeCell?.dog === dName;
+                          const tipLines = [
+                            `${fullDate(f.folder)} · ${dName}（${cell.photos.length} 张照片）`,
+                            ...rs.map((r) => `${r.user_name}：${r.grade}${r.note ? `（${r.note}）` : ""}`),
+                            ...(rs.length === 0 ? ["尚未评级，点击看图评级"] : []),
+                          ];
+                          return (
+                            <td key={f.folder} style={{ padding: 0, textAlign: "center" }}>
+                              <Tooltip title={<div style={{ whiteSpace: "pre-line", fontSize: 12 }}>{tipLines.join("\n")}</div>}>
+                                <div
+                                  onClick={() => setSelectedCell({ folder: f.folder, dog: dName })}
+                                  style={{
+                                    position: "relative",
+                                    cursor: "pointer",
+                                    borderRadius: 5,
+                                    padding: "3px 2px",
+                                    minWidth: 50,
+                                    height: 36,
+                                    display: "flex",
+                                    flexDirection: "column",
+                                    alignItems: "center",
+                                    justifyContent: "center",
+                                    background: st ? st.bg : (isDark ? "rgba(255,255,255,0.035)" : "#f8fafc"),
+                                    border: isSel
+                                      ? "2px solid #4096ff"
+                                      : st
+                                        ? `1px solid ${st.border}`
+                                        : "1px dashed rgba(255,255,255,0.18)",
+                                    color: st ? st.color : "var(--sl-text2)",
+                                    userSelect: "none",
+                                    boxShadow: isSel ? "0 0 0 2px rgba(64,150,255,0.28)" : undefined,
+                                  }}
+                                >
+                                  <span style={{ fontSize: 12, fontWeight: 700, lineHeight: 1.1 }}>
+                                    {st ? st.label : "待评"}
+                                  </span>
+                                  <span style={{ fontSize: 9, opacity: 0.72, lineHeight: 1.1, marginTop: 1 }}>
+                                    {cell.photos.length}张
+                                  </span>
+                                  {diff && (
+                                    <span
+                                      style={{
+                                        position: "absolute",
+                                        top: 2,
+                                        right: 2,
+                                        width: 6,
+                                        height: 6,
+                                        borderRadius: 3,
+                                        background: "#faad14",
+                                      }}
+                                    />
+                                  )}
+                                </div>
+                              </Tooltip>
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {/* 选中格子的看图与评级弹窗（支持单日看图 & 两天同步对比） */}
+            {(() => {
+              const compareCell =
+                activeCell && compareFolder && cellMap.has(`${compareFolder} ${activeCell.dog}`)
+                  ? cellMap.get(`${compareFolder} ${activeCell.dog}`)!
+                  : null;
+              const otherDates = activeCell ? activeDogDates.filter((d) => d !== activeCell.folder) : [];
+              const toggleCompare = () => {
+                if (!activeCell) return;
+                if (compareFolder) {
+                  setCompareFolder(null);
+                  setPairMode(false);
+                  setPairIdx(0);
+                } else {
+                  const def = activeDateIdx > 0 ? activeDogDates[activeDateIdx - 1] : (otherDates[otherDates.length - 1] ?? null);
+                  if (def) {
+                    setCompareFolder(def);
+                    setPairIdx(0);
+                  }
+                }
+              };
+              const onPaneScroll = (src: "left" | "right") => {
+                if (!syncScroll) return;
+                if (scrollLockRef.current && scrollLockRef.current !== src) return;
+                const from = src === "left" ? leftPaneRef.current : rightPaneRef.current;
+                const to = src === "left" ? rightPaneRef.current : leftPaneRef.current;
+                if (!from || !to) return;
+                scrollLockRef.current = src;
+                to.scrollTop = from.scrollTop;
+                requestAnimationFrame(() => {
+                  scrollLockRef.current = null;
+                });
+              };
+              return (
+            <Modal
+              open={Boolean(activeCell)}
+              onCancel={() => { setSelectedCell(null); setCompareFolder(null); setPairMode(false); setPairIdx(0); }}
+              footer={null}
+              centered
+              destroyOnClose
+              width={compareCell ? "min(1820px, 97vw)" : "min(1680px, 95vw)"}
+              styles={{ body: { maxHeight: "86vh", overflowY: compareCell ? "hidden" : "auto", paddingTop: 10 } }}
+              title={
+                activeCell ? (
+                  <Space size={8} wrap>
+                    <Tag color="blue" style={{ margin: 0, fontSize: 13 }}>{fullDate(activeCell.folder)}</Tag>
+                    <b style={{ fontSize: 15 }}>{activeCell.dog}</b>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      {activeCell.photos.length} 张照片
+                    </Typography.Text>
+                    <Space size={4} style={{ marginLeft: 4 }}>
+                      <Button
+                        size="small"
+                        disabled={activeDateIdx <= 0}
+                        onClick={() => activeDateIdx > 0 && setSelectedCell({ folder: activeDogDates[activeDateIdx - 1], dog: activeCell.dog })}
+                      >
+                        ← 上一天
+                      </Button>
+                      <Button
+                        size="small"
+                        disabled={activeDateIdx < 0 || activeDateIdx >= activeDogDates.length - 1}
+                        onClick={() => activeDateIdx < activeDogDates.length - 1 && setSelectedCell({ folder: activeDogDates[activeDateIdx + 1], dog: activeCell.dog })}
+                      >
+                        下一天 →
+                      </Button>
+                    </Space>
+                    {otherDates.length > 0 && (
+                      <Space size={6} wrap style={{ marginLeft: 8, paddingLeft: 10, borderLeft: "1px solid var(--sl-border2)" }}>
+                        <Button
+                          size="small"
+                          type={compareCell ? "primary" : "default"}
+                          onClick={toggleCompare}
+                        >
+                          {compareCell ? "✕ 退出对比" : "⇄ 两天对比"}
+                        </Button>
+                        {compareCell && (
+                          <>
+                            <Select
+                              size="small"
+                              style={{ width: 205 }}
+                              value={compareCell.folder}
+                              onChange={(v) => { setCompareFolder(v); setPairIdx(0); }}
+                              options={[...otherDates].reverse().map((df) => {
+                                const cg = consensusGrade(df, activeCell.dog);
+                                const cnt = cellMap.get(`${df} ${activeCell.dog}`)?.photos.length ?? 0;
+                                return { value: df, label: `${fullDate(df)} · ${cg ?? "待评"} (${cnt}张)` };
+                              })}
+                            />
+                            <Segmented
+                              size="small"
+                              value={pairMode ? "pair" : "grid"}
+                              onChange={(v) => { setPairMode(v === "pair"); setPairIdx(0); }}
+                              options={[
+                                { value: "grid", label: "分栏全览" },
+                                { value: "pair", label: "逐张大图" },
+                              ]}
+                            />
+                            {!pairMode && (
+                              <Checkbox checked={syncScroll} onChange={(e) => setSyncScroll(e.target.checked)}>
+                                <span style={{ fontSize: 12 }}>🔗 同步滚动</span>
+                              </Checkbox>
+                            )}
+                          </>
+                        )}
+                      </Space>
+                    )}
+                  </Space>
+                ) : null
+              }
+            >
+              {activeCell && (() => {
+                const rs = ratingsOf(activeCell.folder, activeCell.dog);
+                if (!compareCell) {
+                  return (
+                    <div>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          flexWrap: "wrap",
+                          gap: 8,
+                          padding: "8px 10px",
+                          marginBottom: 12,
+                          borderRadius: 6,
+                          background: "var(--sl-subtle-bg)",
+                          border: "1px solid var(--sl-border)",
+                        }}
+                      >
+                        <SkinRatingBar
+                          folder={activeCell.folder}
+                          dog={activeCell.dog}
+                          mine={rs.find((r) => r.user_id === userId)}
+                          others={rs.filter((r) => r.user_id !== userId)}
+                          onChanged={() => refetchRatings()}
+                        />
+                      </div>
+                      {grid(activeCell.photos, true)}
+                    </div>
+                  );
+                }
+                const cmpRs = ratingsOf(compareCell.folder, compareCell.dog);
+                if (pairMode) {
+                  const maxLen = Math.max(compareCell.photos.length, activeCell.photos.length);
+                  const safeIdx = Math.min(pairIdx, Math.max(0, maxLen - 1));
+                  const pL = compareCell.photos[safeIdx];
+                  const pR = activeCell.photos[safeIdx];
+                  return (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                        <Space size={6} wrap>
+                          <Button size="small" disabled={safeIdx <= 0} onClick={() => setPairIdx(Math.max(0, safeIdx - 1))}>← 上一对</Button>
+                          <Typography.Text strong>第 {safeIdx + 1} / {maxLen} 对</Typography.Text>
+                          <Button size="small" disabled={safeIdx >= maxLen - 1} onClick={() => setPairIdx(Math.min(maxLen - 1, safeIdx + 1))}>下一对 →</Button>
+                          <Space size={3} wrap style={{ marginLeft: 6 }}>
+                            {Array.from({ length: maxLen }, (_, i) => (
+                              <Button
+                                key={i}
+                                size="small"
+                                type={i === safeIdx ? "primary" : "default"}
+                                style={{ minWidth: 26, padding: "0 6px" }}
+                                onClick={() => setPairIdx(i)}
+                              >
+                                {i + 1}
+                              </Button>
+                            ))}
+                          </Space>
+                        </Space>
+                        <SkinRatingBar
+                          folder={activeCell.folder}
+                          dog={activeCell.dog}
+                          mine={rs.find((r) => r.user_id === userId)}
+                          others={rs.filter((r) => r.user_id !== userId)}
+                          onChanged={() => refetchRatings()}
+                        />
+                      </div>
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                        {[
+                          { tag: `对比日 · ${fullDate(compareCell.folder)}`, clr: "purple", photo: pL },
+                          { tag: `当前日 · ${fullDate(activeCell.folder)}`, clr: "blue", photo: pR },
+                        ].map((side, si) => (
+                          <div key={si} style={{ border: "1px solid var(--sl-border)", borderRadius: 8, padding: 8, background: "var(--sl-subtle-bg)" }}>
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                              <Tag color={side.clr} style={{ margin: 0, fontWeight: 700 }}>{side.tag}</Tag>
+                              <Typography.Text type="secondary" style={{ fontSize: 12 }}>{side.photo?.filename ?? "该序号无图"}</Typography.Text>
+                            </div>
+                            <div style={{ height: "62vh", background: "var(--sl-fill2)", borderRadius: 6, display: "flex", alignItems: "center", justifyContent: "center", overflow: "hidden" }}>
+                              {side.photo && urls[side.photo.rel_path] ? (
+                                <img src={urls[side.photo.rel_path]} alt={side.photo.filename} style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain" }} />
+                              ) : side.photo ? <Spin /> : <Typography.Text type="secondary">当天无此序号照片</Typography.Text>}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                }
+                return (
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, height: "76vh" }}>
+                    {/* 左栏：对比日 */}
+                    <div
+                      ref={leftPaneRef}
+                      onScroll={() => onPaneScroll("left")}
+                      style={{ overflowY: "auto", paddingRight: 6, borderRight: "1px solid var(--sl-border)" }}
+                    >
+                      <div style={{ position: "sticky", top: 0, zIndex: 5, background: "var(--sl-surface)", paddingBottom: 8, marginBottom: 8, borderBottom: "1px solid var(--sl-border)" }}>
+                        <Space size={6} wrap style={{ marginBottom: 6 }}>
+                          <Tag color="purple" style={{ margin: 0, fontWeight: 700 }}>对比日 · {fullDate(compareCell.folder)}</Tag>
+                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>{compareCell.photos.length} 张</Typography.Text>
+                        </Space>
+                        <SkinRatingBar
+                          folder={compareCell.folder}
+                          dog={compareCell.dog}
+                          mine={cmpRs.find((r) => r.user_id === userId)}
+                          others={cmpRs.filter((r) => r.user_id !== userId)}
+                          onChanged={() => refetchRatings()}
+                        />
+                      </div>
+                      {grid(compareCell.photos, true, true)}
+                    </div>
+                    {/* 右栏：当前日 */}
+                    <div
+                      ref={rightPaneRef}
+                      onScroll={() => onPaneScroll("right")}
+                      style={{ overflowY: "auto", paddingLeft: 2 }}
+                    >
+                      <div style={{ position: "sticky", top: 0, zIndex: 5, background: "var(--sl-surface)", paddingBottom: 8, marginBottom: 8, borderBottom: "1px solid var(--sl-border)" }}>
+                        <Space size={6} wrap style={{ marginBottom: 6 }}>
+                          <Tag color="blue" style={{ margin: 0, fontWeight: 700 }}>当前日 · {fullDate(activeCell.folder)}</Tag>
+                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>{activeCell.photos.length} 张</Typography.Text>
+                        </Space>
+                        <SkinRatingBar
+                          folder={activeCell.folder}
+                          dog={activeCell.dog}
+                          mine={rs.find((r) => r.user_id === userId)}
+                          others={rs.filter((r) => r.user_id !== userId)}
+                          onChanged={() => refetchRatings()}
+                        />
+                      </div>
+                      {grid(activeCell.photos, true, true)}
+                    </div>
+                  </div>
+                );
+              })()}
+            </Modal>
+              );
+            })()}
+          </div>
+        );
+      })() : (
       <Collapse
         key={`${curSource}|${dog ?? ""}`}
-        defaultActiveKey={[data.folders[0].folder]}
+        accordion
+        destroyInactivePanel
+        defaultActiveKey={data.folders[0].folder}
+        onChange={(k) => {
+          const target = Array.isArray(k) ? k[0] : k;
+          if (!target) return;
+          requestAnimationFrame(() => {
+            const el = document.querySelector(`[data-pg-folder="${CSS.escape(String(target))}"]`);
+            el?.scrollIntoView({ behavior: "smooth", block: "start" });
+          });
+        }}
         items={data.folders.map((f) => ({
           key: f.folder,
           label: (
-            <Space>
+            <Space data-pg-folder={f.folder} style={{ scrollMarginTop: 12 }}>
               <b>{f.folder}</b>
               {!f.ok && <Tag color="orange">未整理（目录名没有 -ok）</Tag>}
               <Typography.Text type="secondary">{f.dogs.map((d) => `${d.name} ${d.photos.length}`).join(" · ")}</Typography.Text>
@@ -429,6 +1061,7 @@ export default function PhotoGallery({ album, hint, filterDate, filterDog, ratin
           ),
         }))}
       />
+      )}
     </div>
   );
 }

@@ -7,11 +7,15 @@ imu_train/label_service 的 /api/v1/skin/*（规则只有一份在那边），�
 import datetime as _dt
 import json
 import logging
+import re
+import secrets
+from pathlib import Path
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -31,6 +35,9 @@ from app.services.skin_link_service import SkinLinkError, ml_for, collect_link_s
 from app.services.skin_tracking_service import SkinTrackingError, daily_tracking
 
 router = APIRouter(prefix="/skin", tags=["skin"], dependencies=[Depends(require_role(UserRole.admin, UserRole.super_admin))])
+public_router = APIRouter(prefix="/skin", tags=["skin"])
+
+_SKIN_REPORT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{12,48}$")
 
 _logger = logging.getLogger("smart-label.skin")
 
@@ -713,3 +720,609 @@ async def approve_scratch_items(db: AsyncSession, task: Task, user: User) -> int
         seg_claimed_by=None, seg_claim_expires_at=None,
     ).execution_options(synchronize_session=False))
     return int(r.rowcount or 0)
+
+
+# ── 皮肤评估专项（纯项圈上线模式 + 抗断联门控 + 无真值回放与压测） ─────────────────
+from app.services import skin_suite_service as _suite
+
+
+@router.get("/suite/pool")
+async def suite_pool(source: str = "ai", db: AsyncSession = Depends(get_db)):
+    return ok(await _suite.build_pool(db, source=source))
+
+
+@router.get("/suite/models")
+async def suite_models():
+    return ok(_suite.list_models())
+
+
+class SuiteTrainIn(BaseModel):
+    name: str = ""
+    source: str = "ai"
+    input_mode: str = "imu_only"
+    label_source: str = "proxy_pm"
+    quality_filter: str = "green_yellow"
+    algo: str = "gbdt"
+    note: str = ""
+
+
+@router.post("/suite/train")
+async def suite_train(body: SuiteTrainIn, db: AsyncSession = Depends(get_db)):
+    try:
+        m = await _suite.train_skin_model(
+            db,
+            name=body.name,
+            source=body.source,
+            input_mode=body.input_mode,
+            label_source=body.label_source,
+            quality_filter=body.quality_filter,
+            algo=body.algo,
+            note=body.note,
+        )
+        return ok(m)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
+class SuiteNoteIn(BaseModel):
+    note: str = ""
+
+
+@router.patch("/suite/models/{model_id}/note")
+async def suite_model_note(model_id: str, body: SuiteNoteIn):
+    m = _suite.update_model_note(model_id, body.note)
+    if not m:
+        raise HTTPException(status_code=404, detail="模型不存在")
+    return ok(m)
+
+
+@router.post("/suite/models/{model_id}/activate")
+async def suite_model_activate(model_id: str):
+    m = _suite.activate_model(model_id)
+    if not m:
+        raise HTTPException(status_code=404, detail="模型不存在")
+    return ok(m)
+
+
+@router.delete("/suite/models/{model_id}")
+async def suite_model_delete(model_id: str):
+    if not _suite.delete_model(model_id):
+        raise HTTPException(status_code=404, detail="模型不存在")
+    return ok({"deleted": model_id})
+
+
+@router.get("/suite/test-sets")
+async def suite_test_sets():
+    return ok(_suite.list_test_sets())
+
+
+class SuiteTestSetIn(BaseModel):
+    name: str
+    dog_imus: list[str]
+    is_healthy_control: bool = False
+    note: str = ""
+
+
+@router.post("/suite/test-sets")
+async def suite_test_set_create(body: SuiteTestSetIn):
+    return ok(_suite.save_test_set(body.name, body.dog_imus, body.is_healthy_control, body.note))
+
+
+@router.delete("/suite/test-sets/{set_id}")
+async def suite_test_set_delete(set_id: str):
+    if not _suite.delete_test_set(set_id):
+        raise HTTPException(status_code=404, detail="测试集不存在")
+    return ok({"deleted": set_id})
+
+
+class SuiteEvalIn(BaseModel):
+    model_ids: list[str] = []
+    source: str = "ai"
+    test_set_id: str | None = None
+    disconnect_drop_pct: int = 0
+    upstream_noise_pct: int = 0
+    anti_jitter: bool = True
+
+
+@router.post("/suite/evaluate")
+async def suite_evaluate(body: SuiteEvalIn, db: AsyncSession = Depends(get_db)):
+    return ok(
+        await _suite.evaluate_models(
+            db,
+            model_ids=body.model_ids,
+            source=body.source,
+            test_set_id=body.test_set_id,
+            disconnect_drop_pct=body.disconnect_drop_pct,
+            upstream_noise_pct=body.upstream_noise_pct,
+            anti_jitter=body.anti_jitter,
+        )
+    )
+
+
+from app.services import skin_snapshot_service as _snap
+
+
+@router.get("/suite/upstream-models")
+async def suite_upstream_models():
+    return ok(await _snap.list_upstream_models())
+
+
+@router.get("/suite/snapshots")
+async def suite_snapshots_list():
+    return ok(await _snap.list_snapshots_with_pending())
+
+
+class SuiteSnapshotIn(BaseModel):
+    name: str = ""
+    behavior_spec: str
+    date_from: str
+    date_to: str
+
+
+class SuiteSnapshotExtendIn(BaseModel):
+    date_to: str | None = None
+
+
+@router.post("/suite/snapshots")
+async def suite_snapshots_create(body: SuiteSnapshotIn):
+    return ok(_snap.start_snapshot(body.name, body.behavior_spec, body.date_from, body.date_to))
+
+
+@router.post("/suite/snapshots/{snap_id}/extend")
+async def suite_snapshots_extend(snap_id: str, body: SuiteSnapshotExtendIn | None = None):
+    try:
+        return ok(await _snap.extend_snapshot(snap_id, body.date_to if body else None))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.delete("/suite/snapshots/{snap_id}")
+async def suite_snapshots_delete(snap_id: str):
+    if not _snap.delete_snapshot(snap_id):
+        raise HTTPException(status_code=404, detail="快照不存在")
+    return ok({"deleted": snap_id})
+
+
+@router.get("/suite/daily-results")
+async def suite_daily_results(
+    source: str = "ai",
+    model_id: str | None = None,
+    anti_jitter: bool = True,
+    db: AsyncSession = Depends(get_db),
+):
+    return ok(await _suite.get_daily_results(db, source=source, model_id=model_id, anti_jitter=anti_jitter))
+
+
+@router.get("/suite/day-scratches")
+async def suite_day_scratches(
+    dog_name: str,
+    date: str,
+    source: str | None = None,
+    db: AsyncSession = Depends(get_db),
+):
+    return ok(await _suite.get_day_scratches(db, dog_name=dog_name, stat_date=date, source=source))
+
+
+@router.get("/suite/day-hourly")
+async def suite_day_hourly(
+    dog_name: str,
+    date: str,
+    db: AsyncSession = Depends(get_db),
+):
+    return ok(await _suite.get_day_hourly(db, dog_name=dog_name, stat_date=date))
+
+
+from app.services import skin_care_service as _care
+
+
+class CareEventIn(BaseModel):
+    date: str
+    category: str = "medicine"
+    title: str
+    scope_type: str = "site"
+    site: str = ""
+    dogs: list[str] = []
+    note: str = ""
+
+
+_CARE_CAT_MAP = {
+    "药浴": "med_bath",
+    "驱虫": "deworm",
+    "打针用药": "medicine",
+    "洗澡": "bath",
+    "医院": "hospital",
+}
+
+
+@router.get("/suite/care-events")
+async def suite_care_events_list(db: AsyncSession = Depends(get_db)):
+    """实时同步「狗档案 → 护理/治疗记录」到皮肤评估热力日历 & 单狗曲线。"""
+    from app.models.dog import Dog
+    from app.models.dog_care import DogCareEntry, DogCareEvent
+
+    evs = (
+        await db.execute(
+            select(DogCareEvent)
+            .where(DogCareEvent.event_date.is_not(None))
+            .order_by(DogCareEvent.event_date.desc(), DogCareEvent.id.desc())
+        )
+    ).scalars().all()
+    ev_ids = [e.id for e in evs]
+    entries_by_ev: dict[int, list[tuple[DogCareEntry, Dog]]] = {}
+    if ev_ids:
+        rows = (
+            await db.execute(
+                select(DogCareEntry, Dog)
+                .join(Dog, Dog.id == DogCareEntry.dog_id)
+                .where(DogCareEntry.event_id.in_(ev_ids))
+            )
+        ).all()
+        for en, dog in rows:
+            entries_by_ev.setdefault(en.event_id, []).append((en, dog))
+
+    out: list[dict] = []
+    for ev in evs:
+        dstr = ev.event_date.isoformat()
+        cat = _CARE_CAT_MAP.get((ev.category or "").strip(), "other")
+        pairs = entries_by_ev.get(ev.id, [])
+        done_dogs = [d.name for en, d in pairs if en.done and d.name]
+        if done_dogs:
+            out.append({
+                "id": f"dog_care_{ev.id}",
+                "date": dstr,
+                "category": cat,
+                "title": ev.title,
+                "scope_type": "dog",
+                "site": ev.site,
+                "dogs": done_dogs,
+                "note": ev.note or "",
+                "created_at": ev.created_at.strftime("%Y-%m-%d %H:%M:%S") if ev.created_at else "",
+                "source": "dog_care",
+            })
+        # 单狗特殊状态（如「宠物医院治疗」）：单独标成 hospital 干预点
+        hosp_dogs = [
+            (d.name, (en.note or "").strip())
+            for en, d in pairs
+            if not en.done and d.name and en.note and "医院" in en.note
+        ]
+        if hosp_dogs:
+            out.append({
+                "id": f"dog_care_hosp_{ev.id}",
+                "date": dstr,
+                "category": "hospital",
+                "title": hosp_dogs[0][1] or "宠物医院治疗",
+                "scope_type": "dog",
+                "site": ev.site,
+                "dogs": [name for name, _ in hosp_dogs],
+                "note": f"{ev.date_label or dstr} 期间在宠物医院治疗",
+                "created_at": ev.created_at.strftime("%Y-%m-%d %H:%M:%S") if ev.created_at else "",
+                "source": "dog_care",
+            })
+
+    # 兼容保留皮肤评估页手动新增的非旧种子记录
+    for item in _care.list_care_events():
+        if not str(item.get("id", "")).startswith("care_seed_"):
+            out.append(item)
+
+    out.sort(key=lambda e: (str(e.get("date") or ""), str(e.get("created_at") or "")), reverse=True)
+    return ok(out)
+
+
+@router.post("/suite/care-events")
+async def suite_care_events_create(body: CareEventIn):
+    try:
+        return ok(
+            _care.create_care_event(
+                event_date=body.date,
+                category=body.category,
+                title=body.title,
+                scope_type=body.scope_type,
+                site=body.site,
+                dogs=body.dogs,
+                note=body.note,
+            )
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.delete("/suite/care-events/{event_id}")
+async def suite_care_events_delete(event_id: str):
+    if not _care.delete_care_event(event_id):
+        raise HTTPException(status_code=404, detail="护理/治疗记录不存在")
+    return ok({"deleted": event_id})
+
+
+# ==================== 皮肤评估 Web 测试报告（免登录直达分享） ====================
+
+def _skin_reports_dir() -> Path:
+    d = Path(settings.nas_root) / "_smart_label_reports" / "skin"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _read_skin_report_index() -> list[dict]:
+    p = _skin_reports_dir() / "index.json"
+    if not p.exists():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _write_skin_report_index(items: list[dict]) -> None:
+    d = _skin_reports_dir()
+    tmp = d / ".index.tmp"
+    tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(d / "index.json")
+
+
+class SkinReportPublishIn(BaseModel):
+    title: str
+    html: str
+    summary: str = ""
+
+
+@router.get("/suite/reports")
+async def suite_reports_list():
+    return ok(_read_skin_report_index())
+
+
+@router.post("/suite/reports")
+async def suite_reports_publish(
+    body: SkinReportPublishIn,
+    user: User = Depends(get_current_user),
+):
+    report_id = secrets.token_urlsafe(16)
+    d = _skin_reports_dir()
+    target = d / f"{report_id}.html"
+    tmp = d / f".{report_id}.tmp"
+    tmp.write_text(body.html, encoding="utf-8")
+    tmp.replace(target)
+
+    url = f"/api/v1/skin/suite/reports/{report_id}"
+    now_str = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    rec = {
+        "report_id": report_id,
+        "title": body.title.strip() or "皮肤评估模型测试报告",
+        "summary": body.summary.strip(),
+        "url": url,
+        "created_by": user.username,
+        "created_at": now_str,
+        "size": len(body.html.encode("utf-8")),
+    }
+    items = _read_skin_report_index()
+    items.insert(0, rec)
+    _write_skin_report_index(items[:100])
+    return ok(rec)
+
+
+@router.delete("/suite/reports/{report_id}")
+async def suite_reports_delete(report_id: str):
+    if not _SKIN_REPORT_ID_RE.fullmatch(report_id):
+        raise HTTPException(status_code=400, detail="非法报告 ID")
+    items = _read_skin_report_index()
+    nxt = [x for x in items if x.get("report_id") != report_id]
+    _write_skin_report_index(nxt)
+    p = _skin_reports_dir() / f"{report_id}.html"
+    if p.exists():
+        p.unlink(missing_ok=True)
+    return ok({"deleted": report_id})
+
+
+@public_router.get("/suite/reports/{report_id}", response_class=HTMLResponse)
+async def get_published_skin_report(report_id: str):
+    """免登录只读打开已分享的皮肤评估 HTML 测试报告（高熵随机 ID 保护）。"""
+    if not _SKIN_REPORT_ID_RE.fullmatch(report_id):
+        raise HTTPException(status_code=404, detail="报告不存在")
+    p = _skin_reports_dir() / f"{report_id}.html"
+    if not p.exists():
+        raise HTTPException(status_code=404, detail="报告不存在或已失效")
+    return HTMLResponse(content=p.read_text(encoding="utf-8"))
+
+
+@public_router.get("/suite/reports-evidence")
+async def get_report_day_evidence(
+    dog: str = Query(..., min_length=1, max_length=80),
+    date: str = Query(..., min_length=8, max_length=12),
+    db: AsyncSession = Depends(get_db),
+):
+    """免登录只读查询某只狗某一天的兽医皮肤评估结果与实拍照片（按目标目录直扫，毫秒级响应）。"""
+    import asyncio
+    import os
+    from collections import Counter
+    from urllib.parse import quote
+    from sqlalchemy import text
+    from app.core.config import settings
+    from app.services import tooth_service as tsvc
+    from app.services.skin_suite_service import _match_vet_dog, _parse_folder_date
+
+    dog_clean = dog.strip()
+    try:
+        dt_obj = _dt.date.fromisoformat(date.strip())
+    except Exception:
+        raise HTTPException(status_code=400, detail="非法日期格式")
+
+    cand_dates = [
+        dt_obj.isoformat(),
+        (dt_obj - _dt.timedelta(days=1)).isoformat(),
+        (dt_obj + _dt.timedelta(days=1)).isoformat(),
+    ]
+
+    # 1. Query skin_photo_ratings joined with users (<5ms)
+    rows = (
+        await db.execute(
+            text(
+                "SELECT r.folder, r.dog_folder, r.grade, r.note, r.evidence_photos, "
+                "COALESCE(u.display_name, u.username, '兽医') AS rater "
+                "FROM skin_photo_ratings r LEFT JOIN users u ON u.id = r.user_id "
+                "WHERE r.album = 'skin'"
+            )
+        )
+    ).all()
+
+    matched_ratings_by_date: dict[str, list[dict]] = {}
+    for folder, dog_folder, grade, note, ev_raw, rater in rows:
+        d_str = _parse_folder_date(folder)
+        if d_str not in cand_dates:
+            continue
+        if _match_vet_dog(dog_folder) != dog_clean:
+            continue
+        ev_list: list[str] = []
+        if ev_raw:
+            try:
+                parsed = json.loads(ev_raw)
+                if isinstance(parsed, list):
+                    ev_list = [str(x) for x in parsed]
+            except Exception:
+                pass
+        matched_ratings_by_date.setdefault(d_str, []).append({
+            "folder": str(folder),
+            "dog_folder": str(dog_folder),
+            "grade": str(grade),
+            "note": str(note or ""),
+            "evidence_photos": ev_list,
+            "rater": str(rater),
+        })
+
+    # Pick exact date first, else +/-1 day fallback
+    chosen_date = None
+    match_type = "none"
+    for idx_d, cd in enumerate(cand_dates):
+        if matched_ratings_by_date.get(cd):
+            chosen_date = cd
+            match_type = "exact" if idx_d == 0 else "nearby"
+            break
+
+    ratings_out = matched_ratings_by_date.get(chosen_date, []) if chosen_date else []
+    valid_grades = [r["grade"] for r in ratings_out if r["grade"] in ("S0", "S1", "S2")]
+    vet_grade = None
+    if valid_grades:
+        sev = {"S0": 0, "S1": 1, "S2": 2}
+        cnt = Counter(valid_grades)
+        vet_grade = sorted(cnt.items(), key=lambda x: (x[1], sev.get(x[0], 0)), reverse=True)[0][0]
+
+    ev_names = set()
+    target_pairs: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for r in ratings_out:
+        for fn in r["evidence_photos"]:
+            ev_names.add(fn)
+        pair = (r["folder"], r["dog_folder"])
+        if pair not in seen_pairs:
+            seen_pairs.add(pair)
+            target_pairs.append(pair)
+
+    IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+    SKIN_KW = ("皮肤", "瘙痒", "掉毛", "红斑", "skin")
+    ORAL_KW = ("口腔", "牙齿", "牙结石", "oral", "tooth")
+
+    def _scan_target_dirs() -> list[dict]:
+        found: list[dict] = []
+        mixed_set = set(tsvc.mixed_dirs())
+        album_rt = tsvc.album_root("skin")
+        mat_rt = settings.material_root
+
+        for folder, dog_folder in target_pairs:
+            first_seg = folder.split("/")[0] if folder else ""
+            if first_seg in mixed_set:
+                base_rt = mat_rt
+                is_mixed = True
+            else:
+                base_rt = album_rt
+                is_mixed = False
+            dog_dir = os.path.join(base_rt, folder, dog_folder)
+            if not os.path.isdir(dog_dir):
+                continue
+            for root, _dirs, files in os.walk(dog_dir):
+                # In mixed dirs, skip explicit oral/tooth subfolders
+                rel_sub = os.path.relpath(root, dog_dir)
+                if is_mixed and rel_sub != ".":
+                    low_sub = rel_sub.lower()
+                    if any(k in low_sub for k in ORAL_KW) and not any(k in low_sub for k in SKIN_KW):
+                        continue
+                for fn in sorted(files):
+                    ext = os.path.splitext(fn)[1].lower()
+                    if ext not in IMG_EXTS:
+                        continue
+                    full_p = os.path.join(root, fn)
+                    rel_p = os.path.relpath(full_p, base_rt).replace("\\", "/")
+                    found.append({"rel_path": rel_p, "filename": fn})
+                    if len(found) >= 36:
+                        return found
+        return found
+
+    raw_photos = await asyncio.to_thread(_scan_target_dirs) if target_pairs else []
+    photos_out = []
+    for ph in raw_photos:
+        rel = ph["rel_path"]
+        tok = tsvc.issue_photo_token(rel, "skin")
+        q_path = quote(rel, safe="")
+        q_tok = quote(tok, safe="")
+        is_ev = ph["filename"] in ev_names
+        photos_out.append({
+            "filename": ph["filename"],
+            "is_evidence": is_ev,
+            "thumb_url": f"/api/v1/material/skin/photos/stream?path={q_path}&token={q_tok}&w=360",
+            "full_url": f"/api/v1/material/skin/photos/stream?path={q_path}&token={q_tok}",
+        })
+    photos_out.sort(key=lambda x: (0 if x["is_evidence"] else 1, x["filename"]))
+
+    return ok({
+        "dog": dog_clean,
+        "date": dt_obj.isoformat(),
+        "matched_date": chosen_date,
+        "match_type": match_type,
+        "vet_grade": vet_grade,
+        "ratings": ratings_out,
+        "photos": photos_out[:24],
+    })
+
+
+class SkinFaqQuestionCreate(BaseModel):
+    asker: str = "匿名同事"
+    question: str
+
+
+@public_router.get("/faq-questions")
+async def list_skin_faq_questions(db: AsyncSession = Depends(get_db)):
+    """获取皮肤评估测试报告收集的同事待补充疑问列表（供内网测试报告直接拉取，无需登录）。"""
+    rows = (
+        await db.execute(
+            text(
+                "SELECT id, asker, question, status, answer, created_at "
+                "FROM skin_faq_questions ORDER BY id DESC LIMIT 100"
+            )
+        )
+    ).fetchall()
+    return ok([
+        {
+            "id": r[0],
+            "asker": r[1],
+            "question": r[2],
+            "status": r[3],
+            "answer": r[4],
+            "created_at": r[5].strftime("%Y-%m-%d %H:%M") if r[5] else "",
+        }
+        for r in rows
+    ])
+
+
+@public_router.post("/faq-questions")
+async def create_skin_faq_question(body: SkinFaqQuestionCreate, db: AsyncSession = Depends(get_db)):
+    """同事在测试报告 FAQ 区提交新疑问，持久化入库方便后续补充互动图解。"""
+    q = (body.question or "").strip()
+    if not q:
+        raise HTTPException(400, "请输入疑问内容")
+    if len(q) > 2000:
+        raise HTTPException(400, "疑问内容过长（最多 2000 字）")
+    asker = (body.asker or "").strip()[:60] or "匿名同事"
+    res = await db.execute(
+        text("INSERT INTO skin_faq_questions (asker, question, status) VALUES (:asker, :question, 'open')"),
+        {"asker": asker, "question": q},
+    )
+    await db.commit()
+    new_id = getattr(res, "lastrowid", None)
+    return ok({"id": new_id, "asker": asker, "question": q, "status": "open"})
