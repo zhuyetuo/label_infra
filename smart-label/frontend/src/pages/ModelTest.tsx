@@ -75,9 +75,16 @@ const std = (xs: number[]) => {
   return Math.sqrt(xs.reduce((a, b) => a + (b - m) ** 2, 0) / (xs.length - 1));
 };
 /** 「srv:train60」之类 → 训练记录的 algo_job_id；默认在线模型之类认不出就 null（见没见过不知道） */
+const TAG_JOB_ALIAS: Record<string, number> = {
+  ex_micro_bin_kd: 79,
+  ex_mini_bin_kd: 80,
+  ex_micro_w3s_bin: 81,
+};
 const jobIdOfTag = (tag: string): number | null => {
   const m = /train(\d+)/.exec(tag);
-  return m ? Number(m[1]) : null;
+  if (m) return Number(m[1]);
+  const head = tag.split("::")[0].replace(/^edge:/, "").replace(/^srv:/, "");
+  return TAG_JOB_ALIAS[head] ?? null;
 };
 
 /** 把算法服务内部的 train<任务号> 对回平台「训练记录 #N」，并明确标注「服务端 / 端侧」，避免同名混淆 */
@@ -211,8 +218,47 @@ const describeModelArch = (
     shortTag: `${paradigm} · ${archName}`,
     isDL,
     extra,
+    note: mv?.note ?? null,
     edgeSpecs,
   };
+};
+
+const renderModelMetaTooltip = (meta?: ModelArchMeta, title?: string) => {
+  if (!meta && !title) return null;
+  const sp = meta?.edgeSpecs;
+  const macsStr = sp?.macsPerWindow ? `${(sp.macsPerWindow / 1e3).toFixed(0)}K MACs` : null;
+  const cmsisMs = sp?.macsPerWindow
+    ? `${Math.round((sp.macsPerWindow * 1.5) / 64000)}~${Math.round((sp.macsPerWindow * 2.3) / 64000)}ms`
+    : null;
+  const cmsisUa = sp?.macsPerWindow
+    ? Math.round(Math.min(1, ((sp.macsPerWindow * 1.9) / 64000) / Math.max(100, sp.strideSec * 1000)) * 4500 * 0.3)
+    : null;
+  return (
+    <div style={{ fontSize: 12, lineHeight: 1.6, maxWidth: 400 }}>
+      {title && <div style={{ fontWeight: 600, marginBottom: 4 }}>{title}</div>}
+      {meta?.note && (
+        <div style={{ marginBottom: 6, paddingBottom: 6, borderBottom: "1px solid rgba(255,255,255,0.2)", whiteSpace: "pre-wrap", color: "#fde68a", fontWeight: 500 }}>
+          📝 {meta.note}
+        </div>
+      )}
+      {meta && (
+        <div><b>类型 / 配置：</b>{[meta.shortTag, meta.extra].filter(Boolean).join(" · ")}</div>
+      )}
+      {sp && (
+        <div>
+          <b>GR5515 端侧：</b>
+          {[
+            `权重 ${sp.flashModelKb.toFixed(1)}KB`,
+            `Flash ${sp.flashPlainKb.toFixed(1)}KB`,
+            `RAM ${sp.ramPlainKb.toFixed(1)}KB`,
+            macsStr,
+            cmsisMs && `CMSIS ${cmsisMs}`,
+            cmsisUa != null && `~${cmsisUa}µA`,
+          ].filter(Boolean).join(" · ")}
+        </div>
+      )}
+    </div>
+  );
 };
 
 type OpenTaskOpts = {
@@ -905,6 +951,7 @@ function useEvalPicker(testSetId?: number, defaultLabel = "抓挠", testSetIds?:
     label: `${formatEvalVersion(r.model_tag, r.mode, mvByJob)}（已跑 ${r.n_samples}${nScope != null ? `/${nScope}` : ""}）`,
     n_samples: r.n_samples,
     classes: r.classes ?? [],
+    meta: describeModelArch(r.model_tag, r.mode, mvByJob),
   })), [sortedRuns, nScope, mvByJob]);
   const pickedRuns = useMemo(
     () => sortedRuns.filter((r) => picked.includes(`${r.model_tag}::${r.mode}`)),
@@ -973,7 +1020,23 @@ function EvalPickerBar({ p, extra }: { p: ReturnType<typeof useEvalPicker>; extr
     <Space wrap>
       <Select style={{ width: 130 }} value={p.label} onChange={p.setLabel} options={EVAL_LABELS.map((x) => ({ value: x, label: x }))} />
       <Select mode="multiple" allowClear style={{ minWidth: 420 }} placeholder="选要比的模型版本（要先在这批样本上跑过）"
-        value={p.picked} onChange={p.setPicked} options={p.options} maxTagCount={3} />
+        value={p.picked} onChange={p.setPicked} options={p.options} maxTagCount={3}
+        optionRender={(opt) => {
+          const meta = (opt.data as { meta?: ModelArchMeta }).meta;
+          return (
+            <Tooltip title={renderModelMetaTooltip(meta, String(opt.label ?? ""))} overlayStyle={{ maxWidth: 440 }} placement="right">
+              <div>
+                <div>{opt.label}</div>
+                {meta?.note && (
+                  <div style={{ fontSize: 11, color: "#1677ff", maxWidth: 380, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    📝 {meta.note}
+                  </div>
+                )}
+              </div>
+            </Tooltip>
+          );
+        }}
+      />
       <Tooltip title="重叠多少算同一段：0.3 宽松，起止差一点也认；想严格看边界调到 0.5 以上">
         <span>IoU ≥ <InputNumber size="small" min={0.05} max={0.95} step={0.05} value={p.iou} onChange={(v) => p.setIou(v ?? 0.3)} /></span>
       </Tooltip>
@@ -1045,8 +1108,14 @@ const evalColumns = (groupTitle: string, showLabel = false, colorOf?: (k: string
     width: 240,
     ellipsis: true,
     render: (v: string, row: EvalRow) => (
-      <div style={{ lineHeight: 1.35 }}>
-        <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={v}>{v}</div>
+      <Tooltip title={renderModelMetaTooltip(row.modelMeta, v)} overlayStyle={{ maxWidth: 440 }} placement="right">
+      <div style={{ lineHeight: 1.35, cursor: "help" }}>
+        <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{v}</div>
+        {row.modelMeta?.note && (
+          <div style={{ fontSize: 11, color: "#1677ff", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", marginTop: 1 }}>
+            📝 {row.modelMeta.note}
+          </div>
+        )}
         {(() => {
           const m = row.r?.mode ?? "";
           const isSrv = isSrvMode(m);
@@ -1095,6 +1164,7 @@ const evalColumns = (groupTitle: string, showLabel = false, colorOf?: (k: string
           );
         })()}
       </div>
+      </Tooltip>
     ),
   },
   {

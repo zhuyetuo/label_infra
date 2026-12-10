@@ -1394,6 +1394,13 @@ export default function SegmentPanel({
                   <Tag color="volcano" style={{ marginLeft: 4 }}>疑似重复</Tag>
                 </Tooltip>
               ) : null;
+              const modelTag = i.ai_model_label ? (
+                <Tooltip title={`该片段由模型 ${i.ai_model_label} 预测生成`}>
+                  <Tag color="geekblue" style={{ marginRight: 4, fontSize: 11, lineHeight: "17px", padding: "0 5px" }}>
+                    {i.ai_model_label}
+                  </Tag>
+                </Tooltip>
+              ) : null;
               const okTag = i.seg_status === "approved" ? (
                 <Tooltip title={`片段审核通过：起止、类别都确认过${i.seg_reviewed_at ? `（${dayjs(i.seg_reviewed_at).format("YYYY-MM-DD HH:mm")} 审的）` : ""}。导出训练集选「只要片段审核通过的」就只要这些`}>
                   <Tag color="success">✓ 已通过{i.seg_reviewed_at ? ` ${dayjs(i.seg_reviewed_at).format("MM-DD HH:mm")}` : ""}</Tag>
@@ -1417,6 +1424,7 @@ export default function SegmentPanel({
                 const k = kindOf(i.uncertain_reason);
                 return (
                   <>
+                    {modelTag}
                     {okTag}
                     {flagTag}
                     <Tooltip title={`${k?.hint ?? "拿不准"}；留着当记录，但不参与模型训练`}>
@@ -1430,6 +1438,7 @@ export default function SegmentPanel({
               }
               return (
                 <>
+                  {modelTag}
                   {okTag}
                   {flagTag}
                   {st === "pending" ? (

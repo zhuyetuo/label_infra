@@ -74,6 +74,7 @@ class AnnotationLabelItem(Base):
         Boolean, nullable=False, default=False, comment="AI标签是否被人工修改过"
     )
     ai_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ai_model_label: Mapped[str | None] = mapped_column(String(40), nullable=True, comment="AI 预测来源模型简标")
     # AI 标签被人看过并确认正确。改过类别/起止会自动清掉，需要再确认一次
     ai_confirmed: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="0", comment="AI标签是否已被人工确认为正确"

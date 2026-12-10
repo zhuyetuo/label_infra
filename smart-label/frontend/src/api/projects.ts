@@ -48,6 +48,11 @@ export interface PrelabelProgress {
   ai_wait_sec: number;
   batches_done: number;
   finished_at: number | null;
+  failure_reasons?: string[];
+  models?: {
+    primary: { label: string; model_full?: string; postproc?: string; mode?: string | null; model_file?: string | null; at?: string | null; succeeded?: number } | null;
+    aux: Array<{ label: string; kind: string; model_full?: string; postproc?: string; mode?: string | null; model_file?: string | null; at?: string | null; succeeded?: number }>;
+  } | null;
 }
 
 /** 项目下待认领/标注中且没人动过的任务批量跑 AI 预标注（后台），用 status 轮询进度 */
@@ -60,12 +65,13 @@ export type InferMode = string;
 /** keepHuman：有人工标注的任务不跳过——片段一条不动，只把这次跑出来的疑似片段补进去
  *  negOnly：只补负例片段——模型判成负例（进食 / 饮水 / 嗅闻…）的那几段直接写成 AI 片段，别的一律不动 */
 export const startProjectPrelabel = (id: number, overwriteAi = false, mode: InferMode = "stable", keepHuman = false,
-                                     negOnly = false) =>
+                                     negOnly = false, supplementOnly = false) =>
   request.post<never, { started: boolean; queued: boolean }>(`/projects/${id}/ai-prelabel`, {
     overwrite_ai: overwriteAi,
     mode,
     keep_human: keepHuman,
     neg_only: negOnly,
+    supplement_only: supplementOnly,
   });
 
 export const getProjectPrelabelStatus = (id: number) =>
@@ -368,3 +374,40 @@ export const togglePrivacyMask = (id: number, enabled: boolean) =>
   request.put<never, { enabled: boolean }>(`/projects/${id}/privacy-mask`, { enabled });
 export const controlPrivacyMask = (id: number, action: "pause" | "resume" | "cancel") =>
   request.post<never, { paused?: boolean; removed?: number; stopping?: number }>(`/projects/${id}/privacy-mask/control`, { action });
+
+
+export interface StaleProjectItem {
+  project_id: number;
+  project_name: string;
+  n_tasks: number;
+  missing_samples_count: number;
+  new_unprelabeled_tasks: number;
+  collector_pending_files: number;
+  collector_pending_detail: { collector: string; missing: number; total: number }[];
+  last_prelabel_at: string | null;
+  reasons: string[];
+}
+
+export interface StaleProjectsResp {
+  checked: number;
+  stale_count: number;
+  items: StaleProjectItem[];
+}
+
+export const getProjectsStaleCheck = () =>
+  request.get<never, StaleProjectsResp>("/projects/stale-check", { silent: true } as never);
+
+export const syncAndPrelabelProject = (projectId: number, overwriteAi = false) =>
+  request.post<never, { added_tasks: number; started: boolean; queued: boolean; models?: string[] }>(
+    `/projects/${projectId}/sync-and-prelabel`,
+    { overwrite_ai: overwriteAi },
+  );
+
+export interface AllProjectsJobsStatus {
+  prelabel: Record<string, PrelabelProgress>;
+  seek: Record<string, VisionSeekProgress>;
+  index: Record<string, VisionIndexProgress>;
+}
+
+export const getProjectsJobsStatus = (ids: number[]) =>
+  request.get<never, AllProjectsJobsStatus>("/projects/jobs-status", { params: { ids: ids.join(",") } });

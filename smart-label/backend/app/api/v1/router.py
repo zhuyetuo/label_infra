@@ -2,6 +2,8 @@ from fastapi import APIRouter
 
 from app.api.v1 import (
     cam_map,
+    app_delivery,
+    collector_hub,
     device_debug,
     system,
     auth,
@@ -20,6 +22,7 @@ from app.api.v1 import (
     model_eval,
     model_versions,
     model_tests,
+    ones,
     projects,
     reviews,
     samples,
@@ -37,6 +40,11 @@ api_router.include_router(auth.router)
 api_router.include_router(system.status_router)
 api_router.include_router(system.router)
 api_router.include_router(device_debug.router)
+api_router.include_router(collector_hub.open_router)
+api_router.include_router(collector_hub.router)
+api_router.include_router(app_delivery.open_router)
+api_router.include_router(app_delivery.router)
+api_router.include_router(ones.router)
 api_router.include_router(daily_stats.router)
 api_router.include_router(daily_stats.open_router)
 api_router.include_router(users.router)
@@ -67,6 +75,7 @@ api_router.include_router(model_versions.callback_router)
 api_router.include_router(tooth.router)
 api_router.include_router(tooth.stream_router)
 api_router.include_router(skin.router)
+api_router.include_router(skin.public_router)
 api_router.include_router(material.router)
 api_router.include_router(material.stream_router)
 api_router.include_router(standards.router)

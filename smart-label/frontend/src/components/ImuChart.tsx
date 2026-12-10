@@ -5,6 +5,7 @@ import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
 import "./ImuChart.css";
 import request from "@/utils/request";
+import { getImuMeta } from "@/api/imu";
 import type { TimeBus } from "@/utils/timeBus";
 
 interface ImuMeta {
@@ -33,7 +34,7 @@ const CHANNELS: { key: keyof Omit<ImuSeries, "t">; label: string; color: string 
   { key: "gyro_z", label: "Gyro Z", color: "#9b59b6" },
 ];
 
-const getMeta = (sampleId: number) => request.get<never, ImuMeta>(`/imu/${sampleId}/meta`);
+const getMeta = getImuMeta;
 const getSeries = (sampleId: number, startMs: number, endMs: number, maxPoints = 1500) =>
   request.get<never, ImuSeries>(`/imu/${sampleId}/series`, {
     params: { start_ms: startMs, end_ms: endMs, max_points: maxPoints },

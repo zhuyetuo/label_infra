@@ -330,9 +330,16 @@ export default function SegmentReview() {
           { title: "起止", width: 200, render: (_, r) => `${formatMs(r.start_time_ms)} ~ ${formatMs(r.end_time_ms)}` },
           { title: "时长", width: 70, sorter: (a, b) => (a.end_time_ms - a.start_time_ms) - (b.end_time_ms - b.start_time_ms), render: (_, r) => `${((r.end_time_ms - r.start_time_ms) / 1000).toFixed(1)}s` },
           {
-            title: "来历", width: 150,
+            title: "来历", width: 185,
             render: (_, r) => (
-              <Space size={2}>
+              <Space size={2} wrap>
+                {r.ai_model_label && (
+                  <Tooltip title={`该片段由模型 ${r.ai_model_label} 预测生成`}>
+                    <Tag color="geekblue" style={{ margin: 0, fontSize: 11, lineHeight: "17px", padding: "0 5px" }}>
+                      {r.ai_model_label}
+                    </Tag>
+                  </Tooltip>
+                )}
                 {r.source_type === "ai_generated" ? (
                   <Tag color={r.is_modified ? "blue" : r.ai_confirmed ? "green" : "orange"}>
                     {r.is_modified ? "AI 已纠正" : r.ai_confirmed ? "AI 已确认" : "AI 未确认"}

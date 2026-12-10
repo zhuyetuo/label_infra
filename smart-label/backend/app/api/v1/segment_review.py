@@ -223,6 +223,7 @@ def _out(it: AnnotationLabelItem, task: Task, sample_code: str, project_name: st
         "ai_confirmed": bool(it.ai_confirmed),
         "is_modified": bool(it.is_modified),
         "ai_confidence": it.ai_confidence,
+        "ai_model_label": it.ai_model_label,
         "from_candidate_id": it.from_candidate_id,
         "seg_status": it.seg_status or "pending",
         "review_note": it.review_note,

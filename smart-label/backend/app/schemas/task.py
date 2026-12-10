@@ -105,6 +105,7 @@ class LabelItemOut(LabelItemIn):
     source_type: str
     is_modified: bool
     ai_confidence: float | None
+    ai_model_label: str | None = None
     ai_confirmed: bool
     uncertain: bool
     uncertain_reason: str | None

@@ -108,7 +108,15 @@ export function useInferModes() {
       label: "算法服务 · 默认模型",
       options: INFER_MODE_OPTIONS.map((o) => ({ ...o, title: INFER_MODE_HINT[o.value] })),
     };
-    const server = serverModels.length
+    const STARRED_IDS = new Set([61]);
+    const sortedServerModels = [...serverModels].sort((a, b) => {
+      const va = a.train ? versionByJob.get(a.train.job_id)?.id : undefined;
+      const vb = b.train ? versionByJob.get(b.train.job_id)?.id : undefined;
+      const sa = va && STARRED_IDS.has(va) ? 1 : 0;
+      const sb = vb && STARRED_IDS.has(vb) ? 1 : 0;
+      return sb - sa;
+    });
+    const server = sortedServerModels.length
       ? [{
           label: "算法服务 · 其它模型",
           // 每个模型两个选项。默认的「稳定版v2」排在前面——跟线上那三行
@@ -117,15 +125,16 @@ export function useInferModes() {
           // 标签**只留名字**，差异放在下拉旁边那个问号里（InferModeHelp）。
           // 用 tag 不用 name：name 是目录名（.../rf/ml_rf.pkl → "rf"），
           // 挂两个模型的话会显示成两个一模一样的"rf"
-          options: serverModels.flatMap((m) => {
+          options: sortedServerModels.flatMap((m) => {
             // 训练记录里训出来的那几版：显示成「训练记录 #N · 3轴 · F1 0.53」，
             // 而不是算法服务内部的 train1——人是从训练记录那一页过来的，认的是那个号
             const t = m.train;
             const mv = t ? versionByJob.get(t.job_id) : undefined;
             const vid = mv?.id;
             const arch = archTagOf(mv?.model_type);
+            const starPrefix = vid && STARRED_IDS.has(vid) ? "★ 推荐 · " : "";
             const name = t
-              ? `训练记录 #${vid ?? `?(算法#${t.job_id})`}${arch} · ${t.axes === 3 ? "3轴" : "6轴"}` +
+              ? `${starPrefix}训练记录 #${vid ?? `?(算法#${t.job_id})`}${arch} · ${t.axes === 3 ? "3轴" : "6轴"}` +
                 // 负例挖掘模型：批量预标注勾「只补负例候选」时选这种
                 (negClassesOf(t.classes ?? []).length ? " · 负例挖掘" : "") +
                 (typeof t.macro_f1 === "number" ? ` · F1 ${t.macro_f1.toFixed(2)}` : "")

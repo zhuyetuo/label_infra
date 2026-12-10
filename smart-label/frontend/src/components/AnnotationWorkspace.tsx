@@ -69,6 +69,10 @@ interface Props {
   task: Task | null;
   /** 打开时片段列表默认只筛这个标签（皮肤跟踪表跳过来复看「抓挠」用） */
   focusLabelName?: string | null;
+  /** 皮肤评估快照里当前模型推理出的抓挠段（即使任务草稿里没写，也能直接点播循环核查） */
+  extraFocusSegments?: Array<{ start_ms: number; end_ms: number; dur_s?: number; label?: string }>;
+  /** 打开后直接跳转并循环的时间段（毫秒） */
+  initialSeekRange?: { startMs: number; endMs: number } | null;
   /**
    * 同上，但直接给标签 id——列表页已经按类别筛过一轮了（比如项目页筛了「抓挠」，
    * 只剩那几个任务），点「查看标注」进来就该已经是抓挠，而不是让人在片段面板里
@@ -388,6 +392,8 @@ function candKindSummary(cands: AiCandidate[]) {
 export default function AnnotationWorkspace({
   task,
   focusLabelName,
+  extraFocusSegments,
+  initialSeekRange,
   focusLabelIds,
   focusCandLabels,
   jumpToFocus,
@@ -508,6 +514,7 @@ export default function AnnotationWorkspace({
   };
   // 疑似片段候选：不在草稿里，单独一张表，人工逐条确认/排除
   const [candidates, setCandidates] = useState<AiCandidate[]>([]);
+  const [candsLoadedTaskId, setCandsLoadedTaskId] = useState<number | null>(null);
   // 这次只标的那一段：短任务自己的窗口，或者外面传进来的（模型测试挂在原任务上的窗口）
   const win = task?.segment_start_ms != null && task?.segment_end_ms != null
     ? { s: task.segment_start_ms, e: task.segment_end_ms }
@@ -897,15 +904,18 @@ export default function AnnotationWorkspace({
     // 夜视弹窗要能切机位：黑的那一路看不清时，得拿同一时刻别的机位
     // （尤其是看全场那一路）对一眼，才知道增强出来的东西是不是真的
     const cams: { value: string; label: string }[] = [];
-    for (const [i, [label, id]] of entries.entries()) {
-      if (id == null) continue;
+    const validEntries = entries
+      .map(([label, id], i) => ({ i, label, id }))
+      .filter((x): x is { i: number; label: string; id: number } => x.id != null);
+    const tokens = await Promise.all(validEntries.map((x) => getMediaToken(x.id)));
+    for (let k = 0; k < validEntries.length; k++) {
+      const { i, label, id } = validEntries[k];
       cams.push({ value: `cam${i + 1}`, label });
-      const { token } = await getMediaToken(id);
-      // 这一路的原点跟样本差多少：跨 session 挂过来的那一路（看全场的 cam7）
+      const { token } = tokens[k];
+      // 这一路的原点跟样本差多少：跨 session 挂过来的那一路（看全场的 cam7 / 室内笼位）
       // 差着几秒到几十分钟，不换算就是放了十几分钟之外的画面
       const off = (media.video_offsets_ms?.[i] ?? 0) / 1000;
-      vids.push({ label: off ? `${label}（差 ${off.toFixed(1)}s，已对齐）` : label,
-                  url: mediaStreamUrl(id, token), offsetSec: off });
+      vids.push({ label, url: mediaStreamUrl(id, token), offsetSec: off });
     }
     setVideos(vids);
     setCamList(cams);
@@ -932,17 +942,48 @@ export default function AnnotationWorkspace({
       setHasCsv(false);
       setFps(null);
       loadItems([]);
+      setCandidates([]);
+      setCandsLoadedTaskId(null);
       setDurationMs(null);
       return;
     }
     setLoading(true);
+    setCandidates([]);
+    setCandsLoadedTaskId(null);
     setImuView("曲线图");
+    let cancelled = false;
     (async () => {
-      // 打开就先补一次：有一版前端的顺序会把刚从候选确认出来的片段又删掉，
-      // 这一步按候选行把丢掉的补回来。没有缺的就是个空操作
-      await repairCandidateItems(taskId).catch(() => undefined);
-      const media = await getSampleMedia(sampleId);
+      // 全部核心数据并发拉取（媒体列表 + 草稿片段 + 疑似候选 + AI 来源信息），消除串行等待
+      const candsPromise = listCandidates(taskId);
+      getAiLabelInfo(sampleId).then((info) => { if (!cancelled) setAiInfo(info); }).catch(() => { if (!cancelled) setAiInfo(null); });
+      // 候选片段补回改为后台静默执行，不再阻塞打开工作台；真有补回时再静默刷一次草稿
+      repairCandidateItems(taskId)
+        .then((res: unknown) => {
+          const repaired = (res as { repaired?: number } | null | undefined)?.repaired ?? 0;
+          if (!cancelled && repaired > 0) {
+            getDraft(taskId).then((d) => { if (!cancelled) loadItems(d.items); }).catch(() => {});
+          }
+        })
+        .catch(() => undefined);
+
+      const [media, draft] = await Promise.all([
+        getSampleMedia(sampleId),
+        getDraft(taskId),
+      ]);
+      if (cancelled) return;
+
+      // 拿到草稿立刻渲染片段列表，同时并发签发各路视频 token 和拉取 IMU 元数据
+      loadItems(draft.items);
+      if (media.csv_id != null) {
+        getImuMeta(sampleId)
+          .then((m) => { if (!cancelled) setDurationMs(m.duration_ms); })
+          .catch(() => { if (!cancelled) setDurationMs(null); });
+      } else {
+        setDurationMs(null);
+      }
       await applySampleMedia(media);
+      if (cancelled) return;
+
       // 从别处点「去修」进来的：直接停在出问题的那一刻，不用自己拖进度条找
       if (initialSeekMs != null) bus.seek(initialSeekMs / 1000);
       // 短任务（只标样本里的一段，比如模型测试的 1 分钟窗口）：没指定位置就停在窗口开头
@@ -957,16 +998,6 @@ export default function AnnotationWorkspace({
         if (initialSimilarLabel) setSimilarLabel(initialSimilarLabel);
         setSimilarOpen(true);
       }
-      if (media.csv_id != null) {
-        getImuMeta(sampleId)
-          .then((m) => setDurationMs(m.duration_ms))
-          .catch(() => setDurationMs(null));
-      } else {
-        setDurationMs(null);
-      }
-
-      const draft = await getDraft(taskId);
-      loadItems(draft.items);
       const flagged = draft.items.filter((it) => it.review_note).sort((a, b) => a.start_time_ms - b.start_time_ms);
       setFlagFocus(!readOnly && flagged.length > 0);
       // 从筛过类别的列表点进来（项目页筛了「进食」/候选类别「进食」），又没指定具体时刻：
@@ -988,7 +1019,13 @@ export default function AnnotationWorkspace({
         else if (savedPos.view) setStickyRange(savedPos.view);
       }
       posReady.current = true;
-      const autoJump = initialSeekMs == null && !restore && !urlSeg;
+      if (initialSeekRange) {
+        const sMs = Math.max(0, initialSeekRange.startMs - 1500);
+        const eMs = initialSeekRange.endMs + 1500;
+        bus.seek(sMs / 1000);
+        setLoop({ startMs: sMs, endMs: eMs });
+      }
+      const autoJump = initialSeekMs == null && !initialSeekRange && !restore && !urlSeg;
       const jumpTo = (r: { start_time_ms: number; end_time_ms: number }, what: string, n: number) => {
         bus.seek(r.start_time_ms / 1000);
         setLoop({ startMs: r.start_time_ms, endMs: r.end_time_ms });
@@ -997,9 +1034,11 @@ export default function AnnotationWorkspace({
       const segSet = new Set(initialSegmentFilter);
       const segHits = [...draft.items].filter((it) => segSet.has(it.label_id))
         .sort((a, b) => a.start_time_ms - b.start_time_ms);
-      listCandidates(taskId)
+      candsPromise
         .then((cs) => {
+          if (cancelled) return;
           setCandidates(cs);
+          setCandsLoadedTaskId(taskId);
           const flaggedCands = cs.filter((c) => c.review_note).sort((a, b) => a.start_time_ms - b.start_time_ms);
           setCandFlagFocus(!readOnly && flaggedCands.length > 0);
           if (autoJump && !jumpToFocus && !readOnly && flagged.length) {
@@ -1029,9 +1068,9 @@ export default function AnnotationWorkspace({
           setCandidates([]);
           if (autoJump && segHits.length) jumpTo(segHits[0], labelById.get(segHits[0].label_id)?.display_name ?? "片段", segHits.length);
         });
-      getAiLabelInfo(sampleId).then(setAiInfo).catch(() => setAiInfo(null));
-      setLoading(false);
+      if (!cancelled) setLoading(false);
     })();
+    return () => { cancelled = true; };
   }, [taskId, sampleId]);
 
   // 认领期间定时续锁，不然标到一半锁超时被回收
@@ -2715,6 +2754,30 @@ export default function AnnotationWorkspace({
     setEvalOnlyErr(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [taskId, hasEval]);
+  // 从皮肤评估点「看视频核查」进来：等当前任务的已标注片段和疑似片段都加载完后，
+  // 只有当「已标注片段」确实缺失、且「疑似片段」里真有对应时间段时，才自动亮出并展开「疑似片段」
+  useEffect(() => {
+    if (loading || taskId == null || candsLoadedTaskId !== taskId) return;
+    if (!extraFocusSegments?.length || !candidates.length) return;
+    const missing = extraFocusSegments.filter(
+      (es) => !items.some((it) => focusIds.includes(it.label_id) && it.end_time_ms >= es.start_ms - 2000 && it.start_time_ms <= es.end_ms + 2000)
+    );
+    if (!missing.length) return;
+    const want = focusCandLabels?.length ? new Set(focusCandLabels) : null;
+    const hasMatch = candidates.some(
+      (c) =>
+        (!want || want.has(c.label_name)) &&
+        missing.some((es) => c.end_time_ms >= es.start_ms - 2000 && c.start_time_ms <= es.end_ms + 2000)
+    );
+    if (!hasMatch) return;
+    if (panelHidden.includes("cands")) showPanel("cands");
+    if (!isPanelOpen("cands")) setPanelOpen("cands", true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loading, taskId, candsLoadedTaskId]);
+  const extraFocusRanges = useMemo(
+    () => (extraFocusSegments ?? []).map((es) => ({ startMs: es.start_ms, endMs: es.end_ms })),
+    [extraFocusSegments]
+  );
   const panelTools = (k: PanelKey) => {
     const i = shownPanels.indexOf(k);
     return (
@@ -3421,6 +3484,59 @@ export default function AnnotationWorkspace({
       </span>
     ),
     children: (
+      <>
+      {(() => {
+        const missing = (extraFocusSegments ?? []).filter(
+          (es) => !items.some((it) => focusIds.includes(it.label_id) && it.end_time_ms >= es.start_ms - 2000 && it.start_time_ms <= es.end_ms + 2000)
+        );
+        if (!missing.length) return null;
+        return (
+          <div
+            style={{
+              marginBottom: 8,
+              padding: "8px 10px",
+              borderRadius: 6,
+              background: "var(--sl-hl-blue)",
+              border: "1px solid rgba(59,130,246,0.35)",
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              flexWrap: "wrap",
+            }}
+          >
+            <span style={{ fontSize: 12, fontWeight: 700, color: "var(--sl-text)" }}>
+              🔎 皮肤评估额外检出（未在「已标注片段」中，{missing.length} 段 · 点时间段直接跳转播放）：
+            </span>
+            {missing.map((es, eIdx) => {
+              const sMs = Math.max(0, es.start_ms - 1500);
+              const eMs = es.end_ms + 1500;
+              const active = loopRange != null && Math.abs(loopRange.startMs - sMs) < 500 && Math.abs(loopRange.endMs - eMs) < 500;
+              const fmtT = (ms: number) => {
+                const sec = Math.max(0, Math.floor(ms / 1000));
+                return `${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}`;
+              };
+              const durTxt = es.dur_s != null ? `${es.dur_s}s` : `${((es.end_ms - es.start_ms) / 1000).toFixed(1)}s`;
+              return (
+                <Tag
+                  key={eIdx}
+                  color={active ? "purple" : "blue"}
+                  style={{ cursor: "pointer", margin: 0, fontSize: 12, fontWeight: active ? 700 : 500 }}
+                  onClick={() => {
+                    setLoop({ startMs: sMs, endMs: eMs });
+                    bus.seek(sMs / 1000);
+                    bus.play("play");
+                  }}
+                >
+                  ▶ {fmtT(es.start_ms)}–{fmtT(es.end_ms)} ({durTxt})
+                </Tag>
+              );
+            })}
+            <div style={{ width: "100%", fontSize: 11, color: "var(--sl-text2)", marginTop: 2 }}>
+              注：这些片段在标注库「已标注片段」中尚未落盘（置信度偏低或未召回），对应低置信候选已自动在下方「疑似片段」筛选并置顶。
+            </div>
+          </div>
+        );
+      })()}
       <SegmentPanel
         onFilterChange={setChartFilter}
         manualMode={manualMode}
@@ -3484,6 +3600,7 @@ export default function AnnotationWorkspace({
         reviewNoteClearOnly={!canFlag}
         initialFlaggedOnly={flagFocus}
       />
+      </>
     ),
   };
 
@@ -3503,6 +3620,7 @@ export default function AnnotationWorkspace({
         candidates={win ? candidates.filter((c) => inWin(c.start_time_ms, c.end_time_ms)) : candidates}
         labels={labels}
         focusMs={initialSeekMs}
+        focusRanges={extraFocusRanges}
         initialLabelFilter={focusCandLabels}
         onReviewNote={canFlag || !readOnly ? handleCandReviewNote : undefined}
         reviewNoteClearOnly={!canFlag}
@@ -3532,7 +3650,7 @@ export default function AnnotationWorkspace({
               }
         }
         scratchLabelIds={focusIds.length ? focusIds : scratchIds}
-        readOnly={readOnly}
+        readOnly={readOnly && !canFlag}
         onSeek={(ms) => bus.seek(ms / 1000)}
         onLoop={setLoop}
         loopRange={loopRange}
@@ -3559,9 +3677,16 @@ export default function AnnotationWorkspace({
           // 「确认」时后端往草稿里写了一条，撤回要把它一起收回；
           // 「排除」「待定」没写过条目，这里自然什么都不会删
           const draft = await getDraft(taskId);
+          const removed = draft.items.filter((x) => x.from_candidate_id === c.id);
           const next = draft.items.filter((x) => x.from_candidate_id !== c.id);
-          if (!readOnly && next.length !== draft.items.length) {
-            await saveDraft(taskId, toDraftPayload(next));
+          if (removed.length > 0) {
+            if (!readOnly) {
+              await saveDraft(taskId, toDraftPayload(next));
+            } else if (canFlag) {
+              for (const it of removed) {
+                if (it.id != null) await segDelete(it.id);
+              }
+            }
           }
           loadItems(next);
           setCandidates(await listCandidates(taskId));

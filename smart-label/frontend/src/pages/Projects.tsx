@@ -1,3 +1,4 @@
+import { useThemeStore } from "@/stores/themeStore";
 import {
   segDedupeProject,
   segSmartCleanCancel,
@@ -49,6 +50,9 @@ import {
   assignProject,
   createProject,
   deleteProject,
+  getProjectsStaleCheck,
+  syncAndPrelabelProject,
+  type StaleProjectsResp,
   deleteProgress,
   type DeleteProgress,
   splitProjectByDate,
@@ -96,6 +100,7 @@ import ProjectPhraseSearch from "@/components/ProjectPhraseSearch";
 import { applyLabelTemplate, listLabelTemplates } from "@/api/labelTemplates";
 import { listSamples } from "@/api/samples";
 import { listUsers } from "@/api/users";
+import { listDogs, type Dog } from "@/api/dogs";
 import AnnotationWorkspace from "@/components/AnnotationWorkspace";
 import ResizableTable from "@/components/ResizableTable";
 import { useAuthStore } from "@/stores/authStore";
@@ -129,6 +134,7 @@ import { listLlmProviders } from "@/api/llmProviders";
 import { poolAdd, poolRemove } from "@/api/dataPool";
 import {
   cancelVisionIndex,
+  getProjectsJobsStatus,
   getVisionIndexStatus,
   pauseVisionIndex,
   resumeVisionIndex,
@@ -182,6 +188,7 @@ const answerNote = (sp: { clips_sent: number; ans_label?: number; ans_unclear?: 
 };
 
 export default function Projects() {
+  const isDark = useThemeStore((s) => s.mode === "dark");
   const navigate = useNavigate();
   // 标注员：每个项目里退回给我、还没改好的片段条数（项目名旁边的红色数字）
   const returnedSegs = useReturnedSegments();
@@ -383,12 +390,48 @@ export default function Projects() {
   const [cleanScanning, setCleanScanning] = useState(false);
   const [cleanProg, setCleanProg] = useState<SmartCleanProgress | null>(null);
   const [cleanBannerClosed, setCleanBannerClosed] = useState(false);
+  const [staleCheck, setStaleCheck] = useState<StaleProjectsResp | null>(null);
+  const [staleLoading, setStaleLoading] = useState(false);
+  const [staleBannerClosed, setStaleBannerClosed] = useState(false);
+  const [syncingProjId, setSyncingProjId] = useState<number | null>(null);
+  const refreshStaleCheck = (showToast = true) => {
+    setStaleLoading(true);
+    getProjectsStaleCheck()
+      .then((r) => {
+        setStaleCheck(r);
+        setStaleBannerClosed(false);
+        if (showToast) {
+          message.success(
+            r.stale_count > 0
+              ? `检测完成：发现 ${r.stale_count} 个日期项目有补传/漏入/未跑 AI 数据，已在下方列出`
+              : `检测完成：全部 ${r.checked} 个日期项目均无遗漏`,
+          );
+        }
+      })
+      .catch(() => { if (showToast) message.error("检测补传/遗漏失败"); })
+      .finally(() => setStaleLoading(false));
+  };
+  const handleSyncAndPrelabel = async (pid: number, pname: string, overwriteAi: boolean) => {
+    setSyncingProjId(pid);
+    try {
+      const res = await syncAndPrelabelProject(pid, overwriteAi);
+      const addMsg = res.added_tasks > 0 ? `已补入 ${res.added_tasks} 个新样本，` : "";
+      const mSeq = res.models && res.models.length > 0 ? `（按流水线：${res.models.join(" → ")}）` : "";
+      message.success(`项目 ${pname}：${addMsg}${overwriteAi ? "已启动全量重跑 AI 预标" : "已启动补跑新增 AI 预标"}${mSeq}`, 5);
+      await pollPrelabel([pid]);
+      refresh();
+      refreshStaleCheck(false);
+    } finally {
+      setSyncingProjId(null);
+    }
+  };
   const prevCleanStatusRef = useRef<string>("idle");
 
   // 管理员打开页面时拉取每日自动检测结果与后台智能处理进度
   useEffect(() => {
     if (!isAdmin) return;
     segSmartCleanScanGet().then(setCleanScan).catch(() => {});
+    getProjectsStaleCheck().then(setStaleCheck).catch(() => {});
     segSmartCleanProgress().then((p) => {
       prevCleanStatusRef.current = p.status;
       if (p.status !== "idle") setCleanProg(p);
@@ -470,7 +513,9 @@ export default function Projects() {
     /** 只看还有片段没审的（选了类别就只算那几类，含子类）：比如只看抓挠还没审的 */
     unreviewedOnly?: boolean;
     /** 选了类别时：只看这几类里最长一段 ≥ 这么多秒的任务（挑长片段进数据池） */
-    minSec?: number | null };
+    minSec?: number | null;
+    /** 按 AI 来源模型筛查（如 #60·严 / RF·严） */
+    aiModel?: string | null };
   // 筛选和展开的项目记在 localStorage：刷新页面回来还是刚才那个视图（比如只看抓挠），不用重新点
   const [taskFilters, setTaskFilters] = useState<Record<number, TaskFilter>>(() => {
     try {
@@ -591,6 +636,7 @@ export default function Projects() {
   const [prelabelKeepHuman, setPrelabelKeepHuman] = useState(() => getSavedBool(PRELABEL_KEEP_HUMAN_KEY, true));
   // 只补负例片段：配负例挖掘模型用，模型判成负例的那几段直接写成 AI 片段。默认关
   const [prelabelNegOnly, setPrelabelNegOnly] = useState(() => getSavedBool(PRELABEL_NEG_ONLY_KEY, false));
+  const [prelabelSupplementOnly, setPrelabelSupplementOnly] = useState(false);
   // 记住上次用的版本：用惯哪个就默认哪个，不用每次重选
   const [prelabelMode, setPrelabelMode] = useState<InferMode>(
     () => (getSavedText(PRELABEL_MODE_KEY, DEFAULT_INFER_MODE) as InferMode)
@@ -786,51 +832,85 @@ export default function Projects() {
     });
   };
 
-  // 页面打开先各查一次（刷新页面时正在跑的还能接着看进度），之后只轮询在跑的
+  // 页面打开只发 1 次批量请求（取代原来的 108×3=324 个并发请求，避免塞爆浏览器 6 连接池）
   const projectIds = (data ?? []).map((p) => p.id).join(",");
   useEffect(() => {
     if (!projectIds) return;
-    pollPrelabel(projectIds.split(",").map(Number));
-    pollSeek(projectIds.split(",").map(Number));
-    pollIndex(projectIds.split(",").map(Number));
+    const ids = projectIds.split(",").map(Number);
+    getProjectsJobsStatus(ids)
+      .then((res) => {
+        if (res.prelabel) {
+          setPrelabelProgress((prev) => {
+            const next = { ...prev };
+            for (const [k, v] of Object.entries(res.prelabel)) {
+              next[Number(k)] = v;
+              prevStatusRef.current[Number(k)] = v.status;
+            }
+            return next;
+          });
+        }
+        if (res.seek) {
+          setSeekProgress((prev) => {
+            const next = { ...prev };
+            for (const [k, v] of Object.entries(res.seek)) {
+              next[Number(k)] = v;
+              seekPrevRef.current[Number(k)] = v.status;
+            }
+            return next;
+          });
+        }
+        if (res.index) {
+          setIndexProgress((prev) => {
+            const next = { ...prev };
+            for (const [k, v] of Object.entries(res.index)) {
+              next[Number(k)] = v;
+              indexPrevRef.current[Number(k)] = v.status;
+            }
+            return next;
+          });
+        }
+      })
+      .catch(() => {});
   }, [projectIds]);
+  // 打开工作台查看/标注时暂停后台项目进度轮询，把全部连接与带宽让给视频和波形
+  const workspaceOpen = workspaceTask != null;
   const indexRunningIds = Object.values(indexProgress)
     .filter((p) => p.status === "running" || p.status === "paused")
     .map((p) => p.project_id)
     .join(",");
   useEffect(() => {
-    if (!indexRunningIds) return;
+    if (!indexRunningIds || workspaceOpen) return;
     const timer = setInterval(() => pollIndex(indexRunningIds.split(",").map(Number)), 3000);
     return () => clearInterval(timer);
-  }, [indexRunningIds]);
+  }, [indexRunningIds, workspaceOpen]);
   const seekRunningIds = Object.values(seekProgress)
     .filter((p) => p.status === "running")
     .map((p) => p.project_id)
     .join(",");
   useEffect(() => {
-    if (!seekRunningIds) return;
+    if (!seekRunningIds || workspaceOpen) return;
     const timer = setInterval(() => pollSeek(seekRunningIds.split(",").map(Number)), 3000);
     return () => clearInterval(timer);
-  }, [seekRunningIds]);
+  }, [seekRunningIds, workspaceOpen]);
   const runningIds = Object.values(prelabelProgress)
     .filter((p) => p.status === "running")
     .map((p) => p.project_id)
     .join(",");
   useEffect(() => {
-    if (!runningIds) return;
-    const timer = setInterval(() => pollPrelabel(runningIds.split(",").map(Number)), 2000);
+    if (!runningIds || workspaceOpen) return;
+    const timer = setInterval(() => pollPrelabel(runningIds.split(",").map(Number)), 3000);
     return () => clearInterval(timer);
-  }, [runningIds]);
+  }, [runningIds, workspaceOpen]);
 
   // 项目里哪些任务会被批量预标注碰到：待认领/标注中，且还没存过任何片段
   // keepHuman 时有片段的任务也可能被处理（有人工痕迹的只补疑似片段），但列表里分不出哪些有人工痕迹，
   // 所以那种情况报的是上限
   // negOnly 时待认领 / 标注中的全部任务都会被处理（别的片段不碰，只写负例片段）
-  const prelabelEligible = (projectId: number, overwrite: boolean, keepHuman = false, negOnly = false) =>
+  const prelabelEligible = (projectId: number, overwrite: boolean, keepHuman = false, negOnly = false, supplementOnly = false) =>
     tasksOf(projectId).filter(
       (t) =>
         (t.status === "PENDING_ASSIGN" || t.status === "IN_PROGRESS") &&
-        (negOnly || overwrite || keepHuman || !(t.draft_item_count ?? 0))
+        (supplementOnly || negOnly || overwrite || keepHuman || !(t.draft_item_count ?? 0))
     ).length;
 
   const handleStartPrelabel = async () => {
@@ -838,7 +918,7 @@ export default function Projects() {
     setPrelabelStarting(true);
     try {
       const r = await startProjectPrelabel(prelabelTarget.id, prelabelOverwrite, prelabelMode, prelabelKeepHuman,
-                                           prelabelNegOnly);
+                                           prelabelNegOnly, prelabelSupplementOnly);
       message.info(r.queued ? "这个项目已经有一批在跑，本次请求已排在后面" : "已开始，进度在项目行里看");
       await pollPrelabel([prelabelTarget.id]);
       setPrelabelTarget(null);
@@ -1204,10 +1284,22 @@ export default function Projects() {
     const u = users?.find((x) => x.id === id);
     return u ? u.display_name || u.username : `#${id}`;
   };
+  const { data: dogsList } = useQuery({ queryKey: ["dogs"], queryFn: listDogs, staleTime: 300_000 });
+  const dogMetaByKey = useMemo(() => {
+    const m = new Map<string, Dog>();
+    for (const d of dogsList ?? []) {
+      const nm = (d.name || "").trim();
+      if (!nm) continue;
+      if (d.site) m.set(`${d.site}::${nm}`, d);
+      if (!m.has(nm)) m.set(nm, d);
+    }
+    return m;
+  }, [dogsList]);
+  const sampleMap = useMemo(() => new Map((samples ?? []).map((s) => [s.id, s])), [samples]);
   const sampleCode = (id: number) =>
-    samples?.find((s) => s.id === id)?.sample_code ?? allTasks?.find((t) => t.sample_id === id)?.sample_code ?? id;
+    sampleMap.get(id)?.sample_code ?? allTasks?.find((t) => t.sample_id === id)?.sample_code ?? id;
   const durationOf = (id: number) =>
-    samples?.find((s) => s.id === id)?.video_duration_sec ?? allTasks?.find((t) => t.sample_id === id)?.video_duration_sec ?? null;
+    sampleMap.get(id)?.video_duration_sec ?? allTasks?.find((t) => t.sample_id === id)?.video_duration_sec ?? null;
   // 超级管理员看原始编号，其他人看"哪天 几点~几点"
   const sampleName = (id: number) => sampleDisplayName(String(sampleCode(id)), durationOf(id), role);
   // CSV 行数 0 = 空文件；null 是导入时没统计到，不当成"没数据"
@@ -1587,6 +1679,16 @@ export default function Projects() {
             </Popconfirm>
           );
         })()}
+        {isAdmin && (
+          <Button
+            loading={staleLoading}
+            type={staleCheck && staleCheck.stale_count > 0 ? "primary" : "default"}
+            ghost={!!(staleCheck && staleCheck.stale_count > 0)}
+            onClick={() => refreshStaleCheck(true)}
+          >
+            🔍 检测补传/遗漏{staleCheck && staleCheck.stale_count > 0 ? ` (${staleCheck.stale_count})` : ""}
+          </Button>
+        )}
         {/* 现在重点补什么：每人一个，只影响自己。左边菜单的角标、每个项目行的「xx 未通过 / 未审」都按它统计 */}
         <Tooltip title={<div style={{ maxWidth: 360 }}>
           你现在看的重点：{focus?.hint ?? focusName}。左边菜单「项目」上的角标、每个项目行的「{focusName} 未通过 / 未审 / 全部通过」都按它统计。
@@ -1747,6 +1849,83 @@ export default function Projects() {
                 {cleanProg.summary.conflicts_left > 0 ? ` · 还剩 ${cleanProg.summary.conflicts_left} 处类别冲突需人工核对` : ""}
               </div>
             ) : undefined
+          }
+        />
+      )}
+      {isAdmin && !staleBannerClosed && staleCheck && staleCheck.stale_count > 0 && (
+        <Alert
+          type="info"
+          showIcon
+          closable
+          onClose={() => setStaleBannerClosed(true)}
+          style={{ marginBottom: 8 }}
+          message={
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+              <span>
+                🔔 检测到 <b>{staleCheck.stale_count}</b> 个日期项目有<b>补传 / 新入库 / 未跑 AI</b> 数据变动，建议补跑或重跑 AI 辅助标注
+              </span>
+              <Space size={6}>
+                <Button size="small" loading={staleLoading} onClick={() => refreshStaleCheck(true)}>重新检测</Button>
+              </Space>
+            </div>
+          }
+          description={
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6, maxHeight: 220, overflowY: "auto" }}>
+              {staleCheck.items.map((it) => (
+                <div
+                  key={it.project_id}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    flexWrap: "wrap",
+                    gap: 8,
+                    padding: "5px 10px",
+                    borderRadius: 6,
+                    background: "var(--sl-subtle-bg)",
+                    border: "1px solid var(--sl-subtle-border)",
+                    fontSize: 12,
+                  }}
+                >
+                  <Space size={6} wrap>
+                    <b>{it.project_name}</b>
+                    {it.collector_pending_files > 0 && (
+                      <Tag color="orange" style={{ margin: 0 }}>采集机漏传 {it.collector_pending_files} 个</Tag>
+                    )}
+                    {it.missing_samples_count > 0 && (
+                      <Tag color="blue" style={{ margin: 0 }}>+{it.missing_samples_count} 新样本未入项目</Tag>
+                    )}
+                    {it.new_unprelabeled_tasks > 0 && (
+                      <Tag color="purple" style={{ margin: 0 }}>+{it.new_unprelabeled_tasks} 任务未跑 AI</Tag>
+                    )}
+                    {it.last_prelabel_at && (
+                      <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                        上次 AI：{it.last_prelabel_at.slice(5)}
+                      </Typography.Text>
+                    )}
+                  </Space>
+                  <Space size={6}>
+                    {(it.missing_samples_count > 0 || it.new_unprelabeled_tasks > 0) && (
+                      <Button
+                        size="small"
+                        type="primary"
+                        loading={syncingProjId === it.project_id}
+                        onClick={() => void handleSyncAndPrelabel(it.project_id, it.project_name, false)}
+                      >
+                        ⚡ 补入并补跑 AI
+                      </Button>
+                    )}
+                    <Button
+                      size="small"
+                      loading={syncingProjId === it.project_id}
+                      onClick={() => void handleSyncAndPrelabel(it.project_id, it.project_name, true)}
+                    >
+                      🔄 全量重跑 AI
+                    </Button>
+                  </Space>
+                </div>
+              ))}
+            </div>
           }
         />
       )}
@@ -1942,13 +2121,41 @@ export default function Projects() {
               }
               return true;
             };
-            // imu 目录：按样本编号的 _imu{N} 后缀分，一个 imu 对应一只狗，先选目录再看任务
-            const imuCounts = new Map<string, number>();
-            for (const t of all) {
-              const k = imuOf(String(sampleCode(t.sample_id)));
-              imuCounts.set(k, (imuCounts.get(k) ?? 0) + 1);
-            }
-            const matchImu = (t: Task) => f.imu === "ALL" || imuOf(String(sampleCode(t.sample_id))) === f.imu;
+            // 按 场地 → 狗 → IMU 三级分组：一眼分清每个场地有哪些狗、每只狗戴哪两个 IMU
+            const siteOfTask = (t: Task) => {
+              const sm = sampleMap.get(t.sample_id);
+              const raw = `${sm?.imu_csv_path || ""} ${sm?.video_cam1_path || ""} ${sm?.sample_code || ""}`.toLowerCase();
+              if (raw.includes("bolangwang") || raw.includes("博朗旺")) return "佛山博朗旺狗场";
+              if (raw.includes("leinuo") || raw.includes("雷诺") || raw.includes("雷喏") || raw.includes("gouchang")) return "深圳雷诺狗场";
+              if (raw.includes("yingpeng") || raw.includes("影棚")) return "公司影棚";
+              const ik = imuOf(String(sampleCode(t.sample_id)));
+              const m = ik.match(/^imu(\d+)$/i);
+              if (m && Number(m[1]) <= 8) return "公司影棚";
+              return "其他场地";
+            };
+            const dogOfTask = (t: Task) => {
+              const dl = (t.dog_label || "").trim();
+              if (dl) {
+                const name = dl.replace(/[（(][^）)]*[）)]/g, "").trim();
+                if (name) return name;
+              }
+              return "未绑定";
+            };
+            const imuOrderNum = (k: string) => {
+              const m = k.match(/\d+/);
+              return m ? Number(m[0]) : 9999;
+            };
+            const matchImu = (t: Task) => {
+              if (f.imu === "ALL") return true;
+              if (f.imu.startsWith("SITE:")) return siteOfTask(t) === f.imu.slice(5);
+              if (f.imu.startsWith("DOG:")) {
+                const rest = f.imu.slice(4);
+                const sep = rest.indexOf("::");
+                if (sep >= 0) return siteOfTask(t) === rest.slice(0, sep) && dogOfTask(t) === rest.slice(sep + 2);
+                return dogOfTask(t) === rest;
+              }
+              return imuOf(String(sampleCode(t.sample_id))) === f.imu;
+            };
             const noCsvTasks = all.filter(noCsv);
             const unassignedN = all.filter((t) => t.assigned_to == null).length;
             // 片段审核退回了、标注员还没改的（选了类别就只算那几类）
@@ -1980,6 +2187,27 @@ export default function Projects() {
               return m;
             })();
             const userName = (uid: number) => users?.find((u) => u.id === uid)?.display_name ?? `#${uid}`;
+            // 按来源模型统计（选了类别就只算那几类）
+            const modelCountOf = (t: Task, mlbl: string) =>
+              Object.entries(t.label_counts ?? {})
+                .filter(([lid]) => !f.labels.length || wantLabelIds.has(Number(lid)))
+                .reduce((s2, [, c]) => s2 + (c.models?.[mlbl] ?? 0), 0);
+            const modelStats = (() => {
+              const m = new Map<string, { tasks: number; segs: number }>();
+              for (const t of all) {
+                const per = new Map<string, number>();
+                for (const [lid, c] of Object.entries(t.label_counts ?? {})) {
+                  if (f.labels.length && !wantLabelIds.has(Number(lid))) continue;
+                  for (const [mlbl, n] of Object.entries(c.models ?? {})) per.set(mlbl, (per.get(mlbl) ?? 0) + n);
+                }
+                for (const [mlbl, n] of per) {
+                  const x = m.get(mlbl) ?? { tasks: 0, segs: 0 };
+                  x.tasks += 1; x.segs += n;
+                  m.set(mlbl, x);
+                }
+              }
+              return m;
+            })();
             // 审核时间段：这段时间里审核通过的（叠加「谁审核通过的」）
             const inRange = rangeOf(p.id);
             // 标了「待定」的段数（选了类别就只算那几类，含子类）
@@ -1997,9 +2225,9 @@ export default function Projects() {
             const overlapTasks = all.filter((t) => overlapOf(t) > 0).length;
             const uncertainTasks = all.filter((t) => uncertainOf(t) > 0).length;
             const submittedTasks = all.filter((t) => t.status === "SUBMITTED").length;
-            const rows = all.filter(
+            // 先应用除「场地/狗/设备」外的全部筛选，让场地/狗/IMU 栏的数字和显隐实时联动（为 0 的自动隐藏不占位）
+            const rowsWithoutImu = all.filter(
               (t) =>
-                matchImu(t) &&
                 (!f.noCsv || noCsv(t)) &&
                 (!f.unassigned || t.assigned_to == null) &&
                 (!f.segReturned || segReturnedOf(t) > 0) &&
@@ -2007,6 +2235,7 @@ export default function Projects() {
                 (!f.uncertainOnly || uncertainOf(t) > 0) &&
                 (!f.marked || (t.mark_count ?? 0) > 0) &&
                 (!f.reviewer || approvedByOf(t, f.reviewer) > 0) &&
+                (!f.aiModel || modelCountOf(t, f.aiModel) > 0) &&
                 (!inRange || (inRange[String(t.id)]?.n ?? 0) > 0) &&
                 (!f.unreviewedOnly || unreviewedOf(t) > 0) &&
                 (!minMs || focusDur(t).max >= minMs) &&
@@ -2014,6 +2243,44 @@ export default function Projects() {
                 matchLabels(t) &&
                 (!q || String(sampleCode(t.sample_id)).toLowerCase().includes(q) || sampleName(t.sample_id).includes(q) || String(t.id) === q)
             );
+            const imuCounts = new Map<string, number>();
+            type DogImuGroup = { dog: string; total: number; imus: Map<string, number>; minImu: number };
+            type SiteDogGroup = { site: string; total: number; dogs: Map<string, DogImuGroup> };
+            const siteGroupsMap = new Map<string, SiteDogGroup>();
+            for (const t of rowsWithoutImu) {
+              const k = imuOf(String(sampleCode(t.sample_id)));
+              const st = siteOfTask(t);
+              const dg = dogOfTask(t);
+              imuCounts.set(k, (imuCounts.get(k) ?? 0) + 1);
+              let sg = siteGroupsMap.get(st);
+              if (!sg) { sg = { site: st, total: 0, dogs: new Map() }; siteGroupsMap.set(st, sg); }
+              sg.total += 1;
+              let dgrp = sg.dogs.get(dg);
+              if (!dgrp) { dgrp = { dog: dg, total: 0, imus: new Map(), minImu: 9999 }; sg.dogs.set(dg, dgrp); }
+              dgrp.total += 1;
+              dgrp.imus.set(k, (dgrp.imus.get(k) ?? 0) + 1);
+              const ord = imuOrderNum(k);
+              if (ord < dgrp.minImu) dgrp.minImu = ord;
+            }
+            const SITE_ORDER = ["公司影棚", "佛山博朗旺狗场", "深圳雷诺狗场", "其他场地"];
+            const siteGroups = [...siteGroupsMap.values()]
+              .sort((a, b) => {
+                const ia = SITE_ORDER.indexOf(a.site);
+                const ib = SITE_ORDER.indexOf(b.site);
+                return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+              })
+              .map((sg) => ({
+                site: sg.site,
+                total: sg.total,
+                dogs: [...sg.dogs.values()]
+                  .sort((a, b) => a.minImu - b.minImu)
+                  .map((dg) => ({
+                    dog: dg.dog,
+                    total: dg.total,
+                    imus: sortImuKeys(dg.imus.keys()).map((k) => ({ key: k, count: dg.imus.get(k) ?? 0 })),
+                  })),
+              }));
+            const rows = rowsWithoutImu.filter(matchImu);
             // 现在开着哪些筛选。筛选记在这台电脑上（刷新还在），有的开关在数变成 0 以后会藏起来——
             // 不列出来的话就是「整个项目一个任务都看不到」，又找不到是哪个开关挡住的
             const STATUS_TEXT: Record<string, string> = { PENDING: "待认领", IN_PROGRESS: "标注中", IN_PROGRESS_STARTED: "标注中·已开始",
@@ -2029,7 +2296,7 @@ export default function Projects() {
               f.candLabels.length > 0 && `候选类别：${f.candLabels.join("、")}`,
               !!f.minConf && `置信度 ≥${f.minConf}%`,
               !!f.hours?.length && `时间段 ${f.hours.map((h) => `${h}点`).join("、")}`,
-              f.imu !== "ALL" && `设备 ${f.imu}`,
+              f.imu !== "ALL" && (f.imu.startsWith("SITE:") ? `场地 ${f.imu.slice(5)}` : f.imu.startsWith("DOG:") ? `狗 ${f.imu.slice(4).replace("::", "·")}` : `设备 ${f.imu}`),
               f.noCsv && "无 CSV 数据",
               f.unassigned && "只看未指派",
               f.segReturned && "有退回待改",
@@ -2071,22 +2338,228 @@ export default function Projects() {
             })();
             return (
               <>
-              {imuCounts.size > 1 && (
-                <Space wrap style={{ marginBottom: 8 }}>
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>按设备/狗：</Typography.Text>
-                  <Radio.Group
-                    size="small"
-                    optionType="button"
-                    buttonStyle="solid"
-                    value={f.imu}
-                    onChange={(e) => setFilter(p.id, { imu: e.target.value })}
-                    options={[
-                      { label: `全部 ${all.length}`, value: "ALL" },
-                      ...sortImuKeys(imuCounts.keys()).map((k) => ({ label: `${k} ${imuCounts.get(k)}`, value: k })),
-                    ]}
-                  />
-                </Space>
-              )}
+              {(siteGroups.length > 0 || f.imu !== "ALL") && (() => {
+                const SITE_STYLE: Record<string, {
+                  accent: string;
+                  pillBg: string;
+                  pillText: string;
+                  rowBg: string;
+                  rowBorder: string;
+                  cardBg: string;
+                  cardBorder: string;
+                  imuBg: string;
+                  imuBorder: string;
+                }> = isDark ? {
+                  公司影棚: {
+                    accent: "#4096ff", pillBg: "rgba(22,119,255,0.22)", pillText: "#f0f5ff",
+                    rowBg: "rgba(22,119,255,0.06)", rowBorder: "rgba(64,150,255,0.28)",
+                    cardBg: "rgba(22,119,255,0.11)", cardBorder: "rgba(64,150,255,0.32)",
+                    imuBg: "rgba(255,255,255,0.09)", imuBorder: "rgba(145,202,255,0.32)",
+                  },
+                  佛山博朗旺狗场: {
+                    accent: "#36cfc9", pillBg: "rgba(19,194,194,0.22)", pillText: "#e6fffb",
+                    rowBg: "rgba(19,194,194,0.06)", rowBorder: "rgba(54,207,201,0.28)",
+                    cardBg: "rgba(19,194,194,0.11)", cardBorder: "rgba(54,207,201,0.32)",
+                    imuBg: "rgba(255,255,255,0.09)", imuBorder: "rgba(135,232,222,0.32)",
+                  },
+                  深圳雷诺狗场: {
+                    accent: "#ffa940", pillBg: "rgba(250,140,22,0.22)", pillText: "#fff7e6",
+                    rowBg: "rgba(250,140,22,0.06)", rowBorder: "rgba(255,169,64,0.28)",
+                    cardBg: "rgba(250,140,22,0.11)", cardBorder: "rgba(255,169,64,0.32)",
+                    imuBg: "rgba(255,255,255,0.09)", imuBorder: "rgba(255,213,145,0.32)",
+                  },
+                } : {
+                  公司影棚: {
+                    accent: "#1677ff", pillBg: "#dbeafe", pillText: "#1d4ed8",
+                    rowBg: "#f0f7ff", rowBorder: "#93c5fd",
+                    cardBg: "#ffffff", cardBorder: "#93c5fd",
+                    imuBg: "#eff6ff", imuBorder: "#bfdbfe",
+                  },
+                  佛山博朗旺狗场: {
+                    accent: "#0d9488", pillBg: "#ccfbf1", pillText: "#0f766e",
+                    rowBg: "#f0fdfa", rowBorder: "#5eead4",
+                    cardBg: "#ffffff", cardBorder: "#5eead4",
+                    imuBg: "#f0fdfa", imuBorder: "#99f6e4",
+                  },
+                  深圳雷诺狗场: {
+                    accent: "#ea580c", pillBg: "#ffedd5", pillText: "#c2410c",
+                    rowBg: "#fff7ed", rowBorder: "#fdba74",
+                    cardBg: "#ffffff", cardBorder: "#fdba74",
+                    imuBg: "#fff7ed", imuBorder: "#fed7aa",
+                  },
+                };
+                const DEFAULT_SITE_STYLE = isDark ? {
+                  accent: "#b37feb", pillBg: "rgba(114,46,209,0.22)", pillText: "#f9f0ff",
+                  rowBg: "rgba(255,255,255,0.03)", rowBorder: "rgba(255,255,255,0.14)",
+                  cardBg: "rgba(255,255,255,0.06)", cardBorder: "rgba(255,255,255,0.16)",
+                  imuBg: "rgba(255,255,255,0.09)", imuBorder: "rgba(255,255,255,0.22)",
+                } : {
+                  accent: "#7c3aed", pillBg: "#ede9fe", pillText: "#6d28d9",
+                  rowBg: "#faf5ff", rowBorder: "#c4b5fd",
+                  cardBg: "#ffffff", cardBorder: "#c4b5fd",
+                  imuBg: "#f5f3ff", imuBorder: "#ddd6fe",
+                };
+                const SIZE_TAG_COLOR: Record<string, string> = { 大: "volcano", 中: "gold", 小: "geekblue" };
+                return (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 10 }}>
+                  {f.imu !== "ALL" && rows.length === 0 && (
+                    <div style={{ fontSize: 12, color: "#faad14" }}>
+                      当前筛选下该设备/狗暂无任务，
+                      <Button size="small" type="link" style={{ padding: 0 }} onClick={() => setFilter(p.id, { imu: "ALL" })}>
+                        点此切回全部（{rowsWithoutImu.length}）
+                      </Button>
+                    </div>
+                  )}
+                  {siteGroups.map((sg, sIdx) => {
+                    const st = SITE_STYLE[sg.site] ?? DEFAULT_SITE_STYLE;
+                    const siteVal = `SITE:${sg.site}`;
+                    const siteActive = f.imu === siteVal;
+                    return (
+                      <div
+                        key={sg.site}
+                        style={{
+                          display: "flex",
+                          alignItems: "stretch",
+                          gap: 8,
+                          padding: "6px 8px",
+                          borderRadius: 7,
+                          background: st.rowBg,
+                          border: `1px solid ${siteActive ? st.accent : st.rowBorder}`,
+                          borderLeft: `4px solid ${st.accent}`,
+                        }}
+                      >
+                        {/* 左侧显眼场地色块（第一行附带「全部」重置按钮） */}
+                        <div
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            justifyContent: "center",
+                            gap: 4,
+                            minWidth: 112,
+                            flexShrink: 0,
+                          }}
+                        >
+                          <div
+                            onClick={() => setFilter(p.id, { imu: siteActive ? "ALL" : siteVal })}
+                            style={{
+                              cursor: "pointer",
+                              padding: "4px 8px",
+                              borderRadius: 5,
+                              background: siteActive ? st.accent : st.pillBg,
+                              color: siteActive ? (isDark ? "#0b0f14" : "#ffffff") : st.pillText,
+                              fontWeight: 700,
+                              fontSize: 12,
+                              textAlign: "center",
+                              userSelect: "none",
+                              border: `1px solid ${st.accent}`,
+                            }}
+                            title={`点击筛选「${sg.site}」全部任务`}
+                          >
+                            {sg.site}
+                            <span style={{ marginLeft: 4, opacity: 0.85, fontWeight: 500 }}>{sg.total}</span>
+                          </div>
+                          {sIdx === 0 && (
+                            <Button
+                              size="small"
+                              type={f.imu === "ALL" ? "primary" : "default"}
+                              onClick={() => setFilter(p.id, { imu: "ALL" })}
+                              style={{ fontSize: 11, height: 22 }}
+                            >
+                              全部 {rowsWithoutImu.length}
+                            </Button>
+                          )}
+                        </div>
+
+                        {/* 右侧：每只狗一张淡色小卡片（上行：狗名+品种+体型；下行：高亮 IMU 按钮） */}
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, flex: 1, alignItems: "stretch" }}>
+                          {sg.dogs.map((dg) => {
+                            const dVal = `DOG:${sg.site}::${dg.dog}`;
+                            const dogActive = f.imu === dVal;
+                            const dm = dogMetaByKey.get(`${sg.site}::${dg.dog}`) ?? dogMetaByKey.get(dg.dog);
+                            return (
+                              <div
+                                key={dg.dog}
+                                style={{
+                                  display: "flex",
+                                  flexDirection: "column",
+                                  justifyContent: "space-between",
+                                  gap: 4,
+                                  padding: "4px 7px",
+                                  borderRadius: 6,
+                                  background: dogActive ? "rgba(250,173,20,0.22)" : st.cardBg,
+                                  border: `1px solid ${dogActive ? "#ffc53d" : st.cardBorder}`,
+                                  minWidth: 138,
+                                }}
+                              >
+                                <div
+                                  onClick={() => setFilter(p.id, { imu: dogActive ? "ALL" : dVal })}
+                                  style={{
+                                    cursor: "pointer",
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    gap: 5,
+                                    userSelect: "none",
+                                  }}
+                                  title={`点击筛选「${dg.dog}」的双项圈（共 ${dg.total} 条）`}
+                                >
+                                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                                    <span style={{ fontSize: 12, fontWeight: 700, color: isDark ? "#ffd666" : "#b45309" }}>{dg.dog}</span>
+                                    {dm?.breed && (
+                                      <span style={{ fontSize: 11, color: "var(--sl-text2)" }}>{dm.breed}</span>
+                                    )}
+                                  </span>
+                                  {dm?.size && (
+                                    <Tag
+                                      color={SIZE_TAG_COLOR[dm.size] || "default"}
+                                      style={{ margin: 0, fontSize: 10, lineHeight: "15px", padding: "0 4px" }}
+                                    >
+                                      {dm.size}
+                                    </Tag>
+                                  )}
+                                </div>
+                                <div style={{ display: "flex", gap: 4 }}>
+                                  {dg.imus.map((im) => {
+                                    const imActive = f.imu === im.key;
+                                    return (
+                                      <span
+                                        key={im.key}
+                                        onClick={() => setFilter(p.id, { imu: imActive ? "ALL" : im.key })}
+                                        style={{
+                                          flex: 1,
+                                          textAlign: "center",
+                                          cursor: "pointer",
+                                          padding: "1px 6px",
+                                          borderRadius: 4,
+                                          fontSize: 11,
+                                          lineHeight: "18px",
+                                          fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                                          background: imActive ? "#722ed1" : st.imuBg,
+                                          border: `1px solid ${imActive ? "#b37feb" : st.imuBorder}`,
+                                          color: imActive ? "#fff" : "var(--sl-text)",
+                                          fontWeight: imActive ? 700 : 600,
+                                          userSelect: "none",
+                                          whiteSpace: "nowrap",
+                                        }}
+                                      >
+                                        {im.key}
+                                        <span style={{ marginLeft: 4, fontWeight: 400, opacity: imActive ? 0.9 : 0.65 }}>
+                                          {im.count}
+                                        </span>
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                );
+              })()}
               <Space wrap style={{ marginBottom: 8 }}>
                 <Radio.Group
                   size="small"
@@ -2238,6 +2711,15 @@ export default function Projects() {
                     </>
                   );
                 })()}
+                {(modelStats.size > 0 || !!f.aiModel) && (
+                  <Tooltip title="按 AI 预测来源模型筛查任务（选了类别就只看该类别里由这个模型预测的任务，例如单看 RF·严 补漏出来的抓挠）">
+                    <Select size="small" allowClear placeholder="来源模型" style={{ minWidth: 165 }}
+                      value={f.aiModel ?? undefined}
+                      onChange={(v) => setFilter(p.id, { aiModel: (v as string | undefined) ?? null })}
+                      options={[...modelStats.entries()].sort((a, b) => b[1].segs - a[1].segs)
+                        .map(([mlbl, x]) => ({ value: mlbl, label: `${mlbl}（${x.tasks} 任务 · ${x.segs} 段）` }))} />
+                  </Tooltip>
+                )}
                 {isAdmin && (reviewerStats.size > 0 || !!f.reviewer) && (
                   <Tooltip title="几个人一起审时，只看某个人审核通过的任务（选了类别就只算那几类）。片段那一列会多一个「✓某某 N」，点开就是他通过的那几段；不对的点「撤销通过」或「有问题」">
                     <Select size="small" allowClear placeholder="谁审核通过的" style={{ minWidth: 170 }}
@@ -2669,6 +3151,12 @@ export default function Projects() {
                                       onClick={() => pickOpen(task, p.id, { labels: [l.id], source: "mark" })}>🔖备忘 {mk}</Tag>}
                                     {c.ai_pending > 0 && <Tag color="orange" style={{ marginRight: 2 }}
                                       onClick={() => pickOpen(task, p.id, { labels: [l.id], source: "ai_pending" })}>AI待确认 {c.ai_pending}</Tag>}
+                                    {Object.entries(c.models ?? {}).sort((a, b) => b[1] - a[1]).map(([mlbl, mn]) => (
+                                      <Tag key={mlbl} color="geekblue" style={{ marginRight: 2 }}
+                                        onClick={() => pickOpen(task, p.id, { labels: [l.id] })}>
+                                        {mlbl} {mn}
+                                      </Tag>
+                                    ))}
                                   </Space>
                                 </Tooltip>
                               );
@@ -2900,8 +3388,51 @@ export default function Projects() {
             // 那一列 180px 装不下一句话，永远是「从 L…」这种截断，占着位置又
             // 什么都没说清楚；而说明本来就不是每行都要看的东西，需要时鼠标
             // 放上去就有。腾出来的宽度给右边的任务进度，那个才是天天在看的。
-            render: (_, p: Project) => (
-              <Space>
+            render: (_, p: Project) => {
+              const pm = prelabelProgress[p.id]?.models;
+              const modelTip = pm?.primary ? (
+                <div style={{ minWidth: 310, maxWidth: 400, fontSize: 12 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", paddingBottom: 6, marginBottom: 6, borderBottom: "1px solid rgba(255,255,255,0.12)", color: "#cbd5e1", fontSize: 11.5 }}>
+                    <span style={{ fontWeight: 700, color: "#f8fafc" }}>🤖 模型组合明细</span>
+                    <span>1 主{(pm.aux ?? []).length > 0 ? ` + ${pm.aux.length} 辅` : "（单模型）"}</span>
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    <div style={{ padding: "6px 8px", borderRadius: 6, background: "rgba(59,130,246,0.14)", borderLeft: "3px solid #60a5fa" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                          <span style={{ fontSize: 10.5, fontWeight: 700, padding: "0 5px", borderRadius: 3, background: "#2563eb", color: "#fff" }}>主模型</span>
+                          <b style={{ color: "#fff", fontSize: 12.5 }}>{pm.primary.model_full || pm.primary.label}</b>
+                        </span>
+                        {pm.primary.at && <span style={{ fontSize: 11, color: "#94a3b8", whiteSpace: "nowrap" }}>{pm.primary.at}</span>}
+                      </div>
+                      <div style={{ marginTop: 4, fontSize: 11.5, color: "#cbd5e1", display: "flex", flexWrap: "wrap", gap: "2px 10px" }}>
+                        {pm.primary.postproc && <span>后处理：<b style={{ color: "#93c5fd", fontWeight: 600 }}>{pm.primary.postproc}</b></span>}
+                        {pm.primary.model_file && <span style={{ color: "#94a3b8" }}>{pm.primary.model_file}</span>}
+                        {pm.primary.succeeded ? <span>成功 {pm.primary.succeeded} 个</span> : null}
+                      </div>
+                    </div>
+                    {(pm.aux ?? []).map((a, idx) => (
+                      <div key={idx} style={{ padding: "6px 8px", borderRadius: 6, background: "rgba(168,85,247,0.14)", borderLeft: "3px solid #c084fc" }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                            <span style={{ fontSize: 10.5, fontWeight: 700, padding: "0 5px", borderRadius: 3, background: "#7c3aed", color: "#fff" }}>辅·{a.kind}</span>
+                            <b style={{ color: "#fff", fontSize: 12.5 }}>{a.model_full || a.label}</b>
+                          </span>
+                          {a.at && <span style={{ fontSize: 11, color: "#94a3b8", whiteSpace: "nowrap" }}>{a.at}</span>}
+                        </div>
+                        <div style={{ marginTop: 4, fontSize: 11.5, color: "#cbd5e1", display: "flex", flexWrap: "wrap", gap: "2px 10px" }}>
+                          {a.postproc && <span>后处理：<b style={{ color: "#d8b4fe", fontWeight: 600 }}>{a.postproc}</b></span>}
+                          {a.model_file && <span style={{ color: "#94a3b8" }}>{a.model_file}</span>}
+                          {a.succeeded ? <span>成功 {a.succeeded} 个</span> : null}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null;
+              return (
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              <Space wrap size={4}>
                 <Tooltip title={p.description || undefined}>
                   <strong style={p.description ? { cursor: "help" } : undefined}>{p.name}</strong>
                 </Tooltip>
@@ -2928,7 +3459,77 @@ export default function Projects() {
                   </Tooltip>
                 )}
               </Space>
-            ),
+              {(() => {
+                const ppRow = prelabelProgress[p.id];
+                const hasFail = ppRow && ppRow.status !== "running" && (ppRow.failed ?? 0) > 0;
+                const isCancelled = ppRow && ppRow.status === "cancelled";
+                const isErr = ppRow && ppRow.status === "error";
+                if (!pm?.primary && !hasFail && !isCancelled && !isErr) return null;
+                const failTip = (
+                  <div style={{ fontSize: 12, lineHeight: 1.5, maxWidth: 360 }}>
+                    <div><b>上次 AI 预标注未完全成功</b>（成功 {ppRow?.succeeded ?? 0} / 失败 {ppRow?.failed ?? 0} / 共 {ppRow?.total ?? 0}）</div>
+                    {ppRow?.error_message && <div style={{ color: "#fca5a5" }}>{ppRow.error_message}</div>}
+                    {(ppRow?.failure_reasons ?? []).slice(0, 3).map((r, i) => (
+                      <div key={i} style={{ color: "#fca5a5", wordBreak: "break-all" }}>• {r}</div>
+                    ))}
+                    <div style={{ opacity: 0.8, marginTop: 4 }}>点击直接打开 AI 预标注窗口补跑</div>
+                  </div>
+                );
+                return (
+                  <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+                    {pm?.primary && (
+                      <Tooltip title={modelTip} overlayStyle={{ maxWidth: 440 }} overlayInnerStyle={{ padding: "10px 12px" }}>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap", cursor: "help" }}>
+                          <Tag color="geekblue" style={{ margin: 0, fontSize: 11, lineHeight: "17px", padding: "0 5px", borderRadius: 4 }}>
+                            主 {pm.primary.label}
+                          </Tag>
+                          {(pm.aux ?? []).map((a, idx) => (
+                            <Tag key={idx} color="purple" style={{ margin: 0, fontSize: 11, lineHeight: "17px", padding: "0 5px", borderRadius: 4 }}>
+                              +{a.kind} {a.label}
+                            </Tag>
+                          ))}
+                        </span>
+                      </Tooltip>
+                    )}
+                    {hasFail && (
+                      <Tooltip title={failTip}>
+                        <Tag
+                          color="error"
+                          style={{ margin: 0, fontSize: 11, lineHeight: "17px", padding: "0 5px", borderRadius: 4, cursor: "pointer" }}
+                          onClick={(e) => { e.stopPropagation(); setPrelabelTarget(p); }}
+                        >
+                          ⚠ 失败 {ppRow.failed}
+                        </Tag>
+                      </Tooltip>
+                    )}
+                    {isCancelled && (
+                      <Tooltip title={failTip}>
+                        <Tag
+                          color="warning"
+                          style={{ margin: 0, fontSize: 11, lineHeight: "17px", padding: "0 5px", borderRadius: 4, cursor: "pointer" }}
+                          onClick={(e) => { e.stopPropagation(); setPrelabelTarget(p); }}
+                        >
+                          ⏸ 中断 {ppRow.succeeded}/{ppRow.total}
+                        </Tag>
+                      </Tooltip>
+                    )}
+                    {isErr && !hasFail && (
+                      <Tooltip title={failTip}>
+                        <Tag
+                          color="error"
+                          style={{ margin: 0, fontSize: 11, lineHeight: "17px", padding: "0 5px", borderRadius: 4, cursor: "pointer" }}
+                          onClick={(e) => { e.stopPropagation(); setPrelabelTarget(p); }}
+                        >
+                          ✖ 预标出错
+                        </Tag>
+                      </Tooltip>
+                    )}
+                  </div>
+                );
+              })()}
+              </div>
+              );
+            },
           },
           {
             title: "任务",
@@ -3243,6 +3844,12 @@ export default function Projects() {
                       <Tooltip title={`${focus?.hint ?? focusName}（含细类）共 ${sr.n} 段：通过 ${sr.approved}、退回待改 ${sr.returned}、还没审 ${sr.unreviewed}${sr.marked ? `、备忘先放着 ${sr.marked}` : ""}。点一下展开、只看这几类还没审的任务`}>
                         {notPassed > 0 ? (
                           <Space size={4} wrap>
+                            {sr.approved > 0 && (
+                              <Tag color="green" style={{ cursor: "pointer" }}
+                                onClick={(e) => { e.stopPropagation(); setFilter(p.id, { labels: labelsOf(p.id).filter(isFocusLabel).map((l) => l.id), unreviewedOnly: false, segReturned: false, status: "ALL" }); setExpandedKeys(() => [p.id]); }}>
+                                已通过 {sr.approved}
+                              </Tag>
+                            )}
                             <Tag color="red" style={{ cursor: "pointer" }} onClick={(e) => open(e, true)}>
                               {focusName} 未通过 {notPassed}
                             </Tag>
@@ -3851,7 +4458,7 @@ export default function Projects() {
         onOk={handleStartPrelabel}
         okText="开始"
         confirmLoading={prelabelStarting}
-        okButtonProps={{ disabled: !prelabelTarget || prelabelEligible(prelabelTarget.id, prelabelOverwrite, prelabelKeepHuman, prelabelNegOnly) === 0 }}
+        okButtonProps={{ disabled: !prelabelTarget || prelabelEligible(prelabelTarget.id, prelabelOverwrite, prelabelKeepHuman, prelabelNegOnly, prelabelSupplementOnly) === 0 }}
         // 里面有版本选择 + 一张历史记录表，默认 520 宽两边都挤
         width={880}
         destroyOnClose
@@ -3914,6 +4521,19 @@ export default function Projects() {
               不勾：这类任务整个跳过。已提交 / 已通过 / 被驳回的任务两种情况都不碰。
             </Typography.Text>
             <Checkbox
+              checked={prelabelSupplementOnly}
+              onChange={(e) => {
+                setPrelabelSupplementOnly(e.target.checked);
+                if (e.target.checked) setPrelabelNegOnly(false);
+              }}
+            >
+              <b style={{ color: "#69b1ff" }}>补充漏检模式</b>（保留旧模型 AI 和人工审核片段，只补新模型多检出的不重叠行为）
+            </Checkbox>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              适合换模型补漏（例如用 #61 补充 #83 漏检的影棚抓挠）：已有旧模型 AI 片段、人工改过/审核过的片段以及已有疑似片段<b>全部原样保留</b>；
+              新模型预测到与已有片段重叠的直接跳过不重复加入，只把漏检的新片段切开背景补进去（还没跑过 AI 的空任务会正常完整预标注）。
+            </Typography.Text>
+            <Checkbox
               checked={prelabelNegOnly}
               onChange={(e) => {
                 setPrelabelNegOnly(e.target.checked);
@@ -3943,7 +4563,7 @@ export default function Projects() {
               );
             })()}
             <Typography.Text>
-              本次将处理{prelabelKeepHuman ? "最多" : ""} <b>{prelabelEligible(prelabelTarget.id, prelabelOverwrite, prelabelKeepHuman, prelabelNegOnly)}</b> 个任务。AI 服务按文件多进程并行跑，
+              本次将处理{prelabelKeepHuman && !prelabelSupplementOnly ? "最多" : ""} <b>{prelabelEligible(prelabelTarget.id, prelabelOverwrite, prelabelKeepHuman, prelabelNegOnly, prelabelSupplementOnly)}</b> 个任务。AI 服务按文件多进程并行跑，
               整个过程在后台进行，项目行里能看到进度和预计剩余时间。
             </Typography.Text>
             {(() => {

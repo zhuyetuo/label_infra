@@ -34,6 +34,7 @@ class AiCandidate(Base):
     start_time_ms: Mapped[int] = mapped_column(Integer, nullable=False)
     end_time_ms: Mapped[int] = mapped_column(Integer, nullable=False)
     confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ai_model_label: Mapped[str | None] = mapped_column(String(40), nullable=True, comment="AI 候选来源模型简标")
     spec: Mapped[float | None] = mapped_column(Float, nullable=True, comment="陀螺仪 4–8Hz 能量占比")
     reason: Mapped[str] = mapped_column(String(20), nullable=False, comment="low_conf / spectral / grooming / eating / drinking / barking / shaking / toileting / model_neg / vision / similar")
     # 画面候选（reason=vision）是哪家哪个模型给的，如 anthropic:claude-opus-5。

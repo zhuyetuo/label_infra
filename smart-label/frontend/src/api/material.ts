@@ -23,14 +23,14 @@ export const thumbUrl = (url: string, w = 360) => (url ? `${url}&w=${w}` : url);
 export type SkinGrade = "S0" | "S1" | "S2" | "unsure";
 export interface PhotoRating {
   folder: string; dog_folder: string; user_id: number; user_name: string; user_role: string;
-  grade: SkinGrade; note: string | null; updated_at: string | null;
+  grade: SkinGrade; note: string | null; evidence_photos?: string[]; updated_at: string | null;
   /** 评级人是不是兽医（趋势图里兽医评过的以兽医为准） */
   is_vet?: boolean;
 }
 export const listPhotoRatings = (album: Album) => request.get<never, PhotoRating[]>(`/material/${album}/ratings`);
 /** grade 给 null = 撤销我对这只狗的评级 */
-export const putPhotoRating = (album: Album, body: { folder: string; dog_folder: string; grade: SkinGrade | null; note?: string | null }) =>
-  request.put<never, { grade: SkinGrade | null; note: string | null }>(`/material/${album}/ratings`, body);
+export const putPhotoRating = (album: Album, body: { folder: string; dog_folder: string; grade: SkinGrade | null; note?: string | null; evidence_photos?: string[] }) =>
+  request.put<never, { grade: SkinGrade | null; note: string | null; evidence_photos?: string[] }>(`/material/${album}/ratings`, body);
 
 /** 单张照片拍摄不合格的标记（模糊 / 太暗 / 没拍到皮肤…），汇总给狗场用 */
 export type FlagReason = "blurry" | "dark" | "no_skin" | "blocked" | "far" | "other";

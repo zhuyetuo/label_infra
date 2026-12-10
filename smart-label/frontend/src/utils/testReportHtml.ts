@@ -31,6 +31,7 @@ export interface ModelArchMeta {
   isDL: boolean;
   /** 训练输入规格，如 6轴 · 20Hz · 端侧轻量 */
   extra?: string;
+  note?: string | null;
   /** 端侧板端资源占用、推理时间与耗电预估（仅端侧模型有） */
   edgeSpecs?: EdgeBoardSpecs;
 }

@@ -201,24 +201,63 @@ def clean_rel_path(rel_path: str) -> str:
 
 
 _list_cache: dict[str, tuple[float, list[dict], list[dict]]] = {}
-LIST_TTL_S = 60
+LIST_TTL_S = 300
 
 
-def list_photos_cached(album: str = "oral") -> tuple[list[dict], list[dict]]:
-    """(相册目录树, 各来源扫描报告)，缓存 60 秒。
+def _disk_cache_path(album: str) -> str:
+    return os.path.join(settings.log_dir, f".photo_index_cache_{album}.json")
 
-    原来每打开一次照片弹窗都现扫：NAS 上上千张、每张还要 stat 一次取大小，主目录还扫两遍
-    （一遍列照片、一遍出报告）——在网络盘上要好几秒，弹窗一直转圈。新拍的照片最多晚一分钟出现。"""
+
+def _load_disk_cache(album: str) -> tuple[list[dict], list[dict]] | None:
+    try:
+        p = _disk_cache_path(album)
+        if not os.path.isfile(p):
+            return None
+        with open(p, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict) and isinstance(d.get("folders"), list):
+            return d["folders"], d.get("report") or []
+    except Exception:
+        pass
+    return None
+
+
+def _save_disk_cache(album: str, folders: list[dict], report: list[dict]) -> None:
+    try:
+        os.makedirs(settings.log_dir, exist_ok=True)
+        p = _disk_cache_path(album)
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"folders": folders, "report": report}, f, ensure_ascii=False)
+        os.replace(tmp, p)
+    except Exception:
+        pass
+
+
+def _trigger_bg_refresh(album: str) -> None:
+    if album not in _refreshing:
+        _refreshing.add(album)
+        threading.Thread(target=_refresh_list, args=(album,), daemon=True).start()
+
+
+def list_photos_cached(album: str = "oral", non_blocking: bool = False) -> tuple[list[dict], list[dict]]:
+    """(相册目录树, 各来源扫描报告)，内存缓存 5 分钟 + 磁盘持久化，重启秒开不阻塞。"""
     hit = _list_cache.get(album)
     now = time.monotonic()
     if hit and now - hit[0] < LIST_TTL_S:
         return hit[1], hit[2]
     if hit:
-        # 过期了：先把旧的给出去，后台再扫一遍（下一次打开就是新的）——谁都不用干等扫 NAS
-        if album not in _refreshing:
-            _refreshing.add(album)
-            threading.Thread(target=_refresh_list, args=(album,), daemon=True).start()
+        _trigger_bg_refresh(album)
         return hit[1], hit[2]
+    # 冷启动：优先读磁盘持久化索引（<10ms），同时后台静默刷新 NAS
+    disk = _load_disk_cache(album)
+    if disk is not None:
+        _list_cache[album] = (now - LIST_TTL_S + 15.0, disk[0], disk[1])
+        _trigger_bg_refresh(album)
+        return disk[0], disk[1]
+    if non_blocking:
+        _trigger_bg_refresh(album)
+        return [], []
     return _refresh_list(album)
 
 
@@ -230,6 +269,7 @@ def _refresh_list(album: str) -> tuple[list[dict], list[dict]]:
         folders = list_photos(album)
         report = scan_report(album)
         _list_cache[album] = (time.monotonic(), folders, report)
+        _save_disk_cache(album, folders, report)
         return folders, report
     finally:
         _refreshing.discard(album)

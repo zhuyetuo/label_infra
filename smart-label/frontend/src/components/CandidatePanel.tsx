@@ -68,6 +68,8 @@ interface Props {
   onFindSimilar?: (atSec?: number, labelName?: string) => void;
   /** 从找相似的结果/链接跳进来：起点是这个毫秒的那条排最前并高亮 */
   focusMs?: number | null;
+  /** 从皮肤评估等处进来：和这些区间有重叠（±2s）的疑似片段全部置顶并高亮 */
+  focusRanges?: Array<{ startMs: number; endMs: number }>;
   /** 打开时先筛哪一档（从找相似进来默认看「画面相似」，从补标模式进来默认只看「补标」） */
   initialFilter?: "pending" | "all" | "similar" | "fill";
   /** 打开时先只看这几类候选（从列表页按「疑似饮水」之类筛进来的） */
@@ -175,6 +177,7 @@ export default function CandidatePanel({
   onFindSimilar,
   onClearSimilar,
   focusMs,
+  focusRanges,
   initialFilter,
   initialLabelFilter,
   onReviewNote,
@@ -264,14 +267,20 @@ export default function CandidatePanel({
     );
     if (labelFilter.length) list = list.filter((c) => labelFilter.includes(c.label_name));
     if (srcFilter.length) list = list.filter((c) => srcFilter.includes(srcOf(c)));
-    // 从找相似/链接跳进来的那条排最前，人一眼就知道"是这段"
-    if (focusMs != null) {
-      const hit = (c: AiCandidate) => candFocus(c, focusMs);
-      list = [...list.filter(hit), ...list.filter((c) => !hit(c))];
+    const matchRange = (c: AiCandidate, r: { startMs: number; endMs: number }) =>
+      c.end_time_ms >= r.startMs - 2000 && c.start_time_ms <= r.endMs + 2000;
+    const hitAny = (c: AiCandidate) =>
+      (focusMs != null && candFocus(c, focusMs)) ||
+      (focusRanges != null && focusRanges.some((r) => matchRange(c, r)));
+    // 从找相似/链接/皮肤评估跳进来的相关片段全部置顶，人一眼就知道"是这段"
+    if (focusMs != null || (focusRanges != null && focusRanges.length > 0)) {
+      list = [...list.filter(hitAny), ...list.filter((c) => !hitAny(c))];
     }
     return list;
-  }, [candidates, filter, labelFilter, srcFilter, justDecided, focusMs]);
-  const isFocus = (c: AiCandidate) => focusMs != null && candFocus(c, focusMs);
+  }, [candidates, filter, labelFilter, srcFilter, justDecided, focusMs, focusRanges]);
+  const isFocus = (c: AiCandidate) =>
+    (focusMs != null && candFocus(c, focusMs)) ||
+    (focusRanges != null && focusRanges.some((r) => c.end_time_ms >= r.startMs - 2000 && c.start_time_ms <= r.endMs + 2000));
 
 
   const decide = async (
@@ -321,29 +330,41 @@ export default function CandidatePanel({
   // 候选里常有"其实是别的动作"的段（甩身体最多）。标成那个类别比「排除」有用：
   // 排除只是记一笔"不是抓挠"，标成甩身体则给了模型一个正例，同时天然成为抓挠
   // 的难负样本——正是最缺的那种训练数据
-  const otherLabels = labels.filter((l) => !scratchLabelIds.includes(l.id));
+  // 改成别的：放开项目全部标签（比如「疑似吠叫」实际是「抓挠」时也能直接一键改过去）
+  const otherLabels = labels;
   // 「改成别的」：一上来只摆大类，有小类的再一层层展开（子菜单第一项是「就是 X」，大类本身也能选）。
   // 原来上百项平铺，判一条要翻半天
-  const otherIds = new Set(otherLabels.map((l) => l.id));
-  const kidsOf = (id: number | null) => otherLabels.filter((l) =>
-    id == null ? l.parent_id == null || !otherIds.has(l.parent_id) : l.parent_id === id);
   const labelTag = (l: (typeof labels)[number]) => (
     <Tag color={l.color || undefined} style={{ marginRight: 0 }}>{l.display_name}</Tag>
   );
-  const relabelItems = (id: number | null): NonNullable<MenuProps["items"]> => kidsOf(id).map((l) => {
-    const kids = kidsOf(l.id);
-    if (!kids.length) return { key: String(l.id), label: labelTag(l) };
-    return {
-      key: `g${l.id}`,
-      label: labelTag(l),
-      popupClassName: "cand-relabel-sub",
-      children: [
-        { key: String(l.id), label: <span>就是 {labelTag(l)}</span> },
-        { type: "divider" as const },
-        ...relabelItems(l.id),
-      ],
-    };
-  });
+  const relabelMenuItems = useMemo(() => {
+    const otherIds = new Set(otherLabels.map((l) => l.id));
+    const kidsMap = new Map<number | null, typeof otherLabels>();
+    for (const l of otherLabels) {
+      const p = l.parent_id == null || !otherIds.has(l.parent_id) ? null : l.parent_id;
+      const arr = kidsMap.get(p);
+      if (arr) arr.push(l);
+      else kidsMap.set(p, [l]);
+    }
+    const build = (id: number | null, seen: Set<number>): NonNullable<MenuProps["items"]> =>
+      (kidsMap.get(id) ?? []).filter((l) => !seen.has(l.id)).map((l) => {
+        const kids = kidsMap.get(l.id);
+        if (!kids?.length) return { key: String(l.id), label: labelTag(l) };
+        const nextSeen = new Set(seen);
+        nextSeen.add(l.id);
+        return {
+          key: `g${l.id}`,
+          label: labelTag(l),
+          popupClassName: "cand-relabel-sub",
+          children: [
+            { key: String(l.id), label: <span>就是 {labelTag(l)}</span> },
+            { type: "divider" as const },
+            ...build(l.id, nextSeen),
+          ],
+        };
+      });
+    return build(null, new Set());
+  }, [otherLabels]);
   // 记住上一次改成了什么：一连几条都是同一种（比如都是舔-后肢）时直接点，不用再展开
   const [lastRelabel, setLastRelabel] = useState<string | null>(() => {
     try { return localStorage.getItem("cand-last-relabel"); } catch { return null; }
@@ -548,7 +569,7 @@ export default function CandidatePanel({
         // 正在循环的那一行高亮：暂停去干别的回来，一眼看到是哪一段
         rowClassName={(c: AiCandidate) => [isFocus(c) ? "cand-focus-row" : "", isLooping(c) ? "cand-loop-row" : ""].filter(Boolean).join(" ")}
         onRow={(c: AiCandidate) => (isFocus(c) ? { style: { background: "var(--sl-hl-blue)" } } : {})}
-        pagination={false}
+        pagination={rows.length > 50 ? { pageSize: 30, size: "small", showSizeChanger: true, pageSizeOptions: ["20", "30", "50", "100"], showTotal: (t) => `共 ${t} 条` } : false}
         // 只留横向滚动：给了 y 之后表格自己会出一条纵向滚动条，跟外面那条
         // 套在一起——鼠标在表格里滚的是里面那条，想滚整页还得把鼠标挪出去。
         // 一页就十条，让它整个铺开，纵向交给外层那一条
@@ -813,7 +834,7 @@ export default function CandidatePanel({
                         overlayClassName="cand-relabel-menu"
                         menu={{
                           // 只摆大类，鼠标移上去再展开小类；大类本身在子菜单第一项「就是 X」
-                          items: relabelItems(null),
+                          items: relabelMenuItems,
                           style: { maxHeight: "min(56vh, 420px)", overflowY: "auto" },
                           onClick: ({ key }) => {
                             const l = otherLabels.find((x) => String(x.id) === key);

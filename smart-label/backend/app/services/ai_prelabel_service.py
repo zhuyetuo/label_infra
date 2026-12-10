@@ -185,7 +185,7 @@ def _same_kind(cand_label: str, other: str) -> bool:
 
 async def replace_candidates(
     db: AsyncSession, task: Task, cands: list[CandidateItem], existing_items: list[AnnotationLabelItem] | None = None,
-    reasons: tuple[str, ...] | None = None,
+    reasons: tuple[str, ...] | None = None, append_only: bool = False, ai_model_label: str | None = None,
 ) -> int:
     """换掉这个任务当前轮**预标注产出的、还没判的**候选；人判过的（确认/排除/待定）留着不动，
     别的入口（大模型看视频 / 找相似）写的也不动。
@@ -203,13 +203,14 @@ async def replace_candidates(
             select(AiCandidate).where(AiCandidate.task_id == task.id, AiCandidate.round_no == task.round_no)
         )
     ).scalars().all()
-    for o in rows:
-        if o.status == CandidateStatus.pending and o.reason in rs:
-            await db.delete(o)
+    if not append_only:
+        for o in rows:
+            if o.status == CandidateStatus.pending and o.reason in rs:
+                await db.delete(o)
     taken: list[tuple[str, int, int]] = [
         (o.label_name, o.start_time_ms, o.end_time_ms)
         for o in rows
-        if not (o.status == CandidateStatus.pending and o.reason in rs)
+        if append_only or not (o.status == CandidateStatus.pending and o.reason in rs)
     ]
     if existing_items:
         ids = {i.label_id for i in existing_items}
@@ -228,7 +229,7 @@ async def replace_candidates(
             AiCandidate(
                 task_id=task.id, round_no=task.round_no, label_name=c.label_name,
                 start_time_ms=c.start_time_ms, end_time_ms=c.end_time_ms,
-                confidence=c.confidence, spec=c.spec, reason=c.reason,
+                confidence=c.confidence, ai_model_label=ai_model_label, spec=c.spec, reason=c.reason,
             )
         )
     return written
@@ -574,6 +575,7 @@ class PrelabelProgress:
     # 记录里两行数字差很多，也说不清是模型变了还是数据变了
     mode: str | None = None
     model_path: str | None = None
+    run_kind: str = "primary"  # primary | supplement | neg | candidates
 
     def tick(self) -> None:
         if self.started_at is None:
@@ -601,7 +603,7 @@ _progress: dict[int, PrelabelProgress] = {}
 _running: set[int] = set()
 # 正在跑的时候又来了新任务（比如批量导入又导了一批"AI预标注+人工修改"），先记下来，
 # 这一轮跑完接着跑，不丢
-_queued: dict[int, dict] = {}
+_queued: dict[int, list[dict]] = {}
 # 点了「取消」的项目。一批已经发给 AI 服务的没法半路撤回（那边进程池在跑），
 # 所以是"这一批跑完就停"，不再发下一批——几十秒内会停下来
 _cancelled: set[int] = set()
@@ -629,29 +631,72 @@ def cancel_project_prelabel(project_id: int) -> bool:
     return True
 
 
+def _make_step(
+    task_ids: list[int] | None = None, overwrite_ai: bool = False, mode: str | None = None,
+    keep_human: bool = False, neg_only: bool = False, supplement_only: bool = False,
+) -> dict:
+    return {
+        "task_ids": None if task_ids is None else sorted(set(task_ids)),
+        "all": task_ids is None,
+        "overwrite_ai": overwrite_ai,
+        "mode": mode,
+        "keep_human": keep_human,
+        "neg_only": neg_only,
+        "supplement_only": supplement_only,
+    }
+
+
 async def start_project_prelabel(
     project_id: int, task_ids: list[int] | None = None, overwrite_ai: bool = False, mode: str | None = None,
-    keep_human: bool = False, neg_only: bool = False,
+    keep_human: bool = False, neg_only: bool = False, supplement_only: bool = False,
 ) -> bool:
     """
     后台开始给项目里的任务做 AI 预标注。task_ids 为空 = 项目下所有符合条件的任务。
     已经在跑则把这批请求排到后面（返回 False 表示"已在跑，已排队"）。
     """
     if project_id in _running:
-        q = _queued.setdefault(project_id, {"task_ids": set(), "all": False, "overwrite_ai": False, "mode": None,
-                                            "keep_human": False, "neg_only": neg_only})
-        if task_ids is None:
-            q["all"] = True
-        else:
-            q["task_ids"].update(task_ids)
-        q["overwrite_ai"] = q["overwrite_ai"] or overwrite_ai
-        q["mode"] = mode or q["mode"]
-        q["keep_human"] = q.get("keep_human", False) or keep_human
-        # 排在后面的几批里只要有一批不是「只补负例」，就按正常预标注跑（宁可多做，不能把人家要的草稿漏掉）
-        q["neg_only"] = q.get("neg_only", neg_only) and neg_only
+        _queued.setdefault(project_id, []).append(
+            _make_step(task_ids, overwrite_ai, mode, keep_human, neg_only, supplement_only)
+        )
         return False
     _running.add(project_id)
-    asyncio.create_task(_run(project_id, task_ids, overwrite_ai, mode, keep_human, neg_only))
+    asyncio.create_task(_run(project_id, task_ids, overwrite_ai, mode, keep_human, neg_only, supplement_only))
+    return True
+
+
+async def start_project_prelabel_pipeline(project_id: int, steps: list[dict]) -> bool:
+    """按顺序依次跑多步模型流水线（例如 主模型 -> +补漏模型1 -> +补漏模型2）。"""
+    if not steps:
+        return False
+    norm = [
+        _make_step(
+            task_ids=s.get("task_ids"),
+            overwrite_ai=bool(s.get("overwrite_ai", False)),
+            mode=s.get("mode"),
+            keep_human=bool(s.get("keep_human", False)),
+            neg_only=bool(s.get("neg_only", False)),
+            supplement_only=bool(s.get("supplement_only", False)),
+        )
+        for s in steps
+    ]
+    if project_id in _running:
+        _queued.setdefault(project_id, []).extend(norm)
+        return False
+    first = norm[0]
+    if len(norm) > 1:
+        _queued.setdefault(project_id, []).extend(norm[1:])
+    _running.add(project_id)
+    asyncio.create_task(
+        _run(
+            project_id,
+            None if first["all"] else first["task_ids"],
+            first["overwrite_ai"],
+            first["mode"],
+            first["keep_human"],
+            first["neg_only"],
+            first["supplement_only"],
+        )
+    )
     return True
 
 
@@ -666,7 +711,7 @@ def _project_slots() -> asyncio.Semaphore:
 
 
 async def _run(project_id: int, task_ids: list[int] | None, overwrite_ai: bool, mode: str | None = None,
-               keep_human: bool = False, neg_only: bool = False) -> None:
+               keep_human: bool = False, neg_only: bool = False, supplement_only: bool = False) -> None:
     progress = PrelabelProgress(status="running", project_id=project_id, started_at=time.time())
     _progress[project_id] = progress
     slots = _project_slots()
@@ -679,22 +724,33 @@ async def _run(project_id: int, task_ids: list[int] | None, overwrite_ai: bool, 
     try:
         while True:
             async with SessionLocal() as db:
-                await _run_project(db, project_id, task_ids, overwrite_ai, progress, mode, keep_human, neg_only)
+                progress.run_kind = "supplement" if supplement_only else ("neg" if neg_only else ("candidates" if keep_human else "primary"))
+                await _run_project(db, project_id, task_ids, overwrite_ai, progress, mode, keep_human, neg_only, supplement_only)
             if project_id in _cancelled:
                 break
-            nxt = _queued.pop(project_id, None)
-            if not nxt:
+            qlist = _queued.get(project_id)
+            if not qlist:
+                _queued.pop(project_id, None)
                 break
-            task_ids = None if nxt["all"] else sorted(nxt["task_ids"])
-            overwrite_ai = nxt["overwrite_ai"]
+            nxt = qlist.pop(0)
+            if not qlist:
+                _queued.pop(project_id, None)
+            # 切到下一阶段模型前重置 model_path/mode，避免沿用上一阶段的模型信息
+            progress.mode = nxt.get("mode")
+            progress.model_path = None
+            task_ids = None if nxt.get("all") else sorted(nxt.get("task_ids") or [])
+            overwrite_ai = bool(nxt.get("overwrite_ai", False))
             mode = nxt.get("mode")
-            keep_human = nxt.get("keep_human", False)
-            neg_only = nxt.get("neg_only", False)
+            keep_human = bool(nxt.get("keep_human", False))
+            neg_only = bool(nxt.get("neg_only", False))
+            supplement_only = bool(nxt.get("supplement_only", False))
         progress.status = "cancelled" if project_id in _cancelled else "done"
     except Exception as exc:  # noqa: BLE001 后台任务异常不能让进程崩
         progress.status = "error"
         progress.error_message = f"{type(exc).__name__}: {exc}"
     finally:
+        if progress.status == "running":
+            progress.status = "cancelled"
         progress.tick()
         progress.finished_at = time.time()
         progress.current_task_id = None
@@ -722,6 +778,7 @@ async def _record_run(progress: PrelabelProgress) -> None:
         "batch_size": settings.algo_infer_batch_size,
         "mode": progress.mode,
         "model_path": progress.model_path,
+        "run_kind": progress.run_kind,
         "avg_sec_per_task": round(progress.elapsed_sec / progress.succeeded, 2) if progress.succeeded else None,
         "unmatched_labels": progress.unmatched_labels,
         "error_message": progress.error_message,
@@ -781,6 +838,45 @@ async def list_run_history(db: AsyncSession, project_id: int, limit: int = 10) -
         except ValueError:
             detail = {}
         out.append({"id": r.id, "finished_at": r.created_at.isoformat() if r.created_at else None, **detail})
+    # 兜底：若批量预标注中途被重启/中断，audit_logs 还没写入完成记录；
+    # 从 sample_inference_runs 按模型汇总回补，避免项目里明明有 AI 片段却查不到跑过什么模型
+    if not out:
+        from sqlalchemy import func
+        total_tasks = (
+            await db.execute(select(func.count(Task.id)).where(Task.project_id == project_id))
+        ).scalar_one() or 0
+        run_rows = (
+            await db.execute(
+                select(
+                    SampleInferenceRun.model_tag,
+                    func.count(func.distinct(Task.id)),
+                    func.min(SampleInferenceRun.created_at),
+                    func.max(SampleInferenceRun.created_at),
+                )
+                .join(Task, Task.sample_id == SampleInferenceRun.sample_id)
+                .where(Task.project_id == project_id)
+                .group_by(SampleInferenceRun.model_tag)
+                .order_by(func.max(SampleInferenceRun.created_at).desc())
+                .limit(limit)
+            )
+        ).all()
+        for idx, (mtag, cnt, tmin, tmax) in enumerate(run_rows, start=1):
+            elapsed = round((tmax - tmin).total_seconds(), 1) if (tmin and tmax) else 0.0
+            out.append({
+                "id": -idx,
+                "finished_at": tmax.isoformat() if tmax else None,
+                "status": "done" if (total_tasks and cnt >= total_tasks) else "interrupted",
+                "total": total_tasks or cnt,
+                "succeeded": cnt,
+                "skipped": 0,
+                "failed": 0,
+                "elapsed_sec": elapsed,
+                "ai_wait_sec": None,
+                "mode": None,
+                "model_path": mtag,
+                "avg_sec_per_task": round(elapsed / cnt, 2) if (cnt and elapsed > 0) else None,
+                "error_message": None if (total_tasks and cnt >= total_tasks) else f"仅完成 {cnt}/{total_tasks}（中途被中断，未写入完整批次日志）",
+            })
     return out
 
 
@@ -797,6 +893,8 @@ class _Prepared:
     candidates_only: bool = False
     # 只换这几种来源的候选（「只补负例片段」= NEG_REASONS）；None = 全部预标注来源
     only_reasons: tuple[str, ...] | None = None
+    # 补充漏检模式：保留所有旧 AI 片段和人工片段，只补不重叠的前景行为和疑似片段
+    supplement_only: bool = False
 
 
 async def _run_project(
@@ -808,6 +906,7 @@ async def _run_project(
     mode: str | None = None,
     keep_human: bool = False,
     neg_only: bool = False,
+    supplement_only: bool = False,
 ) -> None:
     # 只处理还在标注员手里之前的任务：待认领 / 标注中。已提交、已通过、被驳回的
     # 都是有人工介入过的成品或半成品，批量覆盖会把人家的活儿冲掉。
@@ -873,7 +972,7 @@ async def _run_project(
             sample = await db.get(Sample, task.sample_id)
             code = sample.sample_code if sample else f"sample#{task.sample_id}"
             try:
-                p = await _prepare(db, task, sample, overwrite_ai, keep_human, neg_only)
+                p = await _prepare(db, task, sample, overwrite_ai, keep_human, neg_only, supplement_only)
             except PrelabelError as e:
                 progress.failed += 1
                 progress.processed += 1
@@ -943,7 +1042,9 @@ async def _run_project(
                 if not r.get("ok"):
                     raise PrelabelError(str(r.get("error") or "AI 服务处理失败"))
                 inf = await _store_and_normalize(p.sample, r.get("result") or {}, p.csv_start)
-                outcome = await _apply(db, p, inf, by_name, unmatched)
+                _res_mp = (r.get("result") or {}).get("model_path") or progress.model_path
+                _mlbl = _short_model_label(mode or progress.mode, _res_mp)
+                outcome = await _apply(db, p, inf, by_name, unmatched, ai_model_label=_mlbl)
                 if outcome is None:
                     progress.succeeded += 1
                     if p.only_reasons == NEG_REASONS:
@@ -967,7 +1068,7 @@ async def _run_project(
 
 
 async def _prepare(db: AsyncSession, task: Task, sample: Sample | None, overwrite_ai: bool,
-                   keep_human: bool = False, neg_only: bool = False) -> _Prepared | str:
+                   keep_human: bool = False, neg_only: bool = False, supplement_only: bool = False) -> _Prepared | str:
     """资格检查。返回 _Prepared = 可以跑；返回字符串 = 跳过原因。"""
     if sample is None:
         raise PrelabelError("样本不存在")
@@ -984,6 +1085,11 @@ async def _prepare(db: AsyncSession, task: Task, sample: Sample | None, overwrit
             .scalars()
             .all()
         )
+    if supplement_only:
+        # 补充漏检模式：已有旧 AI / 人工片段一律保留，只补新模型多检出的不重叠行为；空任务正常完整写入
+        csv_start = await _csv_start_of(sample)
+        return _Prepared(task=task, sample=sample, record=record, old_ai_items=existing, csv_start=csv_start,
+                         supplement_only=True)
     if neg_only:
         # 只补负例片段：别的片段一律不碰，只把「模型判成负例」的那几段写成 AI 片段
         # （草稿里对应的「活动」剪开，见 _promote_neg_to_draft），并清掉以前写的 model_neg 候选
@@ -1025,7 +1131,12 @@ async def _cut_activity(db: AsyncSession, activity: list[AnnotationLabelItem], a
         if e <= a or b <= s:
             continue
         activity.remove(it)
-        await db.delete(it)
+        from sqlalchemy import inspect as sa_inspect
+        st = sa_inspect(it)
+        if st.persistent:
+            await db.delete(it)
+        elif st.pending:
+            db.expunge(it)
         for ns, ne in ((s, min(e, a)), (max(s, b), e)):
             if ne <= ns:
                 continue
@@ -1033,7 +1144,7 @@ async def _cut_activity(db: AsyncSession, activity: list[AnnotationLabelItem], a
                 annotation_record_id=it.annotation_record_id, label_id=it.label_id,
                 start_time_ms=ns, end_time_ms=ne,
                 source_type=LabelItemSource.ai_generated, is_modified=False,
-                ai_confidence=it.ai_confidence, ai_confirmed=False,
+                ai_confidence=it.ai_confidence, ai_model_label=it.ai_model_label, ai_confirmed=False,
                 ai_label_id=it.ai_label_id, ai_start_ms=ns, ai_end_ms=ne,
             )
             db.add(new)
@@ -1041,7 +1152,8 @@ async def _cut_activity(db: AsyncSession, activity: list[AnnotationLabelItem], a
 
 
 async def _promote_neg_to_draft(
-    db: AsyncSession, p: _Prepared, neg_items: list[PrelabelItem], by_name: dict[str, int], unmatched: set[str]
+    db: AsyncSession, p: _Prepared, neg_items: list[PrelabelItem], by_name: dict[str, int], unmatched: set[str],
+    ai_model_label: str | None = None,
 ) -> list[AnnotationLabelItem]:
     """把负例片段（进食 / 饮水 / 啃 / 舔…）写进草稿，返回新加的片段。
 
@@ -1078,7 +1190,7 @@ async def _promote_neg_to_draft(
                 annotation_record_id=record.id, label_id=label_id,
                 start_time_ms=a, end_time_ms=b,
                 source_type=LabelItemSource.ai_generated, is_modified=False,
-                ai_confidence=it.confidence, ai_confirmed=False,
+                ai_confidence=it.confidence, ai_model_label=ai_model_label, ai_confirmed=False,
                 ai_label_id=label_id, ai_start_ms=a, ai_end_ms=b, created_by=None,
             )
             db.add(row)
@@ -1086,15 +1198,83 @@ async def _promote_neg_to_draft(
     return added
 
 
+_BG_LABELS = {"活动", "静止/休息", "静止", "睡觉", "未佩戴"}
+
+
+async def _supplement_to_draft(
+    db: AsyncSession, p: _Prepared, items: list[PrelabelItem], by_name: dict[str, int], unmatched: set[str],
+    ai_model_label: str | None = None,
+) -> list[AnnotationLabelItem]:
+    """补充漏检模式：保留所有已有人工片段与旧 AI 片段，只把新模型预测到的、
+    与已有非背景片段完全不重叠的前景行为（抓挠/舔/啃/甩头/进食/饮水…）切开背景插入。"""
+    record = p.record
+    if record is None:
+        record = AnnotationRecord(task_id=p.task.id, round_no=p.task.round_no, source_type=RecordSourceType.ai_revised)
+        db.add(record)
+        await db.flush()
+        p.record = record
+    names = await _display_names(db, p.old_ai_items)
+    id_to_name = {v: k for k, v in by_name.items()}
+    bg_items = [
+        i for i in p.old_ai_items
+        if names.get(i.label_id) in _BG_LABELS
+        and i.source_type == LabelItemSource.ai_generated
+        and not i.is_modified and not i.ai_confirmed and not i.uncertain
+    ]
+    bg_set = set(bg_items)
+    # 保护范围：所有人工片段 + 所有旧模型判出的前景行为（如 #83 的抓挠/舔/啃等）
+    protected: list[tuple[int, int]] = [
+        (i.start_time_ms, i.end_time_ms) for i in p.old_ai_items if i not in bg_set
+    ]
+    added: list[AnnotationLabelItem] = []
+    for it in items:
+        label_id = model_label_alias.resolve(it.label_name, by_name)
+        if label_id is None:
+            unmatched.add(it.label_name)
+            continue
+        disp = id_to_name.get(label_id, it.label_name)
+        if disp in _BG_LABELS:
+            continue
+        s, e = it.start_time_ms, it.end_time_ms
+        # 与已有旧 AI 或人工片段有任何重叠 → 直接跳过，不重复叠加、不产生碎边
+        if any(s < pe and e > ps for ps, pe in protected):
+            continue
+        await _cut_activity(db, bg_items, s, e)
+        row = AnnotationLabelItem(
+            annotation_record_id=record.id, label_id=label_id,
+            start_time_ms=s, end_time_ms=e,
+            source_type=LabelItemSource.ai_generated, is_modified=False,
+            ai_confidence=it.confidence, ai_model_label=ai_model_label, ai_confirmed=False,
+            ai_label_id=label_id, ai_start_ms=s, ai_end_ms=e, created_by=None,
+        )
+        db.add(row)
+        added.append(row)
+        protected.append((s, e))
+    return added
+
+
 async def _apply(
-    db: AsyncSession, p: _Prepared, inf: SampleInference, by_name: dict[str, int], unmatched: set[str]
+    db: AsyncSession, p: _Prepared, inf: SampleInference, by_name: dict[str, int], unmatched: set[str],
+    ai_model_label: str | None = None,
 ) -> str | None:
     """把一个样本的推理结果写进任务草稿。返回 None = 成功；字符串 = 跳过原因。"""
+    if p.supplement_only and p.old_ai_items:
+        # 已有草稿（旧模型 AI 和/或人工标注）：只补漏检的新前景行为 + 追加不重叠的新疑似片段
+        await _supplement_to_draft(db, p, inf.items, by_name, unmatched, ai_model_label=ai_model_label)
+        await db.flush()
+        existing = list((await db.execute(
+            select(AnnotationLabelItem).where(AnnotationLabelItem.annotation_record_id == p.record.id)
+        )).scalars().all()) if p.record is not None else p.old_ai_items
+        await replace_candidates(db, p.task, inf.candidates, existing_items=existing, append_only=True, ai_model_label=ai_model_label)
+        if p.task.task_type != TaskType.ai_assisted:
+            p.task.task_type = TaskType.ai_assisted
+        await db.commit()
+        return None
     if p.candidates_only:
         # 片段一条不动：只换没判的疑似片段。负例片段（进食 / 饮水 / 啃 / 舔…）
         # 要写成正式片段——那几段在草稿里是「活动」，得先把那段时间剪掉
         if inf.neg_items:
-            await _promote_neg_to_draft(db, p, inf.neg_items, by_name, unmatched)
+            await _promote_neg_to_draft(db, p, inf.neg_items, by_name, unmatched, ai_model_label=ai_model_label)
         existing = p.old_ai_items
         if p.record is not None:
             # 重新读一遍：刚写的负例片段要算进「已占用的时间段」，剪掉的「活动」
@@ -1103,7 +1283,7 @@ async def _apply(
             existing = list((await db.execute(
                 select(AnnotationLabelItem).where(AnnotationLabelItem.annotation_record_id == p.record.id)
             )).scalars().all())
-        await replace_candidates(db, p.task, inf.candidates, existing_items=existing, reasons=p.only_reasons)
+        await replace_candidates(db, p.task, inf.candidates, existing_items=existing, reasons=p.only_reasons, ai_model_label=ai_model_label)
         await db.commit()
         return None
     record = p.record
@@ -1136,6 +1316,7 @@ async def _apply(
                 source_type=LabelItemSource.ai_generated,
                 is_modified=False,
                 ai_confidence=it.confidence,
+                ai_model_label=ai_model_label,
                 ai_confirmed=False,
                 ai_label_id=label_id,
                 ai_start_ms=it.start_time_ms,
@@ -1162,3 +1343,173 @@ async def _apply(
         return (f"模型跑了 {inf.n_windows} 个窗口却一条片段都没给——多半是算法服务的配置或后处理"
                 f"出了问题，不是模型真没认出来（「疑似抓挠」候选照常写了）")
     return None
+
+
+def _parse_model_and_postproc(mode: str | None, model_path: str | None) -> tuple[str, str, str]:
+    """返回 (简短徽章文本如 '#83·严' / 'RF·齐', 模型全称, 后处理全称)。"""
+    import os as _os
+    import re as _re
+    m = (mode or "").strip()
+    mp = (model_path or "").strip()
+    base = _os.path.basename(mp) if mp else ""
+
+    # 1) 解析后处理（@后面的部分，或整个 mode 本身）
+    pp_key = ""
+    if "@" in m:
+        pp_key = m.split("@", 1)[1].strip()
+    elif not m.startswith(("srv:", "edge:")):
+        pp_key = m
+    else:
+        pp_key = "viterbi"  # srv:trainXX 不带 @ 默认走稳定版v2
+
+    pp_map = {
+        "stable": ("稳1", "稳定版 v1"),
+        "viterbi": ("v2", "稳定版 v2"),
+        "viterbi_strict": ("严", "稳定版 v2·抓挠严格"),
+        "strict": ("严", "稳定版 v2·抓挠严格"),
+        "viterbi_precise": ("齐", "稳定版 v2·起止对齐"),
+        "viterbi_noshake": ("去抖", "稳定版 v2·去抖"),
+        "raw": ("原", "调试版（无后处理）"),
+        "board": ("板", "板端后处理"),
+    }
+    pp_short, pp_full = pp_map.get(pp_key, (pp_key[:4] if pp_key else "v2", pp_key or "稳定版 v2"))
+
+    # 2) 解析模型简称与全称
+    mt = _re.search(r"train(\d+)", m) or _re.search(r"train(\d+)", mp)
+    if mt:
+        m_short = f"#{mt.group(1)}"
+        m_full = f"训练 #{mt.group(1)}"
+    elif base.endswith(".edge") or m.startswith("edge:"):
+        bl = base.lower()
+        if "cnn" in bl:
+            m_short, m_full = "端CNN", f"端侧 CNN ({base})"
+        elif "rf" in bl:
+            m_short, m_full = "端RF", f"端侧 RF ({base})"
+        else:
+            m_short = "端侧"
+            m_full = f"端侧 ({base or m})"
+    elif "rf" in base.lower():
+        m_short, m_full = "RF", "默认 RF"
+    elif "xgb" in base.lower():
+        m_short, m_full = "XGB", "默认 XGB"
+    elif "cnn" in base.lower():
+        m_short, m_full = "CNN", "默认 CNN"
+    elif m.startswith("srv:"):
+        raw_n = m[4:].split("@")[0]
+        m_short, m_full = raw_n[:8], raw_n
+    else:
+        m_short, m_full = "默认", "默认模型"
+
+    return f"{m_short}·{pp_short}", m_full, pp_full
+
+
+def _short_model_label(mode: str | None, model_path: str | None) -> str:
+    return _parse_model_and_postproc(mode, model_path)[0]
+
+
+async def summarize_project_models(db: AsyncSession, project_ids: list[int]) -> dict[int, dict]:
+    """汇总每个项目用过的主模型与辅助(补漏/负例/疑似)模型，供项目列表「项目名」下方一眼展示。"""
+    import os as _os
+    from collections import defaultdict
+    from sqlalchemy import text as _text
+
+    if not project_ids:
+        return {}
+
+    rows = (
+        await db.execute(
+            select(AuditLog)
+            .where(AuditLog.action == "project.ai_prelabel", AuditLog.target_id.in_(project_ids))
+            .order_by(AuditLog.id.asc())
+        )
+    ).scalars().all()
+
+    by_pid: dict[int, list[dict]] = defaultdict(list)
+    for r in rows:
+        pid = r.target_id
+        if pid is None:
+            continue
+        try:
+            d = json.loads(r.detail or "{}")
+        except ValueError:
+            d = {}
+        succ = int(d.get("succeeded") or 0)
+        if succ <= 0:
+            continue
+        mode = d.get("mode")
+        mp = d.get("model_path")
+        lbl, m_full, pp_full = _parse_model_and_postproc(mode, mp)
+        by_pid[pid].append({
+            "label": lbl,
+            "model_full": m_full,
+            "postproc": pp_full,
+            "mode": mode,
+            "model_file": _os.path.basename(mp) if mp else None,
+            "run_kind": d.get("run_kind"),
+            "succeeded": succ,
+            "total": int(d.get("total") or 0),
+            "at": r.created_at.strftime("%m-%d %H:%M") if r.created_at else None,
+        })
+
+    # Fallback to sample_inference_runs for projects without audit_logs
+    missing = [pid for pid in project_ids if pid not in by_pid]
+    if missing:
+        placeholders = ",".join(str(int(x)) for x in missing)
+        fb = (
+            await db.execute(
+                _text(f"""
+                    SELECT t.project_id, r.model_tag, r.model_path, r.mode, COUNT(*) AS cnt, MAX(r.created_at) AS last_at
+                    FROM sample_inference_runs r
+                    JOIN tasks t ON t.sample_id = r.sample_id
+                    WHERE t.project_id IN ({placeholders})
+                    GROUP BY t.project_id, r.model_tag, r.model_path, r.mode
+                    ORDER BY MIN(r.created_at) ASC
+                """)
+            )
+        ).fetchall()
+        for r in fb:
+            mp = r.model_path or r.model_tag
+            lbl, m_full, pp_full = _parse_model_and_postproc(r.mode, mp)
+            by_pid[int(r.project_id)].append({
+                "label": lbl,
+                "model_full": m_full,
+                "postproc": pp_full,
+                "mode": r.mode,
+                "model_file": _os.path.basename(mp) if mp else None,
+                "run_kind": None,
+                "succeeded": int(r.cnt or 0),
+                "total": int(r.cnt or 0),
+                "at": r.last_at.strftime("%m-%d %H:%M") if r.last_at else None,
+            })
+
+    kind_zh = {"supplement": "补漏", "neg": "负例", "candidates": "疑似", "aux": "辅"}
+    out: dict[int, dict] = {}
+    for pid, runs in by_pid.items():
+        if not runs:
+            continue
+        primary = None
+        aux_map: dict[str, dict] = {}
+        for run in runs:
+            rk = run.get("run_kind")
+            lbl = run["label"]
+            if rk in ("supplement", "neg", "candidates"):
+                if primary is None:
+                    primary = run
+                elif lbl != primary["label"] or rk != "supplement":
+                    aux_map[lbl] = {**run, "kind": kind_zh.get(rk, "辅")}
+            elif rk == "primary":
+                primary = run
+                # New primary overwrite clears previous aux list
+                aux_map.clear()
+            else:
+                # Legacy run (before run_kind existed)
+                if primary is None:
+                    primary = run
+                elif lbl == primary["label"]:
+                    primary = run
+                else:
+                    aux_map[lbl] = {**run, "kind": "辅"}
+        if primary is not None:
+            aux_map.pop(primary["label"], None)
+            out[pid] = {"primary": primary, "aux": list(aux_map.values())}
+    return out

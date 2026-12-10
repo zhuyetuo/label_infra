@@ -1,3 +1,4 @@
+import json
 """
 素材库相册浏览（只读）：album=oral 口腔照片 / skin 皮肤瘙痒问诊照片，两者在 NAS 上都是
 {日期-ok}/{狗}/*.jpg 的结构，共用 tooth_service 里的扫描/路径签名逻辑。牙齿识别页用
@@ -131,7 +132,7 @@ async def list_ratings(album: str, db: AsyncSession = Depends(get_db), user: Use
     return ok([{
         "folder": r.folder, "dog_folder": r.dog_folder, "user_id": r.user_id,
         "user_name": dn or un, "user_role": getattr(role, "value", str(role)),
-        "grade": r.grade, "note": r.note, "is_vet": perms.is_vet(pm),
+        "grade": r.grade, "note": r.note, "evidence_photos": (json.loads(r.evidence_photos) if r.evidence_photos else []), "is_vet": perms.is_vet(pm),
         "updated_at": r.updated_at.isoformat(sep=" ", timespec="minutes") if r.updated_at else None,
     } for r, dn, un, role, pm in rows])
 
@@ -142,6 +143,7 @@ class RatingIn(BaseModel):
     # 不给 / 给 null = 撤销我对这只狗的评级
     grade: str | None = None
     note: str | None = Field(None, max_length=500)
+    evidence_photos: list[str] | None = None
 
 
 @router.put("/{album}/ratings")
@@ -160,14 +162,27 @@ async def put_rating(album: str, body: RatingIn, db: AsyncSession = Depends(get_
             await db.commit()
         return ok({"grade": None})
     note = (body.note or "").strip() or None
+    ev_list: list[str]
+    if body.evidence_photos is not None:
+        ev_list = sorted({str(x).strip() for x in body.evidence_photos if x and str(x).strip()})
+    elif row is not None and row.evidence_photos:
+        try:
+            ev_list = json.loads(row.evidence_photos) or []
+        except Exception:
+            ev_list = []
+    else:
+        ev_list = []
+    if body.grade == "S0":
+        ev_list = []
+    ev_json = json.dumps(ev_list, ensure_ascii=False) if ev_list else None
     if row is None:
         row = SkinPhotoRating(album=album, folder=body.folder, dog_folder=body.dog_folder, user_id=user.id,
-                              grade=body.grade, note=note)
+                              grade=body.grade, note=note, evidence_photos=ev_json)
         db.add(row)
     else:
-        row.grade, row.note = body.grade, note
+        row.grade, row.note, row.evidence_photos = body.grade, note, ev_json
     await db.commit()
-    return ok({"grade": row.grade, "note": row.note})
+    return ok({"grade": row.grade, "note": row.note, "evidence_photos": ev_list})
 
 
 # ── 单张照片拍摄不合格：标出来，汇总给狗场 ────────────────────────────────

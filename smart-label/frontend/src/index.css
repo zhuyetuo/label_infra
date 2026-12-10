@@ -16,8 +16,13 @@ body,
   --sl-fill2: #f0f0f0;
   --sl-border: #f0f0f0;
   --sl-page: #f0f2f5;
-  /* 次要文字、虚线框、高亮行底 */
-  --sl-text2: #595959;
+  /* 主/次/弱文字、表面、微底、虚线框、高亮行底 */
+  --sl-text: #1f2937;
+  --sl-text2: #4b5563;
+  --sl-text3: #8c8c8c;
+  --sl-surface: #ffffff;
+  --sl-subtle-bg: #f8fafc;
+  --sl-subtle-border: #cbd5e1;
   --sl-border2: #d9d9d9;
   --sl-hl-blue: #e6f4ff;
   --sl-hl-orange: #fff2e8;
@@ -28,7 +33,12 @@ body,
   --sl-fill2: #262626;
   --sl-border: #303030;
   --sl-page: #000;
-  --sl-text2: #a6a6a6;
+  --sl-text: rgba(255, 255, 255, 0.88);
+  --sl-text2: rgba(255, 255, 255, 0.65);
+  --sl-text3: rgba(255, 255, 255, 0.45);
+  --sl-surface: #16161a;
+  --sl-subtle-bg: rgba(255, 255, 255, 0.04);
+  --sl-subtle-border: rgba(255, 255, 255, 0.14);
   --sl-border2: #424242;
   --sl-hl-blue: rgba(22, 119, 255, 0.18);
   --sl-hl-orange: rgba(250, 84, 28, 0.16);

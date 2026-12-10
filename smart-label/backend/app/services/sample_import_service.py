@@ -1009,3 +1009,13 @@ async def _do_scan(db: AsyncSession, nas_root: str, admin: User) -> None:
             _progress.verified += 1
         _progress.processed += 1
         _progress.tick()
+
+    # 扫描结束后自动做一次双向跨机视角补挂（博朗旺/狗场：室内 ↔ 户外 cam7）
+    try:
+        from app.services import shared_cam_service
+        res = await shared_cam_service.apply(db)
+        if res.get("attached"):
+            _progress.detail.append(f"自动双向补挂跨机视角（室内↔户外）：{res['attached']} 份样本")
+    except Exception as exc:
+        _progress.detail.append(f"自动补挂跨机视角失败（不影响本次导入）：{exc}")
+

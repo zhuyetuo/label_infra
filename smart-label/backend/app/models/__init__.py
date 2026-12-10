@@ -7,6 +7,7 @@ from app.models.background_job import BackgroundJob
 from app.models.cam_region import CamRegion
 from app.models.clip import ClipJob
 from app.models.dog import Dog
+from app.models.dog_care import DogCareEntry, DogCareEvent
 from app.models.dog_measurement import DogMeasurement
 from app.models.inference_run import SampleInferenceRun
 from app.models.label import LabelDefinition
@@ -35,6 +36,8 @@ __all__ = [
     "SkinPhotoRating",
     "PhotoFlag",
     "AiCandidate",
+    "DogCareEvent",
+    "DogCareEntry",
     "DogMeasurement",
     "SampleInferenceRun",
     "SkinDailyStat",

@@ -188,7 +188,7 @@ async def repair_items(task_id: int, db: AsyncSession = Depends(get_db), user: U
                 end_time_ms=c.end_time_ms,
                 source_type=LabelItemSource.human_added,
                 is_modified=False,
-                ai_confidence=c.confidence,
+                ai_confidence=c.confidence, ai_model_label=c.ai_model_label,
                 ai_confirmed=False,
                 from_candidate_id=c.id,
                 created_by=c.decided_by or user.id,
@@ -421,7 +421,7 @@ async def decide(
                     # 人工从候选里确认出来的 = 模型漏检、人补上的，算人工片段
                     source_type=LabelItemSource.human_added,
                     is_modified=False,
-                    ai_confidence=cand.confidence,
+                    ai_confidence=cand.confidence, ai_model_label=cand.ai_model_label,
                     ai_confirmed=False,
                     # 记住出处，回头点错了能退回候选重新判断
                     from_candidate_id=cand.id,

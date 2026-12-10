@@ -16,7 +16,9 @@ import AnnotatorStats from "@/pages/AnnotatorStats";
 import Workforce from "@/pages/Workforce";
 import Skin from "@/pages/Skin";
 import Vision from "@/pages/Vision";
-import DeviceDebug from "@/pages/DeviceDebug";
+import Collectors from "@/pages/Collectors";
+import AppDelivery from "@/pages/AppDelivery";
+import OnesProject from "@/pages/OnesProject";
 import CamCheck from "@/pages/CamCheck";
 import Training from "@/pages/Training";
 import ModelTest from "@/pages/ModelTest";
@@ -45,7 +47,10 @@ export default function App() {
         {/* 视觉标注挪进了「牙齿识别 → 口腔实例分割」；这个地址留着（带口腔 / 皮肤切换），菜单里不再列 */}
         <Route path="/vision" element={<Vision />} />
         <Route path="/cam-check" element={<CamCheck />} />
-        <Route path="/device-debug" element={<DeviceDebug />} />
+        <Route path="/device-debug" element={null} />
+        <Route path="/app-delivery" element={<AppDelivery />} />
+        <Route path="/collectors" element={<Collectors />} />
+        <Route path="/ones" element={<OnesProject />} />
         <Route path="/training" element={<Training />} />
         <Route path="/model-test" element={<ModelTest />} />
         {/* 行业调研挪到了 GitHub Pages（市场与竞品）：老链接直接跳过去 */}

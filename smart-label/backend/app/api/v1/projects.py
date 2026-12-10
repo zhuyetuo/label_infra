@@ -21,12 +21,12 @@ from app.models.label import LabelDefinition
 from app.models.label_template import LabelTemplate, LabelTemplateItem
 from app.models.project import Project
 from app.models.sample import Sample
-from app.models.task import Task, TaskStatus
+from app.models.task import Task, TaskStatus, TaskType
 from app.models.user import User, UserRole
 from app.schemas.envelope import ok
 from app.services.ai_prelabel_service import get_progress as get_prelabel_progress
 from app.services.ai_prelabel_service import list_run_history as list_prelabel_history
-from app.services.ai_prelabel_service import cancel_project_prelabel, start_project_prelabel
+from app.services.ai_prelabel_service import cancel_project_prelabel, start_project_prelabel, start_project_prelabel_pipeline, summarize_project_models
 from app.services import llm_provider_service, vision_sam_client
 from app.services import vision_index_service as vindex
 from app.services import vision_seek_service as vseek
@@ -82,6 +82,334 @@ async def update_project(project_id: int, body: ProjectUpdate, db: AsyncSession 
     await db.commit()
     await db.refresh(project)
     return ok(ProjectOut.model_validate(project).model_dump())
+
+
+
+
+class SyncPrelabelIn(BaseModel):
+    overwrite_ai: bool = False
+
+
+
+@router.get("/jobs-status")
+async def projects_jobs_status(ids: str = "", db: AsyncSession = Depends(get_db)):
+    """批量返回所有项目的预标注 / 视觉找动作 / 画面索引状态（把原来 108×3=324 个并发请求合并为 1 次）。"""
+    import asyncio, json as _json
+    from app.models.audit_log import AuditLog
+
+    pids = [int(x) for x in ids.split(",") if x.strip().isdigit()]
+    if not pids:
+        return ok({"prelabel": {}, "seek": {}, "index": {}})
+
+    seek_svc, embed_svc = await asyncio.gather(
+        vision_sam_client.seek_status(),
+        vision_sam_client.embed_status(),
+        return_exceptions=True,
+    )
+    if isinstance(seek_svc, Exception):
+        seek_svc = {"available": False}
+    if isinstance(embed_svc, Exception):
+        embed_svc = {"available": False}
+
+    prelabel_out: dict[str, dict] = {}
+    seek_out: dict[str, dict] = {}
+    index_out: dict[str, dict] = {}
+    idle_pids: list[int] = []
+
+    for pid in pids:
+        pp = get_prelabel_progress(pid).to_dict()
+        prelabel_out[str(pid)] = pp
+        if pp.get("status") == "idle":
+            idle_pids.append(pid)
+
+        sp = vseek.get_progress(pid).to_dict()
+        sp["service"] = seek_svc
+        seek_out[str(pid)] = sp
+
+        ip = vindex.get_progress(pid).to_dict()
+        ip["service"] = embed_svc
+        index_out[str(pid)] = ip
+
+    if idle_pids:
+        rows = (
+            await db.execute(
+                select(AuditLog)
+                .where(AuditLog.action == "project.ai_prelabel", AuditLog.target_id.in_(idle_pids))
+                .order_by(AuditLog.id.desc())
+            )
+        ).scalars().all()
+        seen: set[int] = set()
+        for r in rows:
+            tid = r.target_id
+            if tid is None or tid in seen:
+                continue
+            seen.add(tid)
+            try:
+                last = _json.loads(r.detail or "{}")
+            except ValueError:
+                last = {}
+            finished = r.created_at.timestamp() if r.created_at else None
+            prelabel_out[str(tid)].update(
+                status=("cancelled" if last.get("status") == "running" else last.get("status", "done")),
+                total=last.get("total", 0),
+                processed=last.get("total", 0),
+                succeeded=last.get("succeeded", 0),
+                skipped=last.get("skipped", 0),
+                failed=last.get("failed", 0),
+                elapsed_sec=last.get("elapsed_sec", 0.0),
+                ai_wait_sec=last.get("ai_wait_sec", 0.0),
+                batches_done=last.get("batches", 0),
+                unmatched_labels=last.get("unmatched_labels", []),
+                error_message=last.get("error_message"),
+                failure_reasons=last.get("failure_reasons") or [],
+                finished_at=finished,
+            )
+
+    models_map = await summarize_project_models(db, pids)
+    for pid in pids:
+        if pid in models_map:
+            prelabel_out[str(pid)]["models"] = models_map[pid]
+
+    return ok({"prelabel": prelabel_out, "seek": seek_out, "index": index_out})
+
+
+@router.get("/stale-check", dependencies=[Depends(require_role(UserRole.admin, UserRole.super_admin))])
+async def projects_stale_check(db: AsyncSession = Depends(get_db)):
+    """自动检测哪些日期项目有新补传/新入库/变动数据，提示建议补跑或重跑 AI 辅助标注。"""
+    import re
+    from datetime import date as _date
+    from sqlalchemy import text
+    from app.services import collector_hub_service as hub
+
+    date_re = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+    proj_rows = (
+        await db.execute(text("SELECT id, name FROM projects WHERE is_active = 1 ORDER BY name DESC"))
+    ).all()
+    date_projs = [(int(pid), str(pname)) for pid, pname in proj_rows if date_re.match(str(pname or ""))]
+    if not date_projs:
+        return ok({"checked": 0, "stale_count": 0, "items": []})
+
+    pids = [pid for pid, _ in date_projs]
+    dates = [pname for _, pname in date_projs]
+
+    # 1. Existing tasks per project & sample_ids already in each project
+    task_rows = (
+        await db.execute(
+            text("SELECT project_id, id, sample_id, status, created_at FROM tasks WHERE project_id IN :pids"),
+            {"pids": tuple(pids)},
+        )
+    ).all()
+    proj_tasks: dict[int, list[tuple]] = {pid: [] for pid in pids}
+    proj_sample_ids: dict[int, set[int]] = {pid: set() for pid in pids}
+    for pid, tid, sid, st, cat in task_rows:
+        proj_tasks[int(pid)].append((int(tid), int(sid), str(st), cat))
+        proj_sample_ids[int(pid)].add(int(sid))
+
+    # 2. All samples in DB on those session_dates
+    samp_rows = (
+        await db.execute(
+            text("SELECT id, session_date FROM samples WHERE session_date IN :dts"),
+            {"dts": tuple(dates)},
+        )
+    ).all()
+    samples_by_date: dict[str, set[int]] = {}
+    for sid, sdt in samp_rows:
+        samples_by_date.setdefault(str(sdt), set()).add(int(sid))
+
+    # 3. Latest AI prelabel audit log per project
+    pre_rows = (
+        await db.execute(
+            text(
+                "SELECT target_id, MAX(created_at) FROM audit_logs "
+                "WHERE action = 'project.ai_prelabel' AND target_id IN :pids GROUP BY target_id"
+            ),
+            {"pids": tuple(pids)},
+        )
+    ).all()
+    last_pre_by_pid = {int(pid): dt for pid, dt in pre_rows if dt is not None}
+
+    # 4. Tasks that already have at least one annotation record (AI or human)
+    rec_rows = (
+        await db.execute(
+            text(
+                "SELECT DISTINCT t.id FROM tasks t "
+                "JOIN annotation_records ar ON ar.task_id = t.id "
+                "WHERE t.project_id IN :pids"
+            ),
+            {"pids": tuple(pids)},
+        )
+    ).all()
+    has_ann_tids = {int(r[0]) for r in rec_rows}
+
+    # 5. Collector sync status: detect dates that still have unsynced/missing files on collector PCs
+    collector_pending_by_date: dict[str, list[dict]] = {}
+    try:
+        sync_st = hub.get_sync_status()
+        for row in (sync_st.get("rows") or []):
+            ddir = str(row.get("day_dir") or "")
+            m = re.match(r"^(\d{4})[_-](\d{2})[_-](\d{2})", ddir)
+            if not m:
+                continue
+            d_iso = f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+            miss = int(row.get("nas_missing") or 0)
+            if miss > 0:
+                collector_pending_by_date.setdefault(d_iso, []).append({
+                    "collector": str(row.get("collector_id") or ""),
+                    "missing": miss,
+                    "total": int(row.get("valid_files") or 0),
+                })
+    except Exception:
+        pass
+
+    items = []
+    for pid, d_iso in date_projs:
+        tlist = proj_tasks.get(pid, [])
+        n_tasks = len(tlist)
+        all_s = samples_by_date.get(d_iso, set())
+        in_p = proj_sample_ids.get(pid, set())
+        missing_in_proj = len(all_s - in_p)
+        last_pre = last_pre_by_pid.get(pid)
+
+        new_after_pre = 0
+        if last_pre is not None:
+            for tid, _sid, st, cat in tlist:
+                if cat is not None and cat > last_pre and tid not in has_ann_tids and st in ("pending", "unclaimed", "in_progress"):
+                    new_after_pre += 1
+
+        # Also count untouched tasks without any annotation in projects that ALREADY ran AI prelabel
+        unlabeled_in_prelabeled = 0
+        if last_pre is not None:
+            for tid, _sid, st, _cat in tlist:
+                if tid not in has_ann_tids and st in ("pending", "unclaimed"):
+                    unlabeled_in_prelabeled += 1
+
+        new_unprelabeled = max(new_after_pre, unlabeled_in_prelabeled)
+        cpend = collector_pending_by_date.get(d_iso, [])
+        cpend_total = sum(x["missing"] for x in cpend)
+
+        if missing_in_proj == 0 and new_unprelabeled == 0 and cpend_total == 0:
+            continue
+
+        reasons = []
+        if cpend_total > 0:
+            reasons.append(f"采集机尚有 {cpend_total} 个漏传文件未到 NAS")
+        if missing_in_proj > 0:
+            reasons.append(f"样本库新增 {missing_in_proj} 个样本尚未加入该项目")
+        if new_unprelabeled > 0:
+            reasons.append(f"项目内有 {new_unprelabeled} 个新增/未预标任务")
+
+        items.append({
+            "project_id": pid,
+            "project_name": d_iso,
+            "n_tasks": n_tasks,
+            "missing_samples_count": missing_in_proj,
+            "new_unprelabeled_tasks": new_unprelabeled,
+            "collector_pending_files": cpend_total,
+            "collector_pending_detail": cpend,
+            "last_prelabel_at": last_pre.strftime("%Y-%m-%d %H:%M") if last_pre else None,
+            "reasons": reasons,
+        })
+
+    return ok({
+        "checked": len(date_projs),
+        "stale_count": len(items),
+        "items": items[:30],
+    })
+
+
+@router.post("/{project_id}/sync-and-prelabel", dependencies=[Depends(require_role(UserRole.admin, UserRole.super_admin))])
+async def sync_and_prelabel_project(
+    project_id: int,
+    body: SyncPrelabelIn,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(get_current_user),
+):
+    """一键将同日期新入库的样本补建为该项目任务，并自动触发 AI 预标注（默认仅补跑新增/未标任务）。"""
+    import re
+    from sqlalchemy import text
+    from app.models.task import Task, TaskStatus, TaskType
+
+    project = await db.get(Project, project_id)
+    if project is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "项目不存在")
+
+    added_tasks = 0
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", str(project.name or "")):
+        d_iso = str(project.name)
+        existing_sids = {
+            int(r[0])
+            for r in (
+                await db.execute(text("SELECT sample_id FROM tasks WHERE project_id = :pid"), {"pid": project_id})
+            ).all()
+        }
+        all_sids = [
+            int(r[0])
+            for r in (
+                await db.execute(text("SELECT id FROM samples WHERE session_date = :d ORDER BY id"), {"d": d_iso})
+            ).all()
+        ]
+        to_add = [sid for sid in all_sids if sid not in existing_sids]
+        new_tasks: list[Task] = []
+        for sid in to_add:
+            t_obj = Task(project_id=project_id, sample_id=sid, task_type=TaskType.ai_assisted, status=TaskStatus.PENDING_ASSIGN, created_by=admin.id)
+            db.add(t_obj)
+            new_tasks.append(t_obj)
+        if to_add:
+            await db.commit()
+            added_tasks = len(to_add)
+
+    # 非全量重跑时，只针对「刚补入的任务 + 项目里尚未有任何草稿片段的待认领/标注中任务」按本项目已有的主+辅模型流水线全部跑齐
+    target_ids: list[int] | None = None
+    if not body.overwrite_ai:
+        unprelabeled = (
+            await db.execute(
+                text("""
+                    SELECT t.id FROM tasks t
+                    LEFT JOIN annotation_records ar ON ar.task_id = t.id AND ar.round_no = t.round_no
+                    LEFT JOIN annotation_label_items ali ON ali.annotation_record_id = ar.id
+                    WHERE t.project_id = :pid
+                      AND t.status IN ('PENDING_ASSIGN', 'IN_PROGRESS')
+                    GROUP BY t.id
+                    HAVING COUNT(ali.id) = 0
+                """),
+                {"pid": project_id},
+            )
+        ).fetchall()
+        target_ids = [int(r[0]) for r in unprelabeled]
+
+    models_info = (await summarize_project_models(db, [project_id])).get(project_id)
+    pipeline_labels: list[str] = []
+    if models_info and models_info.get("primary"):
+        pri = models_info["primary"]
+        aux_list = models_info.get("aux") or []
+        steps: list[dict] = [{
+            "task_ids": target_ids,
+            "overwrite_ai": body.overwrite_ai,
+            "mode": pri.get("mode"),
+            "keep_human": False,
+            "neg_only": False,
+            "supplement_only": False,
+        }]
+        pipeline_labels.append(pri["label"])
+        for a in aux_list:
+            kind = a.get("kind") or "补漏"
+            steps.append({
+                "task_ids": target_ids,
+                "overwrite_ai": False,
+                "mode": a.get("mode"),
+                "keep_human": kind == "疑似",
+                "neg_only": kind == "负例",
+                "supplement_only": kind not in ("疑似", "负例"),
+            })
+            pipeline_labels.append(a["label"])
+        started = await start_project_prelabel_pipeline(project_id, steps)
+    else:
+        started = await start_project_prelabel(
+            project_id,
+            task_ids=target_ids,
+            overwrite_ai=body.overwrite_ai,
+        )
+    return ok({"added_tasks": added_tasks, "started": started, "queued": not started, "models": pipeline_labels})
 
 
 @router.post("/{project_id}/split-by-date", dependencies=[Depends(require_role(UserRole.admin, UserRole.super_admin))])
@@ -173,7 +501,7 @@ async def start_ai_prelabel(project_id: int, body: ProjectPrelabelRequest, db: A
         raise HTTPException(status.HTTP_404_NOT_FOUND, "项目不存在")
     started = await start_project_prelabel(
         project_id, task_ids=body.task_ids, overwrite_ai=body.overwrite_ai, mode=body.mode,
-        keep_human=body.keep_human, neg_only=body.neg_only,
+        keep_human=body.keep_human, neg_only=body.neg_only, supplement_only=body.supplement_only,
     )
     return ok({"started": started, "queued": not started})
 
@@ -653,7 +981,7 @@ async def ai_prelabel_status(project_id: int, db: AsyncSession = Depends(get_db)
             last = history[0]
             finished = datetime.fromisoformat(last["finished_at"]).timestamp() if last.get("finished_at") else None
             progress.update(
-                status=last.get("status", "done"),
+                status=("cancelled" if last.get("status") == "running" else last.get("status", "done")),
                 total=last.get("total", 0),
                 processed=last.get("total", 0),
                 succeeded=last.get("succeeded", 0),
@@ -664,8 +992,12 @@ async def ai_prelabel_status(project_id: int, db: AsyncSession = Depends(get_db)
                 batches_done=last.get("batches", 0),
                 unmatched_labels=last.get("unmatched_labels", []),
                 error_message=last.get("error_message"),
+                failure_reasons=last.get("failure_reasons") or [],
                 finished_at=finished,
             )
+    models_map = await summarize_project_models(db, [project_id])
+    if project_id in models_map:
+        progress["models"] = models_map[project_id]
     return ok(progress)
 
 

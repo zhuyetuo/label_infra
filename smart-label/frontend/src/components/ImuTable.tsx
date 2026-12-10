@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Table, Spin, Typography } from "antd";
 import request from "@/utils/request";
+import { getImuMeta } from "@/api/imu";
 
 interface ImuRows {
   total: number;
@@ -28,7 +29,7 @@ interface Row {
   gyro_z: number | null;
 }
 
-const getMeta = (sampleId: number) => request.get<never, ImuMeta>(`/imu/${sampleId}/meta`);
+const getMeta = getImuMeta;
 const getRows = (sampleId: number, offset: number, limit: number) =>
   request.get<never, ImuRows>(`/imu/${sampleId}/rows`, { params: { offset, limit } });
 

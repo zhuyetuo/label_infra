@@ -58,6 +58,10 @@ class ProjectPrelabelRequest(BaseModel):
     # 直接写成 AI 片段（草稿里对应的「活动」剪掉），别的片段、疑似抓挠、别的候选一条不动。
     # 要配一个单独训了这些类别的模型（负例挖掘模型）
     neg_only: bool = False
+    # 补充漏检模式：保留旧模型 AI 片段和人工片段（一条不动），只把新模型新检出的、
+    # 与已有非背景片段不重叠的前景行为（抓挠/舔/啃/甩头…）和疑似片段补进去；
+    # 还没跑过 AI 的空任务则正常完整预标注
+    supplement_only: bool = False
 
 
 class ProjectVisionSeekRequest(BaseModel):

@@ -16,6 +16,7 @@ export interface SegItem {
   ai_confirmed: boolean;
   is_modified: boolean;
   ai_confidence: number | null;
+  ai_model_label?: string | null;
   from_candidate_id: number | null;
   /** pending = 待审 / approved = 通过 / returned = 退回 */
   seg_status: SegStatus;

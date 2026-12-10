@@ -1,6 +1,6 @@
 import { getLabelFocus, getLabelReview } from "@/api/tasks";
 import { SkinStandardDrawer, useStandardInset } from "@/components/SkinStandard";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { Badge, Layout, Menu, Space, Tag, Tooltip, Typography } from "antd";
 import { useThemeStore } from "@/stores/themeStore";
 import { useQuery } from "@tanstack/react-query";
@@ -9,6 +9,81 @@ import { getMe } from "@/api/auth";
 import { hasFeature, useAuthStore } from "@/stores/authStore";
 import { RoleTag } from "@/utils/taskStatus";
 import { useReturnedSegments } from "@/hooks/useReturnedSegments";
+import DeviceDebug from "@/pages/DeviceDebug";
+import request from "@/utils/request";
+
+const COLLECTOR_SHORT: Record<string, string> = {
+  bolangwang1: "电脑1",
+  bolangwang2: "电脑2",
+  bolangwang3: "电脑3",
+  yingpeng: "影棚",
+};
+
+interface CollectorAlertSummary {
+  total: number;
+  camIssues: string[];
+  imuIssues: string[];
+  offlineIssues: string[];
+}
+
+function summarizeCollectorAlerts(raw: unknown): CollectorAlertSummary {
+  const data = raw as {
+    collectors?: Array<{
+      collector_id: string;
+      role?: string;
+      online?: boolean;
+      cameras?: Array<{ label: string; connected?: boolean; fps?: number }>;
+      imus?: Array<{ imu: string; dog_name?: string; connected?: boolean; hz?: number }>;
+    }>;
+  } | null;
+  const cols = data?.collectors || [];
+  const camIssues: string[] = [];
+  const imuIssues: string[] = [];
+  const offlineIssues: string[] = [];
+
+  // 只要在任意在线采集机上正常连接（>=30Hz），就不算失联（例如狗走到户外由电脑3接管）
+  const healthyImus = new Set<string>();
+  const lowHzImus = new Map<string, number>();
+  for (const c of cols) {
+    if (!c.online) continue;
+    for (const im of c.imus || []) {
+      const k = im.imu.toLowerCase();
+      if (im.connected) {
+        if ((im.hz || 0) >= 30) healthyImus.add(k);
+        else lowHzImus.set(k, Math.round(im.hz || 0));
+      }
+    }
+  }
+
+  const seenImu = new Set<string>();
+  for (const c of cols) {
+    const name = COLLECTOR_SHORT[c.collector_id] || c.collector_id;
+    if (!c.online) {
+      if (c.role !== "outdoor") offlineIssues.push(`${name} 离线`);
+      continue;
+    }
+    for (const cam of c.cameras || []) {
+      if (!cam.connected || (cam.fps || 0) < 5) {
+        camIssues.push(`${name} ${cam.label} ${!cam.connected ? "断联" : `${Math.round(cam.fps || 0)}fps`}`);
+      }
+    }
+    if (c.role === "outdoor") continue;
+    for (const im of c.imus || []) {
+      const k = im.imu.toLowerCase();
+      if (seenImu.has(k) || healthyImus.has(k)) continue;
+      seenImu.add(k);
+      const label = im.dog_name ? `${im.imu}(${im.dog_name})` : im.imu;
+      if (lowHzImus.has(k)) imuIssues.push(`${label} 掉帧 ${lowHzImus.get(k)}Hz`);
+      else imuIssues.push(`${label} 未连`);
+    }
+  }
+  return {
+    total: camIssues.length + imuIssues.length + offlineIssues.length,
+    camIssues,
+    imuIssues,
+    offlineIssues,
+  };
+}
 
 const { Header, Content, Sider } = Layout;
 
@@ -48,6 +123,9 @@ const ALL_ITEMS = [
   { key: "/users", label: "账号管理", roles: ["super_admin", "admin"] },
   // 用这台电脑的蓝牙直接连 IMU（自制项圈 / WitMotion）看波形、采样率、行为
   { key: "/device-debug", label: "设备调试", roles: ["super_admin", "admin"] },
+  { key: "/app-delivery", label: "App 数据交付", roles: ["super_admin", "admin"] },
+  { key: "/collectors", label: "采集看板", roles: ["super_admin", "admin"] },
+  { key: "/ones", label: "项目管理", roles: ["super_admin", "admin"] },
   { key: "/system", label: "系统监控", roles: ["super_admin", "admin"] },
 ] as {
   key: string;
@@ -74,6 +152,22 @@ function ThemeSwitch() {
 export default function AppLayout() {
   const navigate = useNavigate();
   const location = useLocation();
+  const [bleMounted, setBleMounted] = useState(() => location.pathname === "/device-debug");
+  const [bleConnected, setBleConnected] = useState(false);
+  useEffect(() => {
+    if (location.pathname === "/device-debug") {
+      setBleMounted(true);
+      window.setTimeout(() => window.dispatchEvent(new Event("resize")), 50);
+    }
+  }, [location.pathname]);
+  useEffect(() => {
+    const onBle = (e: Event) => {
+      const d = (e as CustomEvent<{ connected?: boolean }>).detail;
+      setBleConnected(!!d?.connected);
+    };
+    window.addEventListener("smart-label:ble-status", onBle);
+    return () => window.removeEventListener("smart-label:ble-status", onBle);
+  }, []);
   const { accessToken, userInfo, clearAuth, setUserInfo } = useAuthStore();
 
   // 账号信息登录时取一次就存下了；管理员后来给开了功能，不重新拿的话菜单不会变，
@@ -108,6 +202,16 @@ export default function AppLayout() {
   // 这一类待判的疑似片段：负例大多还停在「疑似」，不数它的话角标看着像没活干
   const candPending = scratch?.cand_total ?? 0;
 
+  const isAdmin = userInfo?.role === "admin" || userInfo?.role === "super_admin";
+  const { data: collectorStatusRaw } = useQuery({
+    queryKey: ["collector-status-badge"],
+    queryFn: () => request.get("/collector/status"),
+    enabled: !!accessToken && isAdmin,
+    refetchInterval: 15_000,
+    staleTime: 10_000,
+  });
+  const collectorAlerts = summarizeCollectorAlerts(collectorStatusRaw);
+
   if (!accessToken) return <Navigate to="/login" replace />;
 
   const items = ALL_ITEMS.filter(
@@ -117,9 +221,29 @@ export default function AppLayout() {
   return (
     <Layout style={{ height: "100vh" }}>
       <Header style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-        <Typography.Text strong style={{ color: "#fff", fontSize: 18 }}>
-          smart-label
-        </Typography.Text>
+        <Space size={10}>
+          <Typography.Text strong style={{ color: "#fff", fontSize: 18 }}>
+            smart-label
+          </Typography.Text>
+          {bleConnected && (
+            <span
+              onClick={() => navigate("/device-debug")}
+              style={{
+                cursor: "pointer",
+                fontSize: 12,
+                color: "#4ade80",
+                background: "rgba(34,197,94,0.16)",
+                border: "1px solid rgba(34,197,94,0.45)",
+                borderRadius: 999,
+                padding: "1px 9px",
+                lineHeight: "20px",
+              }}
+              title="蓝牙正在后台保持连接，点此切回设备调试"
+            >
+              ● 蓝牙已连接
+            </span>
+          )}
+        </Space>
         <Space>
           <ThemeSwitch />
           {userInfo && <RoleTag role={userInfo.readOnly ? "viewer" : userInfo.role} />}
@@ -177,6 +301,27 @@ export default function AppLayout() {
                     {i.label}
                     <Badge count={returned.total} overflowCount={999} size="small" />
                   </Space>
+                ) : i.key === "/collectors" && collectorAlerts.total > 0 ? (
+                  <Tooltip
+                    placement="right"
+                    title={
+                      <div style={{ fontSize: 12 }}>
+                        {collectorAlerts.offlineIssues.length > 0 && (
+                          <div>采集机异常：{collectorAlerts.offlineIssues.join("、")}</div>
+                        )}
+                        {collectorAlerts.camIssues.length > 0 && (
+                          <div>画面异常：{collectorAlerts.camIssues.join("、")}</div>
+                        )}
+                        {collectorAlerts.imuIssues.length > 0 && (
+                          <div>IMU 异常：{collectorAlerts.imuIssues.join("、")}</div>
+                        )}
+                      </div>
+                    }
+                  >
+                    <Badge count={collectorAlerts.total} size="small" offset={[10, -2]}>
+                      <span>{i.label}</span>
+                    </Badge>
+                  </Tooltip>
                 ) : (
                   i.label
                 ),
@@ -185,6 +330,11 @@ export default function AppLayout() {
         </Sider>
         {/* 评级标准在右边开着时，整个页面往左让，不被盖住 */}
         <Content style={{ padding: 24, overflow: "auto", marginRight: standardInset }}>
+          {bleMounted && (
+            <div style={{ display: location.pathname === "/device-debug" ? "block" : "none" }}>
+              <DeviceDebug />
+            </div>
+          )}
           <Outlet />
         </Content>
         <SkinStandardDrawer />
