@@ -95,7 +95,33 @@ export function parseSegments(payload: Uint8Array, nowMs = Date.now()): PcSegmen
 export const WIT = {
   services: ["0000ffe5-0000-1000-8000-00805f9a34fb", "0000ffe0-0000-1000-8000-00805f9a34fb"],
   notify: ["0000ffe4-0000-1000-8000-00805f9a34fb", "0000ffe1-0000-1000-8000-00805f9a34fb", "0000ffe5-0000-1000-8000-00805f9a34fb"],
+  write: ["0000ffe9-0000-1000-8000-00805f9a34fb", "0000ffe2-0000-1000-8000-00805f9a34fb"],
+  CMD_READ_BATTERY: Uint8Array.from([0xff, 0xaa, 0x27, 0x64, 0x00]),
 };
+
+export interface WitBatteryInfo {
+  raw: number;
+  volts: number;
+  pct: number;
+  hex: string;
+  ts: number;
+  chargingHint: boolean;
+}
+
+/** 维特官方 WT901 锂电电压→电量映射（0x64 寄存器，raw/100 = 电压 V） */
+export function witVoltageToPct(volts: number): number {
+  const table: [number, number][] = [
+    [3.96, 100], [3.93, 90], [3.87, 75], [3.82, 60], [3.79, 50],
+    [3.77, 40], [3.73, 30], [3.70, 20], [3.68, 15], [3.50, 10], [3.40, 5], [3.20, 0],
+  ];
+  if (volts >= table[0][0]) return 100;
+  if (volts <= table[table.length - 1][0]) return 0;
+  for (let i = 0; i < table.length - 1; i++) {
+    const [vHi, pHi] = table[i], [vLo, pLo] = table[i + 1];
+    if (volts >= vLo) return Math.round(pLo + ((volts - vLo) / (vHi - vLo)) * (pHi - pLo));
+  }
+  return 0;
+}
 const ACC_RANGE = 16, GYRO_RANGE = 2000, ANGLE_RANGE = 180;
 
 export interface WitSample { acc: [number, number, number]; gyro: [number, number, number]; angle: [number, number, number] | null; chipMs: number | null }
@@ -103,6 +129,7 @@ export interface WitSample { acc: [number, number, number]; gyro: [number, numbe
 /** 按包头切 0x55 0x61（28 字节）/ 0x55 0x60（14 字节），不够一个包的留到下次 */
 export class WitStream {
   private buf: number[] = [];
+  onBattery?: (info: WitBatteryInfo) => void;
   feed(data: Uint8Array): WitSample[] {
     for (const x of data) this.buf.push(x);
     const out: WitSample[] = [];
@@ -110,11 +137,23 @@ export class WitStream {
     while (i + 1 < this.buf.length) {
       if (this.buf[i] !== 0x55) { i++; continue; }
       const t = this.buf[i + 1];
-      const len = t === 0x61 ? 28 : t === 0x60 ? 14 : 0;
+      const len = t === 0x61 ? 28 : t === 0x60 ? 14 : t === 0x71 ? 20 : 0;
       if (!len) { i++; continue; }
       if (i + len > this.buf.length) break;
-      const s = parseWitPacket(Uint8Array.from(this.buf.slice(i, i + len)));
-      if (s) out.push(s);
+      const pkt = Uint8Array.from(this.buf.slice(i, i + len));
+      if (t === 0x71) {
+        const reg = pkt[2] | (pkt[3] << 8);
+        if (reg === 0x64) {
+          const raw = pkt[4] | (pkt[5] << 8);
+          const volts = raw > 200 ? raw / 100 : 3.2 + (Math.min(100, raw) / 100) * 0.9;
+          const pct = raw > 200 ? witVoltageToPct(volts) : Math.min(100, raw);
+          const hex = Array.from(pkt.slice(0, 8)).map((b) => b.toString(16).padStart(2, "0").toUpperCase()).join(" ");
+          this.onBattery?.({ raw, volts, pct, hex, ts: Date.now(), chargingHint: false });
+        }
+      } else {
+        const s = parseWitPacket(pkt);
+        if (s) out.push(s);
+      }
       i += len;
     }
     this.buf = this.buf.slice(i);

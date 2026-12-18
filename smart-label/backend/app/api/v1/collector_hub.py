@@ -38,6 +38,9 @@ class ImuStatusIn(BaseModel):
     hz: float = 0.0
     rssi: float | None = None
     still_sec: float = 0.0
+    battery_pct: int | None = None
+    battery_volts: float | None = None
+    battery_charging: bool = False
 
 
 class CameraStatusIn(BaseModel):
@@ -71,6 +74,22 @@ class ConfigIn(BaseModel):
 async def collector_heartbeat(body: HeartbeatIn, request: Request):
     ip = request.client.host if request.client else ""
     res = hub.process_heartbeat(body.model_dump(), client_ip=ip)
+    if body.collector_id in ("yingpeng", "bolangwang1", "bolangwang2", "bolangwang3"):
+        _now_yp = _time.time()
+        try:
+            for _im in body.imus:
+                if _im.battery_volts is not None and (_now_yp - _YP_LAST_LOG_TS.get(f"{body.collector_id}:{_im.imu}", 0.0)) >= 290.0:
+                    _YP_LAST_LOG_TS[f"{body.collector_id}:{_im.imu}"] = _now_yp
+                    _csv_p = _YP_CURVE_CSV if body.collector_id == "yingpeng" else (hub.HUB_DIR / "bolangwang_battery_curve.csv")
+                    _csv_p.parent.mkdir(parents=True, exist_ok=True)
+                    _is_new = not _csv_p.exists()
+                    with open(_csv_p, "a", newline="", encoding="utf-8") as _f:
+                        _w = _csv.writer(_f)
+                        if _is_new:
+                            _w.writerow(["ts", "iso_time", "imu", "volts", "pct", "hz", "connected"])
+                        _w.writerow([int(_now_yp), _dt.fromtimestamp(_now_yp).strftime("%Y-%m-%d %H:%M:%S"), _im.imu, round(float(_im.battery_volts), 3), _im.battery_pct, round(float(_im.hz), 1), 1 if _im.connected else 0])
+        except Exception:
+            pass
     return ok(res)
 
 
@@ -251,3 +270,225 @@ async def collector_imu_diagnose(body: ImuDiagnoseIn):
     except OSError:
         pass
     raise HTTPException(status_code=504, detail="远程蓝牙诊断超时（超过 26 秒），请稍后重试")
+
+
+# ── WitMotion 桌面实时流（Win 后台推流，刷新/切页不断连 + 1~2天电压衰减曲线记录） ──
+import csv as _csv
+import time as _time
+from datetime import datetime as _dt
+
+_WIT_LIVE_STATE: dict = {
+    "device_name": "",
+    "mac": "",
+    "connected": False,
+    "hz": 0.0,
+    "battery_pct": None,
+    "battery_volts": None,
+    "battery_raw": None,
+    "battery_ts": 0.0,
+    "started_at": 0.0,
+    "last_push": 0.0,
+    "samples": [],  # recent ~250 samples: [ax, ay, az, gx, gy, gz]
+}
+_WIT_CURVE_CSV = hub.HUB_DIR / "wit_battery_curve.csv"
+_WIT_LAST_LOG_TS = 0.0
+_YP_CURVE_CSV = hub.HUB_DIR / "yingpeng_battery_curve.csv"
+_YP_LAST_LOG_TS: dict[str, float] = {}
+
+
+class WitDebugPushIn(BaseModel):
+    device_name: str = ""
+    mac: str = ""
+    connected: bool = False
+    hz: float = 0.0
+    battery_pct: int | None = None
+    battery_volts: float | None = None
+    battery_raw: int | None = None
+    started_at: float | None = None
+    samples: list[list[float]] = Field(default_factory=list)
+
+
+_WIT_STATE_FILE = Path("/tmp/wit_live_state.json")
+
+def _load_wit_state() -> dict:
+    try:
+        if _WIT_STATE_FILE.exists():
+            import json as _json
+            return _json.loads(_WIT_STATE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return dict(_WIT_LIVE_STATE)
+
+def _save_wit_state(st: dict) -> None:
+    try:
+        import json as _json
+        tmp = Path(f"/tmp/wit_live_state.{os.getpid()}.tmp")
+        tmp.write_text(_json.dumps(st, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(_WIT_STATE_FILE)
+    except Exception:
+        pass
+
+@open_router.post("/wit-debug/push")
+async def wit_debug_push(body: WitDebugPushIn):
+    global _WIT_LAST_LOG_TS
+    now = _time.time()
+    st = _load_wit_state()
+    st["device_name"] = body.device_name or st.get("device_name", "")
+    st["mac"] = body.mac or st.get("mac", "")
+    st["connected"] = body.connected
+    st["hz"] = round(float(body.hz), 2)
+    st["last_push"] = now
+    if body.started_at:
+        st["started_at"] = body.started_at
+    elif not st.get("started_at"):
+        st["started_at"] = now
+    if body.samples:
+        st["samples"] = (list(st.get("samples") or []) + body.samples)[-300:]
+    if body.battery_volts is not None:
+        st["battery_pct"] = body.battery_pct
+        st["battery_volts"] = round(float(body.battery_volts), 3)
+        st["battery_raw"] = body.battery_raw
+        st["battery_ts"] = now
+        # 每 60 秒落盘一行电压衰减曲线
+        if now - _WIT_LAST_LOG_TS >= 55.0:
+            _WIT_LAST_LOG_TS = now
+            try:
+                _WIT_CURVE_CSV.parent.mkdir(parents=True, exist_ok=True)
+                is_new = not _WIT_CURVE_CSV.exists()
+                with open(_WIT_CURVE_CSV, "a", newline="", encoding="utf-8") as f:
+                    w = _csv.writer(f)
+                    if is_new:
+                        w.writerow(["ts", "iso_time", "device_name", "raw", "volts", "pct", "hz", "connected"])
+                    w.writerow([
+                        int(now),
+                        _dt.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S"),
+                        body.device_name,
+                        body.battery_raw if body.battery_raw is not None else "",
+                        round(float(body.battery_volts), 3),
+                        body.battery_pct if body.battery_pct is not None else "",
+                        round(float(body.hz), 1),
+                        1 if body.connected else 0,
+                    ])
+            except Exception:
+                pass
+    _save_wit_state(st)
+    return ok({"server_ts": now})
+
+
+@open_router.get("/wit-debug/status")
+async def wit_debug_status(since_hours: float = 48.0):
+    now = _time.time()
+    st = _load_wit_state()
+    online = (now - float(st.get("last_push") or 0)) < 10.0
+    curve = []
+    if _WIT_CURVE_CSV.exists():
+        cutoff = now - max(1.0, since_hours) * 3600.0
+        try:
+            with open(_WIT_CURVE_CSV, "r", encoding="utf-8") as f:
+                rows = list(_csv.DictReader(f))
+            filt = [r for r in rows if float(r.get("ts") or 0) >= cutoff]
+            # 最多返回 360 个点，前端绘图零压力
+            step = max(1, len(filt) // 360)
+            for r in filt[::step]:
+                curve.append({
+                    "ts": int(float(r["ts"])),
+                    "t": r["iso_time"][5:16],
+                    "volts": float(r["volts"]),
+                    "pct": int(float(r["pct"])) if r.get("pct") else None,
+                    "raw": int(float(r["raw"])) if r.get("raw") else None,
+                    "hz": float(r["hz"]) if r.get("hz") else 0.0,
+                })
+            if filt and (not curve or curve[-1]["ts"] != int(float(filt[-1]["ts"]))):
+                r = filt[-1]
+                curve.append({
+                    "ts": int(float(r["ts"])),
+                    "t": r["iso_time"][5:16],
+                    "volts": float(r["volts"]),
+                    "pct": int(float(r["pct"])) if r.get("pct") else None,
+                    "raw": int(float(r["raw"])) if r.get("raw") else None,
+                    "hz": float(r["hz"]) if r.get("hz") else 0.0,
+                })
+        except Exception:
+            pass
+    return ok({
+        "online": online,
+        "device_name": st.get("device_name", ""),
+        "mac": st.get("mac", ""),
+        "connected": bool(online and st.get("connected")),
+        "hz": st.get("hz", 0.0) if online else 0.0,
+        "battery_pct": st.get("battery_pct"),
+        "battery_volts": st.get("battery_volts"),
+        "battery_raw": st.get("battery_raw"),
+        "battery_ts": st.get("battery_ts", 0.0),
+        "uptime_s": max(0, int(now - float(st.get("started_at") or now))) if (online and st.get("started_at")) else 0,
+        "samples": (st.get("samples") or []) if online else [],
+        "curve": curve,
+        "curve_count": len(curve),
+    })
+
+
+@open_router.get("/wit-debug/csv")
+async def wit_debug_csv():
+    if not _WIT_CURVE_CSV.exists():
+        raise HTTPException(status_code=404, detail="暂无电压记录数据")
+    return FileResponse(str(_WIT_CURVE_CSV), filename="wit_battery_curve.csv", media_type="text/csv")
+
+
+@router.get("/battery-history")
+async def get_battery_history(hours: float = 24.0):
+    """返回所有采集机 IMU 最近 N 小时的电量/电压曲线（供监控看板 Tooltip 绘迷你折线图及判断掉线原因）。"""
+    now = _time.time()
+    cutoff = now - max(1.0, min(168.0, hours)) * 3600.0
+    out: dict[str, dict] = {}
+    for csv_name in ("yingpeng_battery_curve.csv", "bolangwang_battery_curve.csv"):
+        p = hub.HUB_DIR / csv_name
+        if not p.exists():
+            continue
+        by_imu: dict[str, list[dict]] = {}
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                for r in _csv.DictReader(f):
+                    try:
+                        ts = int(float(r.get("ts") or 0))
+                        if ts < cutoff:
+                            continue
+                        imu = str(r.get("imu") or "").strip()
+                        v = float(r["volts"])
+                        pct = int(float(r["pct"])) if r.get("pct") not in (None, "") else None
+                        if imu:
+                            by_imu.setdefault(imu, []).append({
+                                "ts": ts,
+                                "t": str(r.get("iso_time") or "")[5:16],
+                                "v": round(v, 2),
+                                "p": pct,
+                            })
+                    except Exception:
+                        continue
+        except Exception:
+            continue
+        for imu, pts in by_imu.items():
+            if not pts:
+                continue
+            pts.sort(key=lambda x: x["ts"])
+            # Downsample to <= 48 points for crisp mini sparkline
+            step = max(1, len(pts) // 48)
+            slim = pts[::step]
+            if slim[-1]["ts"] != pts[-1]["ts"]:
+                slim.append(pts[-1])
+            v0, v1 = pts[0]["v"], pts[-1]["v"]
+            dt_h = max(0.05, (pts[-1]["ts"] - pts[0]["ts"]) / 3600.0)
+            dv = round(v1 - v0, 2)
+            out[imu] = {
+                "pts": slim,
+                "first_t": pts[0]["t"],
+                "last_t": pts[-1]["t"],
+                "first_v": v0,
+                "last_v": v1,
+                "last_p": pts[-1]["p"],
+                "min_v": min(x["v"] for x in pts),
+                "max_v": max(x["v"] for x in pts),
+                "dv": dv,
+                "rate_vh": round(dv / dt_h, 3),
+                "n": len(pts),
+            }
+    return ok({"hours": hours, "imus": out})

@@ -9,7 +9,7 @@ import DeviceClockCompare from "@/components/DeviceClockCompare";
 import DeviceSelfTest from "@/components/DeviceSelfTest";
 import "uplot/dist/uPlot.min.css";
 import {
-  BEHAV_NAMES, CMD, DP, PC, PC5515, WIT, WitStream, assessRate, buildAckFrame, buildTimeFrame, parse5515Frame, parseDps, parseFrame, parseSegments,
+  BEHAV_NAMES, CMD, DP, PC, PC5515, WIT, WitStream, type WitBatteryInfo, assessRate, buildAckFrame, buildTimeFrame, parse5515Frame, parseDps, parseFrame, parseSegments,
   type Pc5515Info, type Pc5515Result, type PcSegment, type RateAssess,
 } from "@/utils/imuProtocols";
 
@@ -21,7 +21,7 @@ import {
  * 浏览器只在 https 或 localhost 上开放蓝牙。平台是 http + 局域网 IP 时，要在调试的那台电脑上
  * 把这个地址加进 Chrome 的「当作安全来源」白名单（页面上有步骤）。
  */
-type Kind = "pc" | "pc5515" | "pc5515_srv" | "wit";
+type Kind = "pc" | "pc5515" | "pc5515_srv" | "wit" | "wit_srv";
 interface Sample { host: number; dev: number | null; ax: number; ay: number; az: number; gx?: number; gy?: number; gz?: number }
 
 const KEEP_S = 600;         // 保留最近这么多秒（服务端预测要拿最近几分钟的原始采样去跑）
@@ -250,6 +250,53 @@ export default function DeviceDebug() {
   };
 
   const witStream = useRef(new WitStream());
+  const [witBat, setWitBat] = useState<WitBatteryInfo | null>(null);
+  interface WitCurvePt { ts: number; t: string; volts: number; pct: number | null; raw: number | null; hz: number }
+  interface WitSrvStatus {
+    online: boolean; device_name: string; mac: string; connected: boolean; hz: number;
+    battery_pct: number | null; battery_volts: number | null; battery_raw: number | null;
+    uptime_s: number; samples: number[][]; curve: WitCurvePt[]; curve_count: number;
+  }
+  const [witSrv, setWitSrv] = useState<WitSrvStatus | null>(null);
+  useEffect(() => {
+    if (kind !== "wit_srv") return;
+    let alive = true;
+    const poll = async () => {
+      try {
+        const r = await fetch("/api/v1/collector/wit-debug/status?since_hours=48");
+        if (!r.ok) return;
+        const j = await r.json() as { data?: WitSrvStatus };
+        if (!alive || !j.data) return;
+        setWitSrv(j.data);
+        if (j.data.online && j.data.samples?.length) {
+          const now = performance.now();
+          const arr = j.data.samples;
+          const dt = 1000 / Math.max(10, j.data.hz || 50);
+          samples.current = arr.map((row, idx) => ({
+            host: now - (arr.length - 1 - idx) * dt,
+            dev: null,
+            ax: row[0] ?? 0, ay: row[1] ?? 0, az: row[2] ?? 0,
+            gx: row[3], gy: row[4], gz: row[5],
+          }));
+        }
+      } catch { /* ignore */ }
+    };
+    void poll();
+    const timer = window.setInterval(() => { void poll(); }, 1000);
+    return () => { alive = false; window.clearInterval(timer); };
+  }, [kind]);
+  const witPrevVolts = useRef<number | null>(null);
+  const readWitBattery = async () => {
+    if (!rx.current) { addLog("当前 WitMotion 未找到写通道（ffe9），无法查询电量"); return; }
+    try {
+      const c = rx.current as unknown as { writeValueWithoutResponse?: (v: BufferSource) => Promise<void>; writeValue?: (v: BufferSource) => Promise<void> };
+      if (c.writeValueWithoutResponse) await c.writeValueWithoutResponse(WIT.CMD_READ_BATTERY);
+      else if (c.writeValue) await c.writeValue(WIT.CMD_READ_BATTERY);
+      addLog("已发送 WitMotion 电量查询指令 (FF AA 27 64 00)");
+    } catch (e: unknown) {
+      addLog(`电量查询失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
   const onWitNotify = (e: Event) => {
     const dv = (e.target as unknown as BtChar).value!;
     for (const s of witStream.current.feed(new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength))) {
@@ -320,19 +367,38 @@ export default function DeviceDebug() {
       addLog("已开启 5515 原始 IMU 流 + 实时推理结果流");
     } else {
       rx.current = null;
-      witStream.current = new WitStream();
+      setWitBat(null);
+      witPrevVolts.current = null;
+      const ws = new WitStream();
+      ws.onBattery = (info) => {
+        const prev = witPrevVolts.current;
+        const rising = prev !== null && info.volts - prev >= 0.03;
+        witPrevVolts.current = info.volts;
+        const finalInfo: WitBatteryInfo = { ...info, chargingHint: info.chargingHint || rising };
+        setWitBat(finalInfo);
+        addLog(`WitMotion 电量: ${finalInfo.pct}% (${finalInfo.volts.toFixed(2)}V, raw=${finalInfo.raw}${finalInfo.chargingHint ? ", 疑似充电中" : ""}) [${finalInfo.hex}]`);
+      };
+      witStream.current = ws;
       let ok = false;
       for (const su of WIT.services) {
         try {
           const svc = await srv.getPrimaryService(su);
           for (const c of await svc.getCharacteristics()) {
-            if (!c.properties.notify) continue;
-            await listen(c, witHandler);
-            ok = true;
+            if (c.properties.notify) {
+              await listen(c, witHandler);
+              ok = true;
+            }
+            const props = c.properties as unknown as { write?: boolean; writeWithoutResponse?: boolean };
+            if (!rx.current && (props.write || props.writeWithoutResponse)) {
+              rx.current = c;
+            }
           }
         } catch { /* 这个服务没有，试下一个 */ }
       }
       if (!ok) throw new Error("没找到 WitMotion 的数据通道（ffe5 / ffe0 服务）");
+      if (rx.current) {
+        setTimeout(() => { void readWitBattery(); }, 600);
+      }
     }
     setStatus("connected");
     addLog(`已连接 ${dev.name || dev.id}`);
@@ -646,12 +712,13 @@ export default function DeviceDebug() {
     <div>
       <Space wrap style={{ marginBottom: 12 }}>
         <Typography.Title level={4} style={{ margin: 0 }}>设备调试</Typography.Title>
-        <Segmented value={kind} onChange={(v) => setKind(v as Kind)} disabled={status !== "idle" && kind !== "pc5515_srv"}
+        <Segmented value={kind} onChange={(v) => setKind(v as Kind)} disabled={status !== "idle" && kind !== "pc5515_srv" && kind !== "wit_srv"}
           options={[
             { value: "pc", label: "自制项圈 5513" },
             { value: "pc5515", label: "自制项圈 5515" },
             { value: "pc5515_srv", label: "5515 实时流" },
             { value: "wit", label: "WitMotion" },
+            { value: "wit_srv", label: "WitMotion 实时流" },
           ]} />
         {kind === "pc5515_srv" ? (
           <Space size={8} wrap>
@@ -671,6 +738,29 @@ export default function DeviceDebug() {
               </>
             )}
           </Space>
+              ) : kind === "wit_srv" ? (
+          <Space size={8} wrap>
+            {witSrv?.online && witSrv.connected ? (
+              <Tag color="success" style={{ margin: 0, padding: "3px 10px", fontSize: 13 }}>
+                ● Win 后台推流在线（{witSrv.device_name || "WT901"} · {witSrv.hz.toFixed(1)}Hz）
+              </Tag>
+            ) : (
+              <Tag color="processing" style={{ margin: 0, padding: "3px 10px", fontSize: 13 }}>
+                ◌ 等待本机 Windows 后台推流连接 WitMotion...
+              </Tag>
+            )}
+            {witSrv?.battery_volts != null && (
+              <Tag color={witSrv.battery_pct != null && witSrv.battery_pct <= 20 ? "error" : "blue"} style={{ margin: 0, padding: "3px 10px", fontSize: 13 }}>
+                🔋 {witSrv.battery_pct ?? "-"}% · {witSrv.battery_volts.toFixed(2)}V (raw={witSrv.battery_raw})
+              </Tag>
+            )}
+            {witSrv && witSrv.uptime_s > 0 && (
+              <Tag style={{ margin: 0, padding: "3px 8px", fontSize: 12 }}>
+                已连续运行 {Math.floor(witSrv.uptime_s / 3600)}h {Math.floor((witSrv.uptime_s % 3600) / 60)}m
+              </Tag>
+            )}
+            <Button size="small" href="/api/v1/collector/wit-debug/csv" target="_blank">下载电压曲线 CSV</Button>
+          </Space>
         ) : status === "connected"
           ? <Button danger onClick={disconnect}>断开 {devName}</Button>
           : <Button type="primary" loading={status === "connecting"} disabled={!supported} onClick={connect}>连接设备</Button>}
@@ -688,6 +778,20 @@ export default function DeviceDebug() {
           </Tooltip>
         )}
         {status === "connected" && kind === "pc" && <Button onClick={timeSync}>校时</Button>}
+        {status === "connected" && kind === "wit" && (
+          <>
+            <Button onClick={readWitBattery}>🔋 读电量</Button>
+            {witBat && (
+              <Tooltip title={`寄存器 0x64 原始值: ${witBat.raw} (${witBat.hex}) · 连续读取电压上升 ≥0.03V 时提示充电中`}>
+                <Tag color={witBat.chargingHint ? "processing" : witBat.pct <= 20 ? "error" : witBat.pct <= 40 ? "warning" : "success"} style={{ margin: 0, fontSize: 13, padding: "2px 8px" }}>
+                  {witBat.chargingHint ? "⚡ " : "🔋 "}
+                  {witBat.pct}% · {witBat.volts.toFixed(2)}V
+                  {witBat.chargingHint ? " 疑似充电中" : ""}
+                </Tag>
+              </Tooltip>
+            )}
+          </>
+        )}
         {status === "connected" && (recording
           ? <Button onClick={download}>停止并下载 CSV（{rec.current?.length ?? 0}）</Button>
           : <Button onClick={() => { rec.current = []; setRecording(true); }}>开始录制</Button>)}
@@ -707,6 +811,47 @@ export default function DeviceDebug() {
           </Popover>
         )}
       </Space>
+      {kind === "wit_srv" && (
+        <Card
+          size="small"
+          title={`📈 WitMotion 电量 / 电压衰减标定曲线（每分钟自动落盘，共 ${witSrv?.curve_count ?? 0} 点 · 刷新/切页不断连）`}
+          style={{ marginBottom: 12 }}
+          extra={witSrv?.curve && witSrv.curve.length > 0 ? (
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              起点 {witSrv.curve[0].t} ({witSrv.curve[0].volts.toFixed(2)}V) → 最新 {witSrv.curve[witSrv.curve.length - 1].t} ({witSrv.curve[witSrv.curve.length - 1].volts.toFixed(2)}V)
+            </Typography.Text>
+          ) : null}
+        >
+          {witSrv?.curve && witSrv.curve.length >= 2 ? (() => {
+            const pts = witSrv.curve;
+            const vs = pts.map((p) => p.volts);
+            const vMin = Math.min(3.3, Math.floor((Math.min(...vs) - 0.05) * 10) / 10);
+            const vMax = Math.max(4.5, Math.ceil((Math.max(...vs) + 0.05) * 10) / 10);
+            const W = 900, H = 150, padL = 44, padR = 14, padT = 12, padB = 24;
+            const toX = (i: number) => padL + (i / Math.max(1, pts.length - 1)) * (W - padL - padR);
+            const toY = (v: number) => padT + (1 - (v - vMin) / Math.max(0.1, vMax - vMin)) * (H - padT - padB);
+            const poly = pts.map((p, i) => `${toX(i).toFixed(1)},${toY(p.volts).toFixed(1)}`).join(" ");
+            const ticks = [vMin, (vMin + vMax) / 2, vMax];
+            return (
+              <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: 155, display: "block" }}>
+                {ticks.map((tv, idx) => (
+                  <g key={idx}>
+                    <line x1={padL} y1={toY(tv)} x2={W - padR} y2={toY(tv)} stroke="#303030" strokeDasharray="3 3" />
+                    <text x={padL - 6} y={toY(tv) + 4} textAnchor="end" fontSize="11" fill="#888">{tv.toFixed(2)}V</text>
+                  </g>
+                ))}
+                <polyline fill="none" stroke="#52c41a" strokeWidth="2.2" points={poly} />
+                <text x={padL} y={H - 5} fontSize="10" fill="#888">{pts[0].t}</text>
+                <text x={W - padR} y={H - 5} textAnchor="end" fontSize="10" fill="#888">{pts[pts.length - 1].t}</text>
+              </svg>
+            );
+          })() : (
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              已开始记录，等待第 2 分钟数据点自动绘出衰减曲线（当前电压：{witSrv?.battery_volts != null ? `${witSrv.battery_volts.toFixed(2)}V` : "读取中..."}）。
+            </Typography.Text>
+          )}
+        </Card>
+      )}
 
       {!supported && kind !== "pc5515_srv" && (
         <Alert type="warning" showIcon style={{ marginBottom: 12 }}

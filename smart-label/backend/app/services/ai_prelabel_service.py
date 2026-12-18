@@ -501,6 +501,14 @@ def _promote_neg_in_memory(items: list[PrelabelItem],
     return out
 
 
+
+def _safe_device_hz(hz: float | None) -> float | None:
+    if hz is None or hz <= 0:
+        return None
+    if hz >= 40.0:
+        return 50.0  # 42~65Hz 抖动或 >100Hz BLE粘包误测，统一归回名义 50Hz
+    return float(hz)
+
 async def infer_sample(sample: Sample, mode: str | None = None, mine_neg: bool | None = None) -> SampleInference:
     """单个样本：工作台按钮用。不碰数据库；调用方自己决定怎么存。
 
@@ -516,7 +524,7 @@ async def infer_sample(sample: Sample, mode: str | None = None, mine_neg: bool |
             # 「板上原始」的人拿到的其实是稳定版 v2 的结果
             rows = await edge_client.infer_spec(
                 [{"path": sample.imu_csv_path, "sample_id": sample.id,
-                  "device_hz": sample.sample_hz}], mode)
+                  "device_hz": _safe_device_hz(sample.sample_hz)}], mode)
             if not rows or not rows[0].get("ok"):
                 raise PrelabelError(
                     f"端侧推理失败：{(rows[0] if rows else {}).get('error') or '没有返回结果'}")
@@ -528,7 +536,7 @@ async def infer_sample(sample: Sample, mode: str | None = None, mine_neg: bool |
             # 而结果存进库里标着 srv:acc3。**没有任何迹象。**
             rows = algo_client.stamp_spec(await algo_client.infer_spec(
                 [{"path": sample.imu_csv_path, "sample_id": sample.id,
-                  "device_hz": sample.sample_hz}], mode, mine_neg=mine_neg), mode)
+                  "device_hz": _safe_device_hz(sample.sample_hz)}], mode, mine_neg=mine_neg), mode)
             if not rows or not rows[0].get("ok"):
                 raise PrelabelError(
                     f"推理失败：{(rows[0] if rows else {}).get('error') or '没有返回结果'}")
@@ -536,7 +544,7 @@ async def infer_sample(sample: Sample, mode: str | None = None, mine_neg: bool |
         else:
             result = await algo_client.infer(
                 sample.imu_csv_path, sample_id=sample.id, mode=mode,
-                device_hz=sample.sample_hz, mine_neg=mine_neg,
+                device_hz=_safe_device_hz(sample.sample_hz), mine_neg=mine_neg,
             )
     except (algo_client.AlgoServiceError, edge_client.EdgeServiceError) as e:
         raise PrelabelError(str(e)) from e
@@ -721,8 +729,12 @@ async def _run(project_id: int, task_ids: list[int] | None, overwrite_ai: bool, 
     await slots.acquire()
     progress.queued = False
     progress.started_at = time.time()
+    # 流水线（主模型 -> 辅补漏1 -> 辅补漏2）每一步单独记一条：以前只在全部跑完时记一条，
+    # 记的还是最后一步的模型，项目列表就把最后那个辅模型当成「主」、前面的主/辅都看不到（2026-12-10）
+    step_base = _step_base(progress)
     try:
         while True:
+            step_base = _step_base(progress)
             async with SessionLocal() as db:
                 progress.run_kind = "supplement" if supplement_only else ("neg" if neg_only else ("candidates" if keep_human else "primary"))
                 await _run_project(db, project_id, task_ids, overwrite_ai, progress, mode, keep_human, neg_only, supplement_only)
@@ -735,6 +747,7 @@ async def _run(project_id: int, task_ids: list[int] | None, overwrite_ai: bool, 
             nxt = qlist.pop(0)
             if not qlist:
                 _queued.pop(project_id, None)
+            await _record_run(_step_view(progress, step_base, "done"))
             # 切到下一阶段模型前重置 model_path/mode，避免沿用上一阶段的模型信息
             progress.mode = nxt.get("mode")
             progress.model_path = None
@@ -758,7 +771,25 @@ async def _run(project_id: int, task_ids: list[int] | None, overwrite_ai: bool, 
         _running.discard(project_id)
         _cancelled.discard(project_id)
         slots.release()
-        await _record_run(progress)
+        await _record_run(_step_view(progress, step_base, progress.status))
+
+
+def _step_base(p: PrelabelProgress) -> tuple:
+    return (p.total, p.succeeded, p.skipped, p.failed, p.ai_wait_sec, p.batches_done, time.time())
+
+
+def _step_view(p: PrelabelProgress, base: tuple, status: str) -> PrelabelProgress:
+    """流水线里某一步的数字：计数在整条流水线上是累加的，减掉这一步开始时的值。"""
+    import copy
+    t0, s0, sk0, f0, w0, b0, ts0 = base
+    v = copy.copy(p)
+    v.detail = list(p.detail)
+    v.unmatched_labels = list(p.unmatched_labels)
+    v.total, v.succeeded, v.skipped, v.failed = p.total - t0, p.succeeded - s0, p.skipped - sk0, p.failed - f0
+    v.ai_wait_sec, v.batches_done = p.ai_wait_sec - w0, p.batches_done - b0
+    v.elapsed_sec = max(0.0, time.time() - ts0)
+    v.status = status
+    return v
 
 
 async def _record_run(progress: PrelabelProgress) -> None:
@@ -1001,7 +1032,7 @@ async def _run_project(
                 {
                     "path": p.sample.imu_csv_path,
                     "sample_id": p.sample.id,
-                    "device_hz": p.sample.sample_hz,
+                    "device_hz": _safe_device_hz(p.sample.sample_hz),
                 }
                 for p in prepared
             ]

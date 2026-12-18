@@ -46,6 +46,24 @@ interface CollectorImu {
   hz: number;
   rssi: number | null;
   still_sec?: number;
+  battery_pct?: number | null;
+  battery_volts?: number | null;
+  battery_charging?: boolean;
+}
+
+interface BatHistPt { ts: number; t: string; v: number; p: number | null; }
+interface BatHistEntry {
+  pts: BatHistPt[];
+  first_t: string;
+  last_t: string;
+  first_v: number;
+  last_v: number;
+  last_p: number | null;
+  min_v: number;
+  max_v: number;
+  dv: number;
+  rate_vh: number;
+  n: number;
 }
 
 interface CollectorCam {
@@ -56,11 +74,36 @@ interface CollectorCam {
 }
 
 interface RestartState {
-  status: "pending" | "running" | "done" | "error" | string;
+  status: "pending" | "running" | "waiting" | "done" | "error" | "no_heartbeat" | string;
   action?: "restart" | "stop" | string;
   message?: string;
   requested_at?: number;
   finished_at?: number;
+}
+
+interface TunnelState {
+  ok: boolean;
+  msg?: string;
+  checked_at?: number;
+}
+
+/** 指令执行中（含已执行、等心跳）：按钮转圈且不让重复点 */
+const restartInFlight = (rs?: RestartState | null) =>
+  !!rs && (rs.status === "pending" || rs.status === "running" || rs.status === "waiting");
+
+/** 启动/关闭指令的进度和结果，一行字直接显示在页面上，不用悬停 */
+function RestartStatusLine({ rs }: { rs?: RestartState | null }) {
+  if (!rs || !rs.message) return null;
+  const bad = rs.status === "error" || rs.status === "no_heartbeat";
+  const ok = rs.status === "done";
+  const color = bad ? "#ff7875" : ok ? "#73d13d" : "#69b1ff";
+  const icon = bad ? "✗" : ok ? "✓" : "⏳";
+  const verb = rs.action === "stop" ? "关闭录制" : "启动录制";
+  return (
+    <span style={{ fontSize: 11, color, lineHeight: 1.4 }}>
+      {icon} {verb}：{rs.message}
+    </span>
+  );
 }
 
 interface CollectorNode {
@@ -75,6 +118,7 @@ interface CollectorNode {
   cameras: CollectorCam[];
   imus: CollectorImu[];
   restart_state?: RestartState | null;
+  tunnel?: TunnelState | null;
 }
 
 interface OwnerInfo {
@@ -319,6 +363,13 @@ const CAGE_MAP: Record<string, Array<{ cage: string; cam: string; imus: string[]
   ],
 };
 
+const IMU_TO_CAGE: Record<string, string> = {};
+for (const rows of Object.values(CAGE_MAP)) {
+  for (const row of rows) {
+    for (const im of row.imus) IMU_TO_CAGE[im.toLowerCase()] = row.cage;
+  }
+}
+
 /** 双缓冲平滑预览图：后台预加载新帧，成功后再切换，永不提前变黑或因单次失败卡黑 */
 function SmoothSnapshotImg({
   src,
@@ -418,6 +469,234 @@ function SmoothSnapshotImg({
 
 export default function Collectors() {
   const [data, setData] = useState<HubStatusResp | null>(null);
+  const [batHist, setBatHist] = useState<Record<string, BatHistEntry>>({});
+  const [batAutoScale, setBatAutoScale] = useState<boolean>(true);
+
+  useEffect(() => {
+    let alive = true;
+    const loadBat = async () => {
+      try {
+        const res = (await request.get("/collector/battery-history?hours=24")) as unknown as { hours?: number; imus?: Record<string, BatHistEntry> };
+        if (alive && res?.imus) setBatHist(res.imus);
+      } catch { /* ignore */ }
+    };
+    void loadBat();
+    const t = window.setInterval(() => { void loadBat(); }, 60000);
+    return () => { alive = false; window.clearInterval(t); };
+  }, []);
+
+  const analyzeBatteryTrend = (hist: BatHistEntry | undefined, vNow: number | null, hwCharging?: boolean) => {
+    const linReg = (arr: BatHistPt[]) => {
+      if (arr.length < 2) return { slope: 0, dv: 0, dt: 0, mean: arr[0]?.v ?? (vNow ?? 0) };
+      const t0 = arr[0].ts;
+      const dt = (arr[arr.length - 1].ts - t0) / 3600;
+      let sx = 0, sy = 0, sxx = 0, sxy = 0;
+      const n = arr.length;
+      for (const p of arr) {
+        const x = (p.ts - t0) / 3600;
+        const y = p.v;
+        sx += x; sy += y; sxx += x * x; sxy += x * y;
+      }
+      const denom = n * sxx - sx * sx;
+      const slope = denom > 1e-6 ? (n * sxy - sx * sy) / denom : 0;
+      return { slope, dv: slope * dt, dt, mean: sy / n };
+    };
+
+    if (!hist || hist.pts.length < 3) {
+      if (hwCharging || (vNow != null && vNow >= 4.55)) {
+        return { state: "charging" as const, dv1h: 0, rate1h: 0, dv2h: 0, rate2h: 0, dt2h: 0 };
+      }
+      return { state: "discharging" as const, dv1h: 0, rate1h: 0, dv2h: 0, rate2h: 0, dt2h: 0 };
+    }
+    const pts = hist.pts;
+    const tEnd = pts[pts.length - 1].ts;
+    const vCur = vNow ?? pts[pts.length - 1].v;
+    const w1Pts = pts.filter((p) => tEnd - p.ts <= 3600);
+    const w2Pts = pts.filter((p) => tEnd - p.ts <= 7200);
+    const w6Pts = pts.filter((p) => tEnd - p.ts <= 21600);
+    const r1 = linReg(w1Pts.length >= 3 ? w1Pts : pts.slice(-3));
+    const r2 = linReg(w2Pts.length >= 3 ? w2Pts : pts);
+    const peak6h = Math.max(...(w6Pts.length ? w6Pts : pts).map((p) => p.v));
+    const dropFromPeak = peak6h - vCur;
+
+    // 1) Actively charging: recent 1h OLS slope is genuinely climbing (>= +0.04V/h and >= +0.03V)
+    if (r1.dt >= 0.2 && r1.slope >= 0.04 && r1.dv >= 0.03) {
+      return { state: "charging" as const, dv1h: r1.dv, rate1h: r1.slope, dv2h: r2.dv, rate2h: r2.slope, dt2h: r2.dt };
+    }
+    // 2) Physically on 5V USB charger bus (>= 4.55V): no unplugged Li-ion cell can be >= 4.55V
+    if (vCur >= 4.55) {
+      return { state: (r2.dt < 0.75 ? "charging" : "plugged_full") as "charging" | "plugged_full", dv1h: r1.dv, rate1h: r1.slope, dv2h: r2.dv, rate2h: r2.slope, dt2h: r2.dt };
+    }
+    // 3) Plugged in & full on high plateau (>= 4.10V): still near recent 6h peak (not dropped off unplug cliff) and 2h trend flat/rising
+    if (r2.dt >= 0.75 && vCur >= 4.10 && dropFromPeak <= 0.06 && r2.slope >= -0.015) {
+      return { state: "plugged_full" as const, dv1h: r1.dv, rate1h: r1.slope, dv2h: r2.dv, rate2h: r2.slope, dt2h: r2.dt };
+    }
+    // 4) Unplugged & discharging
+    return { state: "discharging" as const, dv1h: r1.dv, rate1h: r1.slope, dv2h: r2.dv, rate2h: r2.slope, dt2h: r2.dt };
+  };
+
+  const renderBatteryChart = (
+    hist: BatHistEntry | undefined,
+    vNow: number | null,
+    opts: { W: number; H: number; autoScale: boolean; fullWidth?: boolean; showToggle?: boolean }
+  ) => {
+    if (!hist || hist.pts.length < 2) return null;
+    const pts = hist.pts;
+    const vs = pts.map((pt) => pt.v);
+    const rawMin = Math.min(...vs);
+    const rawMax = Math.max(...vs);
+    let vMin: number;
+    let vMax: number;
+    if (opts.autoScale) {
+      const span = Math.max(0.16, rawMax - rawMin);
+      const pad = span * 0.22;
+      vMin = Math.max(2.8, Math.floor((rawMin - pad) * 100) / 100);
+      vMax = Math.min(5.2, Math.ceil((rawMax + pad) * 100) / 100);
+    } else {
+      vMin = Math.min(3.3, Math.floor((rawMin - 0.05) * 10) / 10);
+      vMax = Math.max(4.6, Math.ceil((rawMax + 0.05) * 10) / 10);
+    }
+    const vMid = (vMin + vMax) / 2;
+    const { W, H } = opts;
+    const pL = 44, pR = 12, pT = 10, pB = 20;
+    const toX = (i: number) => pL + (i / Math.max(1, pts.length - 1)) * (W - pL - pR);
+    const toY = (v: number) => pT + (1 - (v - vMin) / Math.max(0.05, vMax - vMin)) * (H - pT - pB);
+    const coords = pts.map((pt, i) => [toX(i), toY(pt.v)] as const);
+    const poly = coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+    const area = `${pL},${(H - pB).toFixed(1)} ${poly} ${(W - pR).toFixed(1)},${(H - pB).toFixed(1)}`;
+    const tr = analyzeBatteryTrend(hist, vNow);
+    const stroke = (vNow != null && vNow <= 3.60) ? "#ff4d4f" : (tr.state === "charging" ? "#69b1ff" : tr.state === "plugged_full" ? "#36cfc9" : "#52c41a");
+    const fillCol = (vNow != null && vNow <= 3.60) ? "rgba(255,77,79,0.14)" : (tr.state === "charging" ? "rgba(105,177,255,0.14)" : tr.state === "plugged_full" ? "rgba(54,207,201,0.14)" : "rgba(82,196,26,0.14)");
+    const showLowLine = 3.55 >= vMin && 3.55 <= vMax;
+    const [x0, y0] = coords[0];
+    const [x1, y1] = coords[coords.length - 1];
+    return (
+      <div style={{ margin: "6px 0 6px", background: "rgba(0,0,0,0.38)", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 6, padding: "8px 10px" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11, color: "#bbb", marginBottom: 4, gap: 8 }}>
+          <span>
+            近24h电压趋势 ({hist.n}点) · {hist.first_v.toFixed(2)}V → <b style={{ color: stroke }}>{hist.last_v.toFixed(2)}V</b>
+          </span>
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <span style={{ color: hist.dv < -0.02 ? "#faad14" : stroke, fontWeight: 600 }}>
+              {hist.dv >= 0 ? `+${hist.dv.toFixed(2)}V` : `${hist.dv.toFixed(2)}V`} ({hist.rate_vh >= 0 ? `+${hist.rate_vh}` : hist.rate_vh}V/h)
+            </span>
+            {opts.showToggle && (
+              <Button
+                size="small"
+                type="link"
+                style={{ padding: 0, height: "auto", fontSize: 11 }}
+                onClick={() => setBatAutoScale((v) => !v)}
+              >
+                {opts.autoScale ? "切固定3.3~4.6V" : "切自适应放大"}
+              </Button>
+            )}
+          </span>
+        </div>
+        <svg
+          width={opts.fullWidth ? "100%" : W}
+          height={opts.fullWidth ? undefined : H}
+          viewBox={`0 0 ${W} ${H}`}
+          style={{ display: "block", width: opts.fullWidth ? "100%" : W, height: opts.fullWidth ? "auto" : H }}
+        >
+          {[vMax, vMid, vMin].map((tick, idx) => (
+            <g key={idx}>
+              <line x1={pL} y1={toY(tick)} x2={W - pR} y2={toY(tick)} stroke="#3a3a3a" strokeDasharray="3 3" />
+              <text x={pL - 5} y={toY(tick) + 3.5} textAnchor="end" fontSize="10" fill="#999">
+                {tick.toFixed(2)}V
+              </text>
+            </g>
+          ))}
+          {showLowLine && (
+            <g>
+              <line x1={pL} y1={toY(3.55)} x2={W - pR} y2={toY(3.55)} stroke="#ff4d4f" strokeOpacity="0.6" strokeDasharray="4 2" />
+              <text x={W - pR - 2} y={toY(3.55) - 3} textAnchor="end" fontSize="9.5" fill="#ff7875">3.55V 低电线</text>
+            </g>
+          )}
+          <polygon points={area} fill={fillCol} />
+          <polyline fill="none" stroke={stroke} strokeWidth="2.2" strokeLinejoin="round" points={poly} />
+          <circle cx={x0} cy={y0} r="2.8" fill={stroke} />
+          <circle cx={x1} cy={y1} r="3.4" fill={stroke} stroke="#111" strokeWidth="1" />
+          <text x={pL} y={H - 4} fontSize="10" fill="#888">{hist.first_t}</text>
+          <text x={W - pR} y={H - 4} textAnchor="end" fontSize="10" fill="#888">{hist.last_t}</text>
+        </svg>
+      </div>
+    );
+  };
+
+  const findOtherConnected = (selfCid: string, imuName: string) => {
+    const key = imuName.toLowerCase();
+    for (const col of data?.collectors || []) {
+      if (col.collector_id === selfCid || !col.online) continue;
+      const rec = (col.imus || []).find((m) => m.imu.toLowerCase() === key && m.connected);
+      if (rec) {
+        const isOutdoor = col.role === "outdoor" || col.collector_id === "bolangwang3";
+        return { cid: col.collector_id, hz: rec.hz, isOutdoor };
+      }
+    }
+    return null;
+  };
+
+  const renderImuTooltip = (c: CollectorNode, im: CollectorImu, hasRssi: boolean) => {
+    const hist = batHist[im.imu];
+    const vNow = im.battery_volts ?? hist?.last_v ?? null;
+    const pNow = im.battery_pct ?? hist?.last_p ?? null;
+    const otherConn = !im.connected ? findOtherConnected(c.collector_id, im.imu) : null;
+    let diagBadge: React.ReactNode = null;
+    if (!im.connected && otherConn) {
+      diagBadge = (
+        <div style={{ color: "#73d13d", fontWeight: 600, marginBottom: 4 }}>
+          🟢 漫游在线：当前已连在「{collectorLabel(otherConn.cid)}」({otherConn.hz.toFixed(0)}Hz)，并非无信号
+        </div>
+      );
+    } else if (!im.connected && vNow != null) {
+      if (vNow <= 3.55 || (pNow != null && pNow <= 18)) {
+        diagBadge = <div style={{ color: "#ff7875", fontWeight: 600, marginBottom: 4 }}>🔴 掉线归因：所有电脑均未连上，掉线前电压仅 {vNow.toFixed(2)}V，极大概率已没电关机</div>;
+      } else {
+        diagBadge = <div style={{ color: "#faad14", fontWeight: 600, marginBottom: 4 }}>🟡 掉线归因：所有电脑均未连上，掉线前仍有 {vNow.toFixed(2)}V ({pNow ?? "-"}%)，疑似遮挡/走远/信号弱</div>;
+      }
+    } else if (im.connected && hist && hist.pts.length >= 3) {
+      const tr = analyzeBatteryTrend(hist, vNow, im.battery_charging);
+      if (tr.state === "charging") {
+        diagBadge = (
+          <div style={{ color: "#69b1ff", fontWeight: 600, marginBottom: 4 }}>
+            ⚡ 正在充电中：近1h 电压上升 {tr.dv1h >= 0 ? `+${tr.dv1h.toFixed(2)}V` : `${tr.dv1h.toFixed(2)}V`} ({tr.rate1h >= 0 ? `+${tr.rate1h.toFixed(3)}` : tr.rate1h.toFixed(3)}V/h)
+          </div>
+        );
+      } else if (tr.state === "plugged_full") {
+        diagBadge = (
+          <div style={{ color: "#36cfc9", fontWeight: 600, marginBottom: 4 }}>
+            🔌 疑似插电已满：近{tr.dt2h.toFixed(1)}h 稳在高位平台 ({(vNow ?? hist.last_v).toFixed(2)}V，变化 {tr.dv2h >= 0 ? `+${tr.dv2h.toFixed(2)}V` : `${tr.dv2h.toFixed(2)}V`})
+          </div>
+        );
+      } else if (tr.dt2h >= 0.5 && tr.dv1h <= -0.015) {
+        diagBadge = (
+          <div style={{ color: "#95de64", fontWeight: 500, marginBottom: 4 }}>
+            🔋 正常放电使用中：近1h {tr.dv1h.toFixed(2)}V ({tr.rate1h.toFixed(3)}V/h)
+          </div>
+        );
+      }
+    }
+
+    const spark = renderBatteryChart(hist, vNow, { W: 440, H: 132, autoScale: true });
+
+    return (
+      <div style={{ minWidth: spark ? 450 : 250, fontSize: 12, lineHeight: 1.5 }}>
+        <div style={{ fontWeight: 600, marginBottom: 2 }}>
+          {im.imu}{im.dog_name ? ` · ${im.dog_name}` : ""}
+          {vNow != null ? ` ｜ 🔋 ${pNow ?? "-"}% (${vNow.toFixed(2)}V)` : ""}
+        </div>
+        {diagBadge}
+        {spark}
+        <div style={{ color: "#bbb", fontSize: 11 }}>
+          {otherConn
+            ? `点击可查看诊断大图，或将其从「${collectorLabel(otherConn.cid)}」手动切回本机`
+            : c.online && !im.connected && !hasRssi
+              ? "点击诊断：实时扫蓝牙查是没电/没信号，还是未自动重连（弹窗内可看大图曲线）"
+              : "点击查看该项圈实时蓝牙诊断、电压大图曲线与近期日志"}
+        </div>
+      </div>
+    );
+  };
   const [syncData, setSyncData] = useState<SyncStatusResp | null>(null);
   const [onlyPendingSync, setOnlyPendingSync] = useState<boolean>(true);
   const [scanningSync, setScanningSync] = useState<boolean>(false);
@@ -430,6 +709,71 @@ export default function Collectors() {
   const [diagLoading, setDiagLoading] = useState(false);
   const [diagRes, setDiagRes] = useState<ImuDiagResp | null>(null);
   const [handoverBusy, setHandoverBusy] = useState(false);
+  const [defaultCamMap, setDefaultCamMap] = useState<Record<string, number>>({
+    "1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6,
+  });
+  const [defaultCamEff, setDefaultCamEff] = useState<string | null>(null);
+  const [camSwapSaving, setCamSwapSaving] = useState(false);
+
+  const loadDefaultCamMap = async () => {
+    try {
+      const res = await request.get<unknown, { mapping?: Record<string, number>; effective_from?: string | null }>(
+        "/cam-map/default",
+        { params: { site: "bolangwang" } },
+      );
+      if (res?.mapping) setDefaultCamMap(res.mapping);
+      setDefaultCamEff(res?.effective_from ?? null);
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    void loadDefaultCamMap();
+  }, []);
+
+  const recCamForRoom = (room: number): number => {
+    for (const [rec, rm] of Object.entries(defaultCamMap)) {
+      if (Number(rm) === room) return Number(rec);
+    }
+    return room;
+  };
+
+  const saveDefaultCamMapping = async (nextMap: Record<string, number>, tip: string) => {
+    setCamSwapSaving(true);
+    try {
+      const payloadMap: Record<number, number> = {};
+      for (const [k, v] of Object.entries(nextMap)) payloadMap[Number(k)] = Number(v);
+      const res = await request.put<
+        unknown,
+        { mapping: Record<string, number>; effective_from?: string; applied_sessions?: number }
+      >("/cam-map/default", {
+        site: "bolangwang",
+        mapping: payloadMap,
+      });
+      setDefaultCamMap(res.mapping || nextMap);
+      setDefaultCamEff(res.effective_from ?? null);
+      const extra = res.applied_sessions ? `（已自动同步今天 ${res.applied_sessions} 场数据）` : "";
+      message.success(`${tip}，以后每天新数据自动继承${extra}`);
+    } catch (e: unknown) {
+      message.error(`保存默认机位失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setCamSwapSaving(false);
+    }
+  };
+
+  const swapCageCameras = (roomA: number, roomB: number) => {
+    const recA = recCamForRoom(roomA);
+    const recB = recCamForRoom(roomB);
+    const next = { ...defaultCamMap, [String(recA)]: roomB, [String(recB)]: roomA };
+    void saveDefaultCamMapping(next, `已对换 笼子${roomA} ↔ 笼子${roomB} 画面`);
+  };
+
+  const resetPcCameras = (rooms: number[]) => {
+    const next = { ...defaultCamMap };
+    for (const r of rooms) next[String(r)] = r;
+    void saveDefaultCamMapping(next, `已恢复 笼子${rooms[0]}~${rooms[rooms.length - 1]} 原始机位`);
+  };
 
   const triggerImuHandover = async (imu: string, fromCid: string, toCid: string) => {
     setHandoverBusy(true);
@@ -553,12 +897,13 @@ export default function Collectors() {
       await request.post("/collector/restart", { collector_id: collectorId, action });
       message.success(
         action === "stop"
-          ? `已向「${collectorLabel(collectorId)}」下发关闭录制指令`
-          : `已向「${collectorLabel(collectorId)}」下发启动/重启录制指令，约 15 秒恢复`
+          ? `已向「${collectorLabel(collectorId)}」下发关闭录制指令，进度和结果会显示在该电脑的卡片上`
+          : `已向「${collectorLabel(collectorId)}」下发启动/重启录制指令，进度和结果会显示在该电脑的卡片上`
       );
       void load();
-    } catch (e) {
-      message.error(`操作下发失败：${String(e)}`);
+    } catch {
+      // 具体原因（如「上一个指令还在执行中」）已由请求拦截器弹出提示
+      void load();
     } finally {
       setTimeout(() => {
         setRestartingIds((prev) => ({ ...prev, [collectorId]: false }));
@@ -870,10 +1215,7 @@ export default function Collectors() {
               description={
                 <Space size={[8, 6]} wrap style={{ marginTop: 4 }}>
                   {offlineList.map((c) => {
-                    const busy =
-                      Boolean(restartingIds[c.collector_id]) ||
-                      c.restart_state?.status === "pending" ||
-                      c.restart_state?.status === "running";
+                    const busy = Boolean(restartingIds[c.collector_id]) || restartInFlight(c.restart_state);
                     return (
                       <span
                         key={c.collector_id}
@@ -898,8 +1240,12 @@ export default function Collectors() {
                           style={{ height: 22, fontSize: 11, padding: "0 8px" }}
                           onClick={() => void triggerCollectorAction(c.collector_id, "restart")}
                         >
-                          立即启动录制
+                          {busy ? "启动中" : "立即启动录制"}
                         </Button>
+                        <RestartStatusLine rs={c.restart_state} />
+                        {c.tunnel && !c.tunnel.ok && !c.restart_state && (
+                          <span style={{ fontSize: 11, color: "#ffa940" }}>远程控制通道不通：{c.tunnel.msg || "按钮可能无效"}</span>
+                        )}
                       </span>
                     );
                   })}
@@ -941,9 +1287,18 @@ export default function Collectors() {
                         <Text type="secondary" style={{ fontSize: 11 }}>
                           {c.online ? `${c.age_sec}s前` : `离线 ${Math.round(c.age_sec)}s`}
                         </Text>
-                        {c.restart_state?.status === "error" && (
+                        {(c.restart_state?.status === "error" || c.restart_state?.status === "no_heartbeat") && (
                           <Tooltip title={c.restart_state.message || "操作失败"}>
-                            <Tag color="red" style={{ margin: 0, fontSize: 10 }}>失败</Tag>
+                            <Tag color="red" style={{ margin: 0, fontSize: 10 }}>
+                              {c.restart_state.status === "no_heartbeat" ? "没起来" : "失败"}
+                            </Tag>
+                          </Tooltip>
+                        )}
+                        {c.tunnel && !c.tunnel.ok && (
+                          <Tooltip
+                            title={`远程控制通道不通（启动/关闭按钮暂时无效，录制本身不受影响）：${c.tunnel.msg || ""}。服务器每分钟巡检，会自动清理卡住的旧连接。`}
+                          >
+                            <Tag color="orange" style={{ margin: 0, fontSize: 10 }}>远控不通</Tag>
                           </Tooltip>
                         )}
                         {c.online && (
@@ -989,13 +1344,11 @@ export default function Collectors() {
                             icon={<PoweroffOutlined />}
                             loading={
                               !!restartingIds[c.collector_id] ||
-                              ((c.restart_state?.status === "pending" || c.restart_state?.status === "running") &&
-                                c.restart_state?.action !== "stop")
+                              (restartInFlight(c.restart_state) && c.restart_state?.action !== "stop")
                             }
                             style={{ fontSize: 11, height: 22, padding: "0 6px" }}
                           >
-                            {(c.restart_state?.status === "pending" || c.restart_state?.status === "running") &&
-                            c.restart_state?.action !== "stop"
+                            {restartInFlight(c.restart_state) && c.restart_state?.action !== "stop"
                               ? "启动中"
                               : c.online
                                 ? "重启录制"
@@ -1006,6 +1359,7 @@ export default function Collectors() {
                     }
                   >
                     <Space direction="vertical" size={6} style={{ width: "100%" }}>
+                      <RestartStatusLine rs={c.restart_state} />
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
                         <Popover
                           placement="bottomLeft"
@@ -1113,6 +1467,66 @@ export default function Collectors() {
                               </Tooltip>
                             );
                           })()}
+                          {CAGE_MAP[c.collector_id] && (() => {
+                            const rooms = CAGE_MAP[c.collector_id].map((x) => Number(x.cam.replace("cam", "")));
+                            const isSwapped = rooms.some((r) => recCamForRoom(r) !== r);
+                            const pairs: Array<[number, number]> = [
+                              [rooms[0], rooms[1]],
+                              [rooms[1], rooms[2]],
+                              [rooms[0], rooms[2]],
+                            ];
+                            return (
+                              <Popover
+                                trigger="click"
+                                placement="bottomRight"
+                                title="对换本机摄像头画面（自动继承）"
+                                content={
+                                  <Space direction="vertical" size={8} style={{ width: 250 }}>
+                                    <Text type="secondary" style={{ fontSize: 12 }}>
+                                      点一下立即互换对应笼子的画面，并存为默认机位：今日及后续每天新录数据自动继承，无需再手动机位核对。
+                                    </Text>
+                                    <Space size={6} wrap>
+                                      {pairs.map(([a, b]) => (
+                                        <Button
+                                          key={`${a}-${b}`}
+                                          size="small"
+                                          loading={camSwapSaving}
+                                          onClick={() => swapCageCameras(a, b)}
+                                        >
+                                          笼子{a} ↔ 笼子{b}
+                                        </Button>
+                                      ))}
+                                    </Space>
+                                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                                      <Text type="secondary" style={{ fontSize: 11 }}>
+                                        {defaultCamEff ? `生效自 ${defaultCamEff}` : "当前为原始机位"}
+                                      </Text>
+                                      {isSwapped && (
+                                        <Button
+                                          size="small"
+                                          type="link"
+                                          style={{ padding: 0, fontSize: 11 }}
+                                          loading={camSwapSaving}
+                                          onClick={() => resetPcCameras(rooms)}
+                                        >
+                                          恢复原始
+                                        </Button>
+                                      )}
+                                    </div>
+                                  </Space>
+                                }
+                              >
+                                <Button
+                                  size="small"
+                                  type={isSwapped ? "primary" : "default"}
+                                  ghost={isSwapped}
+                                  style={{ fontSize: 10, height: 20, padding: "0 6px" }}
+                                >
+                                  ⇄ {isSwapped ? "已对换画面" : "画面对换"}
+                                </Button>
+                              </Popover>
+                            );
+                          })()}
                         </Space>
                       </div>
                       {(() => {
@@ -1164,7 +1578,10 @@ export default function Collectors() {
                       {CAGE_MAP[c.collector_id] ? (
                         <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 8 }}>
                           {CAGE_MAP[c.collector_id].map((cg) => {
-                            const cam = (c.cameras || []).find((x) => x.label === cg.cam) || { label: cg.cam, connected: false, fps: 0, down_sec: 0 };
+                            const roomNum = Number(cg.cam.replace("cam", ""));
+                            const mappedCamLabel = `cam${recCamForRoom(roomNum)}`;
+                            const camSwapped = mappedCamLabel !== cg.cam;
+                            const cam = (c.cameras || []).find((x) => x.label === mappedCamLabel) || { label: mappedCamLabel, connected: false, fps: 0, down_sec: 0 };
                             const cgImus = cg.imus
                               .map((id) => (c.imus || []).find((x) => x.imu.toLowerCase() === id))
                               .filter((x): x is CollectorImu => Boolean(x));
@@ -1239,7 +1656,7 @@ export default function Collectors() {
                                       color: !c.online ? "rgba(255,255,255,0.45)" : cam.connected ? "#95de64" : "#ff7875",
                                     }}
                                   >
-                                    {cam.label}
+                                    {camSwapped ? `${cam.label} (已对换)` : cam.label}
                                   </span>
                                   {c.online && !cam.connected && (
                                     <div
@@ -1263,40 +1680,76 @@ export default function Collectors() {
                                   {cgImus.map((im) => {
                                     const hasRssi = im.rssi != null && im.rssi > -120;
                                     const rb = hasRssi && im.rssi != null ? rssiBadge(im.rssi) : null;
+                                    const lowBat = im.battery_pct != null && im.battery_pct <= 20;
+                                    const batTrend = analyzeBatteryTrend(batHist[im.imu], im.battery_volts ?? null, im.battery_charging).state;
+                                    const batIcon = im.battery_pct != null
+                                      ? (lowBat ? "🪫" : batTrend === "charging" ? "⚡" : batTrend === "plugged_full" ? "🔌" : "🔋")
+                                      : "";
+                                    const batTag = im.battery_pct != null ? `${im.battery_pct}%` : "";
+                                    const otherConn = !im.connected ? findOtherConnected(c.collector_id, im.imu) : null;
                                     const clr = !c.online
                                       ? "default"
                                       : im.connected
-                                        ? im.hz >= 35
-                                          ? "green"
-                                          : "orange"
-                                        : rb
-                                          ? rb.color
-                                          : "default";
+                                        ? lowBat
+                                          ? "red"
+                                          : im.hz >= 35
+                                            ? "green"
+                                            : "orange"
+                                        : otherConn
+                                          ? "geekblue"
+                                          : rb
+                                            ? rb.color
+                                            : "default";
+                                    const statusText = !c.online
+                                      ? "离线"
+                                      : im.connected
+                                        ? `${im.hz.toFixed(0)}Hz`
+                                        : otherConn
+                                          ? (otherConn.isOutdoor ? "在户外" : "在室内")
+                                          : rb && im.rssi != null
+                                            ? `扫${Math.round(im.rssi)}`
+                                            : "无信号";
                                     const tagNode = (
                                       <Tag
                                         key={im.imu}
                                         color={clr}
                                         onClick={() => void runImuDiagnose(c.collector_id, im.imu, im.dog_name)}
-                                        style={{ margin: 0, fontSize: 11, width: "100%", textAlign: "center", cursor: "pointer" }}
+                                        style={{
+                                          margin: 0,
+                                          padding: "0 4px",
+                                          fontSize: 10.5,
+                                          lineHeight: "20px",
+                                          width: "100%",
+                                          display: "flex",
+                                          alignItems: "center",
+                                          justifyContent: "space-between",
+                                          gap: 3,
+                                          whiteSpace: "nowrap",
+                                          cursor: "pointer",
+                                        }}
                                       >
-                                        {im.imu}
-                                        {!c.online
-                                          ? " 已离线"
-                                          : im.connected
-                                            ? ` ${im.hz.toFixed(0)}Hz`
-                                            : rb && im.rssi != null
-                                              ? ` 扫${Math.round(im.rssi)} ${rb.text}`
-                                              : " 无信号"}
+                                        <span>{im.imu} {statusText}</span>
+                                        {batTag && (
+                                          <span style={{
+                                            display: "inline-flex",
+                                            alignItems: "center",
+                                            gap: 0,
+                                            fontSize: 10,
+                                            fontWeight: lowBat ? 700 : 500,
+                                            opacity: lowBat ? 1 : 0.9,
+                                            color: lowBat ? "#ff4d4f" : batTrend === "charging" ? "#69b1ff" : batTrend === "plugged_full" ? "#36cfc9" : undefined,
+                                          }}>
+                                            <span style={{ fontSize: 9, lineHeight: 1, marginRight: -1 }}>{batIcon}</span>
+                                            {batTag}
+                                          </span>
+                                        )}
                                       </Tag>
                                     );
                                     return (
                                       <Tooltip
                                         key={im.imu}
-                                        title={
-                                          c.online && !im.connected && !hasRssi
-                                            ? "点击诊断：实时扫蓝牙查是没电/没信号，还是未自动重连"
-                                            : "点击查看该项圈实时蓝牙诊断与近期日志"
-                                        }
+                                        title={renderImuTooltip(c, im, hasRssi)}
+                                        overlayStyle={{ maxWidth: 500 }} overlayInnerStyle={{ maxWidth: 500, padding: "10px 12px" }}
                                       >
                                         {tagNode}
                                       </Tooltip>
@@ -1422,6 +1875,7 @@ export default function Collectors() {
                           const renderDogRow = ({ dog, items, connCnt }: { dog: string; items: CollectorImu[]; connCnt: number }) => {
                             const allConn = c.online && connCnt === items.length && items.length > 0;
                             const someConn = c.online && connCnt > 0;
+                            const cageTag = items.map((x) => IMU_TO_CAGE[x.imu.toLowerCase()]).find(Boolean);
                             return (
                               <div
                                 key={dog}
@@ -1437,7 +1891,7 @@ export default function Collectors() {
                                         : "rgba(255,255,255,0.08)"
                                   }`,
                                   display: "grid",
-                                  gridTemplateColumns: "48px minmax(0, 1fr)",
+                                  gridTemplateColumns: cageTag ? "92px minmax(0, 1fr)" : "48px minmax(0, 1fr)",
                                   alignItems: "center",
                                   gap: 6,
                                 }}
@@ -1452,7 +1906,7 @@ export default function Collectors() {
                                     textOverflow: "ellipsis",
                                   }}
                                 >
-                                  {dog}
+                                  {cageTag ? `${cageTag} · ${dog}` : dog}
                                 </Text>
                                 <div
                                   style={{
@@ -1464,15 +1918,35 @@ export default function Collectors() {
                                   {items.map((im) => {
                                     const hasRssi = im.rssi != null && im.rssi > -120;
                                     const rb = hasRssi && im.rssi != null ? rssiBadge(im.rssi) : null;
+                                    const lowBat = im.battery_pct != null && im.battery_pct <= 20;
+                                    const batTrend = analyzeBatteryTrend(batHist[im.imu], im.battery_volts ?? null, im.battery_charging).state;
+                                    const batIcon = im.battery_pct != null
+                                      ? (lowBat ? "🪫" : batTrend === "charging" ? "⚡" : batTrend === "plugged_full" ? "🔌" : "🔋")
+                                      : "";
+                                    const batTag = im.battery_pct != null ? `${im.battery_pct}%` : "";
+                                    const otherConn = !im.connected ? findOtherConnected(c.collector_id, im.imu) : null;
                                     const clr = !c.online
                                       ? "default"
                                       : im.connected
-                                        ? im.hz >= 35
-                                          ? "green"
-                                          : "orange"
-                                        : rb
-                                          ? rb.color
-                                          : "default";
+                                        ? lowBat
+                                          ? "red"
+                                          : im.hz >= 35
+                                            ? "green"
+                                            : "orange"
+                                        : otherConn
+                                          ? "geekblue"
+                                          : rb
+                                            ? rb.color
+                                            : "default";
+                                    const statusText = !c.online
+                                      ? "离线"
+                                      : im.connected
+                                        ? `${im.hz.toFixed(0)}Hz`
+                                        : otherConn
+                                          ? (otherConn.isOutdoor ? "在户外" : "在室内")
+                                          : rb && im.rssi != null
+                                            ? `扫${Math.round(im.rssi)}`
+                                            : "无信号";
                                     const tagNode = (
                                       <Tag
                                         key={im.imu}
@@ -1480,33 +1954,40 @@ export default function Collectors() {
                                         onClick={() => void runImuDiagnose(c.collector_id, im.imu, im.dog_name)}
                                         style={{
                                           margin: 0,
+                                          padding: "0 6px",
                                           fontSize: 11,
-                                          padding: "0 3px",
+                                          lineHeight: "20px",
                                           width: "100%",
-                                          textAlign: "center",
+                                          display: "flex",
+                                          alignItems: "center",
+                                          justifyContent: "space-between",
+                                          gap: 4,
+                                          whiteSpace: "nowrap",
                                           cursor: "pointer",
-                                          overflow: "hidden",
-                                          textOverflow: "ellipsis",
                                         }}
                                       >
-                                        {im.imu}
-                                        {!c.online
-                                          ? " 离线"
-                                          : im.connected
-                                            ? ` ${im.hz.toFixed(0)}Hz`
-                                            : rb && im.rssi != null
-                                              ? ` 扫${Math.round(im.rssi)}`
-                                              : " 无信号"}
+                                        <span>{im.imu} {statusText}</span>
+                                        {batTag && (
+                                          <span style={{
+                                            display: "inline-flex",
+                                            alignItems: "center",
+                                            gap: 0,
+                                            fontSize: 10,
+                                            fontWeight: lowBat ? 700 : 500,
+                                            opacity: lowBat ? 1 : 0.9,
+                                            color: lowBat ? "#ff4d4f" : batTrend === "charging" ? "#69b1ff" : batTrend === "plugged_full" ? "#36cfc9" : undefined,
+                                          }}>
+                                            <span style={{ fontSize: 9, lineHeight: 1, marginRight: -1 }}>{batIcon}</span>
+                                            {batTag}
+                                          </span>
+                                        )}
                                       </Tag>
                                     );
                                     return (
                                       <Tooltip
                                         key={im.imu}
-                                        title={
-                                          c.online && !im.connected && !hasRssi
-                                            ? "点击诊断：实时扫蓝牙查是没电/没信号，还是未自动重连"
-                                            : "点击查看该项圈实时蓝牙诊断与近期日志"
-                                        }
+                                        title={renderImuTooltip(c, im, hasRssi)}
+                                        overlayStyle={{ maxWidth: 500 }} overlayInnerStyle={{ maxWidth: 500, padding: "10px 12px" }}
                                       >
                                         {tagNode}
                                       </Tooltip>
@@ -2282,6 +2763,17 @@ export default function Collectors() {
           </Space>
         }
       >
+        {diagTarget && (() => {
+          const hist = batHist[diagTarget.imu.toLowerCase()] || batHist[diagTarget.imu];
+          const curCol = collectors.find((x) => x.collector_id === diagTarget.cid);
+          const curRec = (curCol?.imus || []).find((x) => x.imu.toLowerCase() === diagTarget.imu.toLowerCase());
+          const vNow = curRec?.battery_volts ?? hist?.last_v ?? null;
+          return hist && hist.pts.length >= 2 ? (
+            <div style={{ marginBottom: 12 }}>
+              {renderBatteryChart(hist, vNow, { W: 600, H: 155, autoScale: batAutoScale, fullWidth: true, showToggle: true })}
+            </div>
+          ) : null;
+        })()}
         {diagLoading ? (
           <div style={{ textAlign: "center", padding: "36px 0" }}>
             <Spin size="large" />

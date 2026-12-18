@@ -247,9 +247,19 @@ def _arbitrate(state: dict[str, Any], now: float) -> None:
                 owners[imu]["reason"] = "屋里信号稳定" if own_r["hz"] >= LOW_HZ_THRESHOLD else "屋里静止/充电中"
                 continue
 
-            # Rule B: Cooldown lock active and still connected -> don't ping-pong
-            if now < locked_until and own_r["connected"]:
-                continue
+            # Rule B: Cooldown lock active -> don't ping-pong!
+            # 刚切给新采集机时，给它至少 20 秒完成 BLE 握手建连，避免两台电脑 0.5 秒一次互相抢走导致永远连不上
+            if now < locked_until:
+                if own_r["connected"]:
+                    continue
+                if (now - float(cur.get("updated_at") or 0.0)) < min(20.0, cooldown_s):
+                    # 除非另一台已经连上且帧率正常，否则等当前归属方完成建连
+                    already_healthy = any(
+                        cid != cur_owner and r["connected"] and r["hz"] >= low_hz_thr
+                        for cid, r in reps.items()
+                    )
+                    if not already_healthy:
+                        continue
 
             # Rule C: Current owner connected & healthy (outdoor)
             if own_r["role"] == "outdoor" and own_r["connected"] and own_r["hz"] >= low_hz_thr:
@@ -290,11 +300,16 @@ def _arbitrate(state: dict[str, Any], now: float) -> None:
             low_dur = (now - low_hz_since[f"{cur_owner}::{imu}"]) if f"{cur_owner}::{imu}" in low_hz_since else 0.0
             is_degraded = (not own_r["connected"]) or (low_dur >= low_hz_hold)
             if is_degraded:
+                own_rv = _rssi_val(own_r)
                 challengers = []
                 for cid, r in reps.items():
                     if cid == cur_owner:
                         continue
                     rv = _rssi_val(r)
+                    # 两边都没连上时，挑战者信号必须明显优于当前归属（至少强 6dBm，或者当前归属已扫不到信号）才切，防止弱信号反向抢走
+                    if not own_r["connected"] and not r["connected"]:
+                        if own_rv > -110.0 and rv < own_rv + 6.0:
+                            continue
                     # Outdoor challenger needs strong RSSI (>= outdoor_min_rssi) or already connected cleanly
                     if r["role"] == "outdoor":
                         if (r["connected"] and r["hz"] >= low_hz_thr) or rv >= outdoor_min_rssi:
@@ -504,24 +519,67 @@ def request_sync_action(
     return payload
 
 
-def _read_restart_state(cid: str, now: float) -> dict[str, Any] | None:
+RESTART_PICKUP_TIMEOUT_S = 20.0   # 执行器多久没取走指令算异常
+RESTART_HB_WAIT_S = 90.0          # 重启执行完后最多等多久心跳
+TUNNEL_STATUS_FILE = HUB_DIR / "tunnel_status.json"
+
+
+def _read_restart_state(cid: str, now: float, last_seen: float = 0.0) -> dict[str, Any] | None:
+    """读最近一次启动/关闭指令，并结合心跳推导出用户能看懂的结果。
+
+    status: pending / running / waiting(已执行等心跳) / done / error / no_heartbeat(已执行但没心跳)
+    """
     p = RESTART_REQ_DIR / f"{cid}.json"
     if not p.exists():
         return None
     try:
         d = json.loads(p.read_text(encoding="utf-8"))
-        ts = float(d.get("finished_at") or d.get("started_at") or d.get("requested_at") or 0.0)
-        if now - ts > 120.0:
-            return None
-        return {
-            "status": d.get("status", ""),
-            "action": d.get("action", "restart"),
-            "message": d.get("message", ""),
-            "requested_at": d.get("requested_at"),
-            "finished_at": d.get("finished_at"),
-        }
     except Exception:
         return None
+    status = str(d.get("status") or "")
+    act = str(d.get("action") or "restart")
+    msg = str(d.get("message") or "")
+    req = float(d.get("requested_at") or 0.0)
+    fin = float(d.get("finished_at") or 0.0)
+    ts = fin or float(d.get("started_at") or 0.0) or req
+    keep_s = 120.0
+    if status == "pending" and now - req > RESTART_PICKUP_TIMEOUT_S:
+        status = "error"
+        msg = "指令 20 秒内没有被执行：服务器上的重启执行器可能没在运行，请联系管理员（不要重复点）"
+        keep_s = 600.0
+    elif status == "done" and act == "restart" and fin:
+        if last_seen > fin:
+            msg = "已重新启动，心跳已恢复"
+            keep_s = RESTART_HB_WAIT_S + 30.0
+        elif now - fin <= RESTART_HB_WAIT_S:
+            status = "waiting"
+            msg = f"指令已执行，等待电脑上报心跳（最多 {int(RESTART_HB_WAIT_S)} 秒）..."
+        else:
+            status = "no_heartbeat"
+            msg = (
+                "指令已执行，但电脑一直没上报心跳：录制程序可能没起来（常见是摄像头/蓝牙/USB 掉了）。"
+                "重复点也没用，请到现场看一下那台电脑屏幕，必要时重启电脑"
+            )
+            keep_s = 900.0
+    elif status == "error":
+        keep_s = 600.0
+    if now - ts > keep_s:
+        return None
+    return {
+        "status": status,
+        "action": act,
+        "message": msg,
+        "requested_at": d.get("requested_at"),
+        "finished_at": d.get("finished_at"),
+    }
+
+
+def _read_tunnel_status() -> dict[str, Any]:
+    try:
+        d = json.loads(TUNNEL_STATUS_FILE.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
 
 
 def request_collector_restart(collector_id: str, requested_by: str = "", action: str = "restart") -> dict[str, Any]:
@@ -534,6 +592,21 @@ def request_collector_restart(collector_id: str, requested_by: str = "", action:
     now = time.time()
     RESTART_REQ_DIR.mkdir(parents=True, exist_ok=True)
     req_path = RESTART_REQ_DIR / f"{cid}.json"
+    # 上一个指令还在执行/等心跳时不再重复下发，避免反复点把执行中的指令覆盖掉
+    try:
+        prev = json.loads(req_path.read_text(encoding="utf-8")) if req_path.exists() else {}
+    except Exception:
+        prev = {}
+    prev_status = str(prev.get("status") or "")
+    prev_req = float(prev.get("requested_at") or 0.0)
+    prev_fin = float(prev.get("finished_at") or 0.0)
+    if prev_status in ("pending", "running") and now - prev_req < 90.0:
+        raise ValueError("上一个指令还在执行中，请看卡片上的进度，不用重复点")
+    if (
+        prev_status == "done" and act == "restart" and prev.get("action", "restart") == "restart"
+        and prev_fin and now - prev_fin < RESTART_HB_WAIT_S
+    ):
+        raise ValueError("刚执行过启动，正在等电脑上报心跳，请稍等 1~2 分钟再看")
     payload = {
         "collector_id": cid,
         "action": act,
@@ -561,14 +634,20 @@ def get_hub_status() -> dict[str, Any]:
     now = time.time()
     with _locked_state() as state:
         _arbitrate(state, now)
+        tunnels = _read_tunnel_status()
         collectors_out = []
         for cid, c in sorted(state["collectors"].items()):
-            age = round(max(0.0, now - float(c.get("last_seen") or 0.0)), 1)
+            last_seen = float(c.get("last_seen") or 0.0)
+            age = round(max(0.0, now - last_seen), 1)
+            tn = tunnels.get(cid) if isinstance(tunnels.get(cid), dict) else None
+            if tn and now - float(tn.get("checked_at") or 0.0) > 300.0:
+                tn = None  # 巡检太久没更新就不显示，避免误导
             collectors_out.append({
                 **c,
                 "online": age <= COLLECTOR_TTL_S,
                 "age_sec": age,
-                "restart_state": _read_restart_state(cid, now),
+                "restart_state": _read_restart_state(cid, now, last_seen),
+                "tunnel": tn,
             })
         return {
             "server_ts": round(now, 1),
