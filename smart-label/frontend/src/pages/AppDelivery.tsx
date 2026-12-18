@@ -1,9 +1,45 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Alert, Badge, Button, Card, Checkbox, Col, Collapse, Empty, Modal, Progress, Row, Segmented, Select, Space, Spin, Statistic, Switch, Table, Tag, Tooltip, Typography, message, theme,
 } from "antd";
 import { CalendarOutlined, CheckCircleFilled, CloudDownloadOutlined, CopyOutlined, PlayCircleOutlined, ReloadOutlined, StepBackwardOutlined, StepForwardOutlined, ThunderboltOutlined, VideoCameraOutlined } from "@ant-design/icons";
 import request, { errMsg } from "@/utils/request";
+import DeliveryImuWave, { ImuTag, loadImuWindow } from "@/components/DeliveryImuWave";
+
+interface LocateCam {
+  video_url: string; filename: string; camera: string; label?: string; imu: string;
+  offset_s: number; event_offset_s: number; end_offset_s: number; clip_base_s?: number;
+}
+interface LocateInfo extends LocateCam {
+  cameras?: LocateCam[];
+}
+
+// 睡眠：附加在静止/休息上的标志。筛选用一个不会跟 0x09 类别冲突的值
+const SLEEP_FILTER = 99;
+// 单项圈视图里「无数据」行用的类别号（只在页面上，不是 0x09 类别）
+const NODATA_CLS = -1;
+// 「无数据」筛选项的值（-1 已经是「全部」）和时间轴上的颜色
+const NODATA_FILTER = 98;
+// 项圈视图里的「对比」选项值（"" = 融合，"IMUn" = 只看某个项圈）
+const CMP_VIEW = "__cmp";
+const NODATA_COLOR = "#1f1f1f";
+const SLEEP_COLOR = "#9254de";
+function SleepTag({ text }: { text: string }) {
+  return (
+    <span
+      style={{
+        display: "inline-block", padding: "0 8px", marginLeft: 4, lineHeight: "20px", fontSize: 12, fontWeight: 700,
+        color: "#fff", background: SLEEP_COLOR, border: "2px solid #d3adf7", borderRadius: 4, whiteSpace: "nowrap",
+        verticalAlign: "middle",
+      }}
+    >
+      {text}
+    </span>
+  );
+}
+const LOOP_KEY = "smart-label:app-delivery-loop-seg";
+const RATE_KEY = "smart-label:app-delivery-play-rate";
 
 const { Title, Text } = Typography;
 
@@ -49,6 +85,8 @@ interface DeliveryEvent {
   flags: number;
   interpolated: boolean;
   source_imu: string;
+  /** 静止/休息里判成睡眠（连续 ≥3 min、只剩呼吸起伏且头不动）；附加标志，不是 0x09 类别 */
+  sleep?: boolean;
 }
 
 interface DogDelivery {
@@ -69,8 +107,11 @@ interface DogDelivery {
     active_s: number;
     rest_s: number;
     unworn_s: number;
+    sleep_s?: number;
   };
   events: DeliveryEvent[];
+  /** 两个项圈的狗：每个项圈单独一份（不融合、断档不补），页面查问题用，不导出 */
+  per_imu?: Record<string, Pick<DogDelivery, "coverage" | "summary" | "events">>;
 }
 
 interface DeliveryPayload {
@@ -173,19 +214,108 @@ function SitePill({ site }: { site?: string }) {
   );
 }
 
-function Timeline24h({ dateStr, events, onPick }: { dateStr: string; events: DeliveryEvent[]; onPick?: (ev: DeliveryEvent) => void }) {
+/** 当天 [lo, hi) 里没有任何片段覆盖的时间段 → 「无数据」伪片段（只在页面上用，不是 0x09 类别） */
+const gapEvents = (events: DeliveryEvent[], lo: number, hi: number, imu: string): DeliveryEvent[] => {
+  const out: DeliveryEvent[] = [];
+  const sorted = [...events].sort((a, b) => a.start_ts - b.start_ts);
+  let cur = lo;
+  const push = (a: number, b: number) => {
+    if (b - a >= 1) out.push({
+      seq: -(out.length + 1), start_ts: Math.round(a), start_time: new Date(a * 1000 + 8 * 3600e3).toISOString().slice(0, 19),
+      duration_s: Math.round(b - a), class_id: NODATA_CLS, class_name: "无数据", confidence: 0, flags: 0,
+      interpolated: false, source_imu: imu,
+    });
+  };
+  for (const ev of sorted) {
+    if (ev.start_ts + ev.duration_s <= lo) continue;
+    if (ev.start_ts >= hi) break;
+    push(cur, Math.min(ev.start_ts, hi));
+    cur = Math.max(cur, ev.start_ts + ev.duration_s);
+  }
+  push(cur, hi);
+  return out;
+};
+
+const hms = (ts: number) => new Date(ts * 1000 + 8 * 3600e3).toISOString().slice(11, 19);
+
+function Timeline24h({
+  dateStr, events, onPick, label, activeKey, filterSpec,
+}: {
+  dateStr: string;
+  events: DeliveryEvent[];
+  onPick?: (ev: DeliveryEvent) => void;
+  label?: ReactNode;
+  activeKey?: string;
+  filterSpec?: { cls: number; minDur: number; hFrom: number; hTo: number };
+}) {
   const { token } = theme.useToken();
   const dayStart = useMemo(() => new Date(`${dateStr}T00:00:00+08:00`).getTime() / 1000, [dateStr]);
+  const gaps = useMemo(() => gapEvents(events, dayStart, dayStart + 86400, ""), [events, dayStart]);
+  const hasFilter = !!filterSpec && (filterSpec.cls !== -1 || filterSpec.minDur > 0 || filterSpec.hFrom !== 0 || filterSpec.hTo !== 24);
+  const matchFilter = (ev: DeliveryEvent) => {
+    if (!filterSpec) return true;
+    const { cls, minDur, hFrom, hTo } = filterSpec;
+    if (ev.duration_s < minDur) return false;
+    if (hFrom !== 0 || hTo !== 24) {
+      if (!(ev.start_ts < dayStart + hTo * 3600 && ev.start_ts + ev.duration_s > dayStart + hFrom * 3600)) return false;
+    }
+    if (cls === -1) return true;
+    if (cls === NODATA_FILTER) return ev.class_id === NODATA_CLS;
+    if (cls === SLEEP_FILTER) return !!ev.sleep;
+    return ev.class_id === cls;
+  };
   return (
-    <div>
-      <div style={{ position: "relative", height: 26, background: token.colorFillQuaternary, borderRadius: 4, overflow: "hidden" }}>
+    <div style={label ? { display: "flex", alignItems: "flex-start", gap: 8 } : undefined}>
+      {label && <div style={{ width: 150, flex: "none", paddingTop: 4, fontSize: 12 }}>{label}</div>}
+      <div style={label ? { flex: 1, minWidth: 0 } : undefined}>
+      <div style={{ position: "relative", height: 26, marginTop: 8, background: token.colorFillQuaternary, borderRadius: 4, overflow: "visible" }}>
+        {/* 没有任何片段的时间段（项圈没采到数据）：深色底 + 鼠标提示 */}
+        {gaps.map((g) => {
+          const isAct = activeKey === `${g.seq}:${g.start_ts}`;
+          const isHit = hasFilter && matchFilter(g);
+          const isDim = hasFilter && !isHit;
+          return (
+            <Tooltip key={`gap${g.start_ts}`} title={`无数据 · ${hms(g.start_ts)}–${hms(g.start_ts + g.duration_s)}（${fmtDur(g.duration_s)}）：这段时间没有采到项圈数据（点击定位到下方列表）`}>
+              <div
+                onClick={() => onPick?.(g)}
+                style={{
+                  position: "absolute",
+                  top: isAct ? -9 : (isHit ? -7 : (isDim ? 4 : 0)),
+                  bottom: isAct ? -1 : 0,
+                  left: `${((g.start_ts - dayStart) / 86400) * 100}%`,
+                  width: `${Math.max(isHit ? 0.35 : 0.18, (g.duration_s / 86400) * 100)}%`,
+                  minWidth: (isHit || isAct) ? 3 : undefined,
+                  borderRadius: (isHit || isAct) ? "3px 3px 0 0" : undefined,
+                  cursor: onPick ? "pointer" : undefined,
+                  background: isHit ? "#666" : NODATA_COLOR,
+                  backgroundImage: isHit
+                    ? "repeating-linear-gradient(135deg, rgba(255,255,255,.32) 0 4px, transparent 4px 8px)"
+                    : "repeating-linear-gradient(135deg, rgba(255,255,255,.06) 0 4px, transparent 4px 8px)",
+                  opacity: isAct ? 1 : (isDim ? 0.18 : 1),
+                  borderTop: isHit && !isAct ? "2px solid #f0f0f0" : undefined,
+                  outline: isAct ? "2px solid #faad14" : (isHit ? "1px solid #d9d9d9" : undefined),
+                  boxShadow: isAct ? "0 0 8px rgba(250, 173, 20, 0.9)" : undefined,
+                  zIndex: isAct ? 6 : (isHit ? 3 : undefined),
+                  transition: "top 0.16s ease, opacity 0.16s ease",
+                }}
+              />
+            </Tooltip>
+          );
+        })}
         {events.map((ev) => {
+          const isAct = activeKey === `${ev.seq}:${ev.start_ts}`;
+          const isHit = hasFilter && matchFilter(ev);
+          const isDim = hasFilter && !isHit;
           const left = Math.max(0, ((ev.start_ts - dayStart) / 86400) * 100);
-          const width = Math.min(100 - left, Math.max(0.18, (ev.duration_s / 86400) * 100));
+          const minW = isHit ? 0.32 : 0.18;
+          const width = Math.min(100 - left, Math.max(minW, (ev.duration_s / 86400) * 100));
+          const bgColor = (filterSpec?.cls === SLEEP_FILTER && isHit)
+            ? SLEEP_COLOR
+            : (CLS_COLORS[ev.class_id] ?? "#dd8452");
           return (
             <Tooltip
               key={ev.seq}
-              title={`#${ev.seq} ${ev.class_name} ${ev.confidence}% · ${ev.start_time.slice(11, 19)} (${ev.duration_s}s)${ev.interpolated ? " [断档桥接]" : ""}`}
+              title={`#${ev.seq} ${ev.class_name}${ev.sleep ? " · 睡眠" : ""} ${ev.confidence}% · ${ev.start_time.slice(11, 19)} (${ev.duration_s}s)${ev.interpolated ? " [断档桥接]" : ""} · 点击定位到下方列表`}
             >
               <div
                 onClick={() => onPick?.(ev)}
@@ -193,12 +323,21 @@ function Timeline24h({ dateStr, events, onPick }: { dateStr: string; events: Del
                   position: "absolute",
                   left: `${left}%`,
                   width: `${width}%`,
-                  top: 2,
-                  bottom: 2,
+                  minWidth: (isHit || isAct) ? 3 : undefined,
+                  top: isAct ? -9 : (isHit ? -7 : (isDim ? 4 : 2)),
+                  bottom: isAct ? -1 : (isHit ? 0 : 2),
+                  borderRadius: (isHit || isAct) ? "3px 3px 0 0" : undefined,
                   cursor: onPick ? "pointer" : undefined,
-                  background: CLS_COLORS[ev.class_id] ?? "#dd8452",
-                  opacity: ev.interpolated ? 0.45 : 0.9,
-                  borderRight: ev.class_id === 3 ? "1px solid #fff" : undefined,
+                  background: bgColor,
+                  opacity: isAct ? 1 : (isDim ? 0.13 : (isHit ? 1 : (ev.interpolated ? 0.45 : 0.9))),
+                  borderTop: isHit && !isAct ? "2px solid rgba(255,255,255,0.88)" : undefined,
+                  borderRight: ev.class_id === 3 && !isDim && !isHit ? "1px solid #fff" : undefined,
+                  outline: isAct ? "2px solid #faad14" : undefined,
+                  boxShadow: isAct
+                    ? "0 0 8px rgba(250, 173, 20, 0.9)"
+                    : (isHit ? "0 -2px 6px rgba(255, 255, 255, 0.25)" : undefined),
+                  zIndex: isAct ? 6 : (isHit ? 3 : undefined),
+                  transition: "top 0.16s ease, opacity 0.16s ease",
                 }}
               />
             </Tooltip>
@@ -208,25 +347,84 @@ function Timeline24h({ dateStr, events, onPick }: { dateStr: string; events: Del
       <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: token.colorTextTertiary, marginTop: 2 }}>
         <span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span>
       </div>
+      </div>
     </div>
   );
 }
 
 export default function AppDelivery() {
   const { token } = theme.useToken();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [days, setDays] = useState<DayOption[]>([]);
   const [loadingDays, setLoadingDays] = useState(false);
-  const [siteFilter, setSiteFilter] = useState<string>("__all");
-  const [selectedDate, setSelectedDate] = useState<string>("");
+  const [siteFilter, setSiteFilter] = useState<string>(() => searchParams.get("site") || "__all");
+  const [selectedDate, setSelectedDate] = useState<string>(() => searchParams.get("date") || "");
   const [selectedDogs, setSelectedDogs] = useState<string[]>([]); // `${site}::${dog_name}`
-  const [gapMode, setGapMode] = useState<"strict" | "bridge_short" | "smooth_demo">("bridge_short");
-  const [edgeModel, setEdgeModel] = useState<string>("v11_micro_kd61_b045");
+  const [gapMode, setGapMode] = useState<"strict" | "bridge_short" | "smooth_demo">(() => {
+    const g = searchParams.get("gap");
+    return g === "strict" || g === "smooth_demo" ? g : "bridge_short";
+  });
+  const [edgeModel, setEdgeModel] = useState<string>(() => searchParams.get("model") || "v11_micro_kd61_b045");
+  const PROD_MODEL = "v11_micro_kd61_b045";
+  const isTestModel = edgeModel !== PROD_MODEL;
+  const [cmpOpen, setCmpOpen] = useState<Record<string, boolean>>({});
+  const [cmpLoading, setCmpLoading] = useState<Record<string, boolean>>({});
+  const [cmpProdDog, setCmpProdDog] = useState<Record<string, DogDelivery | null>>({});
+  const [cmpTab, setCmpTab] = useState<Record<string, "dropped" | "added" | "matched">>({});
+
+  const loadProdForCompare = async (dKey: string, dog: DogDelivery) => {
+    if (!data?.date) return;
+    if (cmpOpen[dKey] && cmpProdDog[dKey]) {
+      setCmpOpen((o) => ({ ...o, [dKey]: false }));
+      return;
+    }
+    setCmpOpen((o) => ({ ...o, [dKey]: true }));
+    if (cmpProdDog[dKey]) return;
+    setCmpLoading((o) => ({ ...o, [dKey]: true }));
+    try {
+      const resp = await generateDelivery({
+        date: data.date,
+        site: dog.site || data.site,
+        dog_names: [dog.dog_name],
+        model: PROD_MODEL,
+        gap_mode: gapMode,
+        slice_checkpoints: sliceCkpt,
+        force: false,
+      });
+      const found = (resp.dogs || []).find((x) => x.dog_name === dog.dog_name) || null;
+      setCmpProdDog((o) => ({ ...o, [dKey]: found }));
+    } catch (e: unknown) {
+      message.error(`拉取正式版对照失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setCmpLoading((o) => ({ ...o, [dKey]: false }));
+    }
+  };
   const [sliceCkpt, setSliceCkpt] = useState(true);
   const [busy, setBusy] = useState(false);
   const [data, setData] = useState<DeliveryPayload | null>(null);
   const [clsFilter, setClsFilter] = useState<Record<string, number>>({});
-  const [activeDog, setActiveDog] = useState<string>(""); // `${site}::${dog_name}`
+  const [activeDog, setActiveDog] = useState<string>(() => searchParams.get("dog") || ""); // `${site}::${dog_name}`
+  useEffect(() => {
+    const next = new URLSearchParams();
+    if (selectedDate) next.set("date", selectedDate);
+    if (siteFilter && siteFilter !== "__all") next.set("site", siteFilter);
+    if (activeDog) next.set("dog", activeDog);
+    if (edgeModel && edgeModel !== "v11_micro_kd61_b045") next.set("model", edgeModel);
+    if (gapMode !== "bridge_short") next.set("gap", gapMode);
+    if (next.toString() !== searchParams.toString()) {
+      setSearchParams(next, { replace: true });
+    }
+  }, [selectedDate, siteFilter, activeDog, edgeModel, gapMode, searchParams, setSearchParams]);
   const [minDurFilter, setMinDurFilter] = useState<Record<string, number>>({});
+  // 按时段筛选（小时，[起, 止)），默认整天；跟片段有重叠就显示
+  const [hourRange, setHourRange] = useState<Record<string, [number, number]>>({});
+  // 每只狗看融合还是只看某个项圈（"" = 融合）
+  const [imuViewMap, setImuViewMap] = useState<Record<string, string>>({});
+  // 表格分页受控 & 时间轴点击定位高亮（不直接弹播放）
+  const [tablePageMap, setTablePageMap] = useState<Record<string, number>>({});
+  const [tablePageSize, setTablePageSize] = useState<number>(12);
+  const [highlightKeyMap, setHighlightKeyMap] = useState<Record<string, string>>({});
+  const tableWrapRef = useRef<HTMLDivElement | null>(null);
 
   // 热力日历视图模式：按月 | 全部
   const [calMode, setCalMode] = useState<"month" | "all">("month");
@@ -248,12 +446,42 @@ export default function AppDelivery() {
     idx: number;
     activeCam: string;
     info: {
-      video_url: string; filename: string; camera: string; label?: string; imu: string; offset_s: number; event_offset_s: number; end_offset_s: number;
-      cameras?: Array<{ video_url: string; filename: string; camera: string; label?: string; imu: string; offset_s: number; event_offset_s: number; end_offset_s: number }>;
+      video_url: string; filename: string; camera: string; label?: string; imu: string; offset_s: number; event_offset_s: number; end_offset_s: number; clip_base_s?: number;
+      cameras?: Array<{ video_url: string; filename: string; camera: string; label?: string; imu: string; offset_s: number; event_offset_s: number; end_offset_s: number; clip_base_s?: number }>;
     } | null;
     err: string | null;
   }>({ open: false, loading: false, dog: null, ev: null, list: [], idx: -1, activeCam: "", info: null, err: null });
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  // 看视频默认循环本段（事件前后各 3s），关掉的话记住
+  const [loopSeg, setLoopSeg] = useState(() => localStorage.getItem(LOOP_KEY) !== "0");
+  // 倍速：长片段（几分钟的活动 / 半小时的休息）1 倍速看太慢。记住上次选的，切上一条/下一条不用重选
+  const [playRate, setPlayRate] = useState<number>(() => {
+    const v = Number(localStorage.getItem(RATE_KEY));
+    return [0.5, 1, 2, 4, 8, 16].includes(v) ? v : 1;
+  });
+  useEffect(() => {
+    if (videoRef.current) videoRef.current.playbackRate = playRate;
+  }, [playRate]);
+  // 循环本段：逐帧检查（timeupdate 只有 ~4 次/秒，16× 时会冲出去好几秒），
+  // 到事件结束就跳回事件开始；拖到事件外面也拉回来
+  const segRef = useRef<{ s: number; e: number } | null>(null);
+  useEffect(() => {
+    if (!loopSeg || !vidModal.open) return;
+    let raf = 0;
+    const tick = () => {
+      const v = videoRef.current, g = segRef.current;
+      if (v && g && g.e > g.s && !v.seeking && v.readyState >= 1) {
+        const end = Number.isFinite(v.duration) ? Math.min(g.e, v.duration) : g.e;
+        if (v.currentTime >= end || v.currentTime < g.s - 0.05) {
+          v.currentTime = g.s;
+          if (v.paused && v.currentTime >= end) void v.play().catch(() => {});
+        }
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [loopSeg, vidModal.open]);
 
   const buildMergedDays = (rawDays: DayOption[], sf: string): MergedDayCard[] => {
     if (sf !== "__all") {
@@ -318,25 +546,101 @@ export default function AppDelivery() {
     [visibleDays, selectedDate],
   );
 
+  // 统计当前场地与模型下，所有尚未推理完成（含新增日期与部分已推理日期）的待补增数据
+  const pendingSummary = useMemo(() => {
+    const pending = visibleDays
+      .filter((d) => d.dogs.length > 0 && d.cached_dogs < d.dogs.length)
+      .sort((a, b) => a.date.localeCompare(b.date));
+    const dogDays = pending.reduce((s, d) => s + (d.dogs.length - d.cached_dogs), 0);
+    const partialCount = pending.filter((d) => d.cached_dogs > 0).length;
+    const freshCount = pending.length - partialCount;
+    const minDate = pending[0]?.date ?? "";
+    const maxDate = pending[pending.length - 1]?.date ?? "";
+    const label =
+      pending.length === 0
+        ? ""
+        : pending.length <= 5
+          ? pending.map((d) => d.date).join("、")
+          : `${minDate} ～ ${maxDate}`;
+    return { days: pending, dogDays, partialCount, freshCount, minDate, maxDate, label };
+  }, [visibleDays]);
+
+  const [backfillModalOpen, setBackfillModalOpen] = useState(false);
+  const [pickedDates, setPickedDates] = useState<string[]>([]);
+
+  // 定位结果缓存 + 预取：看一条视频时，后台把下一条的定位、视频小片段（~1MB）、波形都先拿好，
+  // 点「下一条」/下一行看视频就不用再等（第一次播放慢主要是网速 + NAS 冷读）
+  const locCacheRef = useRef(new Map<string, { at: number; pr: Promise<LocateInfo> }>());
+  const blobUrlRef = useRef(new Map<string, string>());
+  const locateEv = (dog: DogDelivery, ev: DeliveryEvent): Promise<LocateInfo> => {
+    const date = data?.date ?? "";
+    const site = dog.site || data?.site || "";
+    const key = `${date}|${site}|${dog.dog_name}|${ev.start_ts}|${ev.duration_s}|${ev.source_imu || ""}`;
+    const hit = locCacheRef.current.get(key);
+    // 视频链接签名 30 分钟过期，缓存只用 20 分钟内的
+    let pr = hit && Date.now() - hit.at < 20 * 60 * 1000 ? hit.pr : undefined;
+    if (!pr) {
+      pr = request.get<never, LocateInfo>("/app-delivery/video-locate", {
+        params: {
+          date,
+          site,
+          start_ts: ev.start_ts,
+          duration_s: ev.duration_s,
+          imu: ev.source_imu || "",
+          fallback_imus: dog.source_imus.join(","),
+        },
+        silent: true,
+      } as never);
+      pr.catch(() => locCacheRef.current.delete(key));
+      locCacheRef.current.delete(key);
+      locCacheRef.current.set(key, { at: Date.now(), pr });
+      // 链接 30 分钟过期，缓存不留太多
+      while (locCacheRef.current.size > 30) locCacheRef.current.delete(locCacheRef.current.keys().next().value as string);
+    }
+    return pr;
+  };
+  const prefetchEv = (dog: DogDelivery, ev: DeliveryEvent | undefined) => {
+    if (!ev || !data) return;
+    locateEv(dog, ev)
+      .then((info) => {
+        const u = info.video_url;
+        if (u.includes("/video-clip") && !blobUrlRef.current.has(u)) {
+          blobUrlRef.current.set(u, "");
+          fetch(u)
+            .then((r) => (r.ok ? r.blob() : Promise.reject(new Error(String(r.status)))))
+            .then((b) => {
+              blobUrlRef.current.set(u, URL.createObjectURL(b));
+              // 最多留 8 段在内存里
+              const keys = [...blobUrlRef.current.keys()];
+              for (const k of keys.slice(0, Math.max(0, keys.length - 8))) {
+                const old = blobUrlRef.current.get(k);
+                if (old) URL.revokeObjectURL(old);
+                blobUrlRef.current.delete(k);
+              }
+            })
+            .catch(() => blobUrlRef.current.delete(u));
+        }
+        void loadImuWindow({
+          date: data.date,
+          site: dog.site || data.site,
+          imu: ev.source_imu || info.imu,
+          start_ts: ev.start_ts,
+          end_ts: Math.min(ev.start_ts + ev.duration_s, ev.start_ts + 900),
+        }).catch(() => {});
+      })
+      .catch(() => {});
+  };
+
   const openVideoFor = async (dog: DogDelivery, ev: DeliveryEvent, filteredList: DeliveryEvent[]) => {
     if (!data) return;
     const idx = filteredList.findIndex((x) => x.seq === ev.seq);
     const sameDogOpen = vidModal.open && vidModal.dog?.dog_name === dog.dog_name && (vidModal.dog?.site || "") === (dog.site || "");
     setVidModal((old) => ({ open: true, loading: true, dog, ev, list: filteredList, idx, activeCam: sameDogOpen ? old.activeCam : "", info: null, err: null }));
     try {
-      const info = await request.get<never, {
-        video_url: string; filename: string; camera: string; label?: string; imu: string; offset_s: number; event_offset_s: number; end_offset_s: number;
-        cameras?: Array<{ video_url: string; filename: string; camera: string; label?: string; imu: string; offset_s: number; event_offset_s: number; end_offset_s: number }>;
-      }>("/app-delivery/video-locate", {
-        params: {
-          date: data.date,
-          site: dog.site || data.site,
-          start_ts: ev.start_ts,
-          duration_s: ev.duration_s,
-          imu: ev.source_imu || "",
-          fallback_imus: dog.source_imus.join(","),
-        },
-      });
+      const info = await locateEv(dog, ev);
+      // 这条拿到后，预取下一条（和上一条）
+      prefetchEv(dog, filteredList[idx + 1]);
+      prefetchEv(dog, filteredList[idx - 1]);
       setVidModal((old) => {
         const keepCam = sameDogOpen && old.activeCam && info.cameras?.some((c) => c.camera === old.activeCam) ? old.activeCam : info.camera;
         return { ...old, loading: false, activeCam: keepCam, info, err: null };
@@ -492,19 +796,25 @@ export default function AppDelivery() {
     return () => window.clearInterval(t);
   }, [batchStatus?.running]);
 
-  const startBatchGenerate = async () => {
-    if (!batchStart || !batchEnd) {
+  const startBatchGenerate = async (overrideStart?: string, overrideEnd?: string, overrideDates?: string[]) => {
+    const cleanDates = overrideDates && overrideDates.length > 0 ? [...overrideDates].sort() : undefined;
+    const sDate = cleanDates ? cleanDates[0] : (overrideStart ?? batchStart);
+    const eDate = cleanDates ? cleanDates[cleanDates.length - 1] : (overrideEnd ?? batchEnd);
+    if (!sDate || !eDate) {
       message.warning("请先选择开始日期和结束日期");
       return;
     }
-    if (batchStart > batchEnd) {
+    if (sDate > eDate) {
       message.warning("开始日期不能晚于结束日期");
       return;
     }
+    if (cleanDates || overrideStart) setBatchStart(sDate);
+    if (cleanDates || overrideEnd) setBatchEnd(eDate);
     try {
       const res = await request.post<never, BatchStatus>("/app-delivery/batch-generate", {
-        start_date: batchStart,
-        end_date: batchEnd,
+        start_date: sDate,
+        end_date: eDate,
+        dates: cleanDates,
         site: siteFilter,
         model: edgeModel,
         gap_mode: gapMode,
@@ -513,7 +823,8 @@ export default function AppDelivery() {
       });
       prevBatchRunningRef.current = true;
       setBatchStatus(res);
-      message.info(`已启动后台批量端侧推理（${batchStart} 到 ${batchEnd}），已缓存的狗会自动跳过`);
+      const desc = cleanDates ? `已选 ${cleanDates.length} 天（${sDate} ～ ${eDate}）` : `${sDate} 到 ${eDate}`;
+      message.info(`已启动后台批量端侧推理（${desc}），已缓存的狗会自动跳过`);
     } catch (e) {
       message.error(`启动批量推理失败：${errMsg(e)}`);
     }
@@ -691,6 +1002,48 @@ export default function AppDelivery() {
     );
   }, [data]);
 
+  const pendingByMonth = useMemo(() => {
+    const mp = new Map<string, typeof pendingSummary.days>();
+    for (const d of pendingSummary.days) {
+      const ym = d.date.slice(0, 7);
+      const arr = mp.get(ym) ?? [];
+      arr.push(d);
+      mp.set(ym, arr);
+    }
+    return Array.from(mp.entries())
+      .sort((a, b) => b[0].localeCompare(a[0]))
+      .map(([month, list]) => ({
+        month,
+        days: list,
+        dogDays: list.reduce((s, d) => s + (d.dogs.length - d.cached_dogs), 0),
+      }));
+  }, [pendingSummary]);
+
+  const curMonthPending = useMemo(() => {
+    const curM = calData.curMonth;
+    const hit = pendingByMonth.find((g) => g.month === curM);
+    return hit ?? { month: curM, days: [], dogDays: 0 };
+  }, [pendingByMonth, calData.curMonth]);
+
+  const pickedStats = useMemo(() => {
+    const set = new Set(pickedDates);
+    const chosen = pendingSummary.days.filter((d) => set.has(d.date));
+    return {
+      count: chosen.length,
+      dogDays: chosen.reduce((s, d) => s + (d.dogs.length - d.cached_dogs), 0),
+      dates: chosen.map((d) => d.date),
+    };
+  }, [pickedDates, pendingSummary]);
+
+  const openBackfillModal = () => {
+    const defDates =
+      curMonthPending.days.length > 0
+        ? curMonthPending.days.map((d) => d.date)
+        : pendingSummary.days.map((d) => d.date);
+    setPickedDates(defDates);
+    setBackfillModalOpen(true);
+  };
+
   return (
     <div style={{ padding: 16 }}>
       {/* 1. 日历总览（按月 / 全部 两个模式） */}
@@ -700,18 +1053,37 @@ export default function AppDelivery() {
           <Space size={8} wrap>
             <CalendarOutlined />
             <Title level={5} style={{ margin: 0 }}>App 真实行为事件交付 · 日历总览</Title>
+            <Tag color={isTestModel ? "orange" : "green"} style={{ margin: 0, fontWeight: 600 }}>
+              {isTestModel ? "🧪 测试隔离" : "🔒 正式交付"}
+            </Tag>
             <Select
               size="small"
-              style={{ width: 235 }}
+              style={{ width: 430 }}
+              popupMatchSelectWidth={false}
               value={edgeModel}
               onChange={(v) => {
                 setEdgeModel(v);
                 setData(null);
+                setCmpOpen({});
+                setCmpProdDog({});
                 void loadDays(false, v);
               }}
               options={[
-                { value: "v11_micro_kd61_b045", label: "edge:v11_micro_kd61_b045（新版·板端同款）" },
-                { value: "train82", label: "edge:train82（旧版对照）" },
+                {
+                  label: "🔒 正式交付（已锁缓存，勿覆盖）",
+                  options: [
+                    { value: "v11_micro_kd61_b045", label: "🔒 正式 · 端侧 v11_micro_kd61_b045（板端现网，交付用）" },
+                  ],
+                },
+                {
+                  label: "🧪 测试候选（独立缓存，不碰正式数据，支持对比正式版）",
+                  options: [
+                    { value: "srv:edge_tiny_mstcn_l@viterbi_strict", label: "🧪 测试 · 端侧新顶配 Tiny-MSTCN-l（3轴 25Hz · 79KB级联）" },
+                    { value: "srv:edge_tiny_mstcn_s@viterbi_strict", label: "🧪 测试 · 端侧极简单模 Tiny-MSTCN-s（3轴 25Hz · 16KB）" },
+                    { value: "srv:train110@viterbi_strict", label: "🧪 测试 · 服务端主力 #110 ASFormer（6轴 50Hz inv_pose）" },
+                    { value: "srv:train60@viterbi_strict", label: "🧪 对照 · 服务端 训练#60 稳定版v2·抓挠严格" },
+                  ],
+                },
               ]}
             />
             <Tag color="cyan">双项圈自动合成为单虚拟项圈</Tag>
@@ -735,6 +1107,93 @@ export default function AppDelivery() {
           </Space>
         }
       >
+        {isTestModel && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 10 }}
+            message={
+              <span style={{ fontSize: 12.5 }}>
+                当前处于 <b>【测试隔离模式】</b>：推理结果按测试模型名单独缓存，<b>绝不修改或覆盖「正式交付 (v11_micro_kd61_b045)」已交付的数据</b>。点进任意日期的狗狗后，可点击「⚔️ 对比正式版」逐段看误报/漏报/起止变化。
+              </span>
+            }
+          />
+        )}
+        {batchStatus?.running ? (
+          <Alert
+            type="info"
+            showIcon
+            style={{ marginBottom: 10 }}
+            message={
+              <Space size={8} wrap>
+                <Text strong>正在后台补增端侧推理...</Text>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  {batchStatus.current || "处理中"}
+                  {batchStatus.total > 0 ? `（${batchStatus.done} / ${batchStatus.total}）` : ""}
+                </Text>
+              </Space>
+            }
+            description={
+              batchStatus.total > 0 ? (
+                <Progress
+                  size="small"
+                  percent={Math.round((batchStatus.done / batchStatus.total) * 100)}
+                  status="active"
+                  style={{ marginTop: 2, marginBottom: 0 }}
+                />
+              ) : undefined
+            }
+          />
+        ) : pendingSummary.days.length > 0 ? (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 10 }}
+            message={
+              <Space size={8} wrap align="center" style={{ width: "100%", justifyContent: "space-between" }}>
+                <Space size={6} wrap>
+                  <Text strong>
+                    发现 {pendingSummary.days.length} 天共 {pendingSummary.dogDays} 只狗次有新数据可补增
+                  </Text>
+                  <Tooltip title={pendingSummary.days.map((d) => `${d.date}（${d.cached_dogs}/${d.dogs.length}）`).join("，")}>
+                    <Tag color="gold" style={{ marginInlineEnd: 0 }}>{pendingSummary.label}</Tag>
+                  </Tooltip>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    {curMonthPending.days.length > 0
+                      ? `其中当前月 ${curMonthPending.month} 待补 ${curMonthPending.days.length} 天（${curMonthPending.dogDays} 只狗次）`
+                      : `${pendingSummary.freshCount > 0 ? `全新待推理 ${pendingSummary.freshCount} 天` : ""}${pendingSummary.freshCount > 0 && pendingSummary.partialCount > 0 ? "，" : ""}${pendingSummary.partialCount > 0 ? `部分待补全 ${pendingSummary.partialCount} 天` : ""}`}
+                    （已缓存的狗自动 0 秒跳过）
+                  </Text>
+                </Space>
+                <Space size={6} wrap>
+                  {curMonthPending.days.length > 0 && (
+                    <Button
+                      size="small"
+                      type="primary"
+                      icon={<ThunderboltOutlined />}
+                      onClick={() =>
+                        void startBatchGenerate(
+                          undefined,
+                          undefined,
+                          curMonthPending.days.map((d) => d.date),
+                        )
+                      }
+                    >
+                      仅补本月（{curMonthPending.month} · {curMonthPending.days.length}天）
+                    </Button>
+                  )}
+                  <Button
+                    size="small"
+                    type={curMonthPending.days.length > 0 ? "default" : "primary"}
+                    onClick={openBackfillModal}
+                  >
+                    勾选日期补增
+                  </Button>
+                </Space>
+              </Space>
+            }
+          />
+        ) : null}
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
           <Space size={6} wrap>
             {calMode === "month" && calData.months.length > 0 && (() => {
@@ -1191,14 +1650,77 @@ export default function AppDelivery() {
           </Card>
 
           {(() => {
-            const dog = data.dogs.find((d) => `${d.site || data.site}::${d.dog_name}` === activeDog) ?? data.dogs[0];
-            if (!dog) return null;
-            const dKey = `${dog.site || data.site}::${dog.dog_name}`;
+            const dogFused = data.dogs.find((d) => `${d.site || data.site}::${d.dog_name}` === activeDog) ?? data.dogs[0];
+            if (!dogFused) return null;
+            const dKey = `${dogFused.site || data.site}::${dogFused.dog_name}`;
+            // 视图：融合（默认，交付出去的就是这个）/ 只看某一个项圈（不融合、断档不补）
+            const imuView = imuViewMap[dKey] ?? "";
+            const one = imuView && imuView !== CMP_VIEW && dogFused.per_imu ? dogFused.per_imu[imuView] : undefined;
+            const dog: DogDelivery = one ? { ...dogFused, ...one, source_imus: [imuView] } : dogFused;
             const cf = clsFilter[dKey] ?? -1;
             const md = minDurFilter[dKey] ?? 0;
             const counts = { 0: 0, 1: 0, 2: 0, 3: 0 } as Record<number, number>;
             for (const ev of dog.events) counts[ev.class_id] = (counts[ev.class_id] ?? 0) + 1;
-            const filtered = dog.events.filter((ev) => (cf === -1 || ev.class_id === cf) && ev.duration_s >= md);
+            const sleepCnt = dog.events.filter((ev) => ev.sleep).length;
+            // cf = SLEEP_FILTER：只看标了睡眠的休息段
+            const [hFrom, hTo] = hourRange[dKey] ?? [0, 24];
+            // 当天 0 点（北京时间）的 Unix 秒：片段 [start, end) 跟 [hFrom, hTo) 有重叠就留
+            const day0 = Date.parse(`${data.date}T00:00:00+08:00`) / 1000;
+            const inHours = (ev: DeliveryEvent) =>
+              (hFrom === 0 && hTo === 24) ||
+              (ev.start_ts < day0 + hTo * 3600 && ev.start_ts + ev.duration_s > day0 + hFrom * 3600);
+            // 没采到数据的时间段（时段筛选范围内）
+            const gapsInRange = gapEvents(dog.events, day0 + hFrom * 3600, day0 + hTo * 3600, imuView && imuView !== CMP_VIEW ? imuView : "")
+              .filter((g) => g.duration_s >= md);
+            const gapsAll = gapEvents(dog.events, day0, day0 + 86400, "");
+            const filtered = cf === NODATA_FILTER
+              ? gapsInRange
+              : dog.events.filter((ev) => (cf === -1 || (cf === SLEEP_FILTER ? !!ev.sleep : ev.class_id === cf)) && ev.duration_s >= md && inHours(ev));
+            // 看「全部」时，无数据的时间段也按时间顺序插在表里（灰色「无数据」行）
+            const tableRows = cf === -1
+              ? [...filtered, ...gapsInRange].sort((a, b) => a.start_ts - b.start_ts)
+              : filtered;
+            const videoList = filtered.filter((ev) => ev.class_id !== NODATA_CLS);
+            const curHighlightKey = highlightKeyMap[dKey] ?? "";
+            const curPage = tablePageMap[dKey] ?? 1;
+            const jumpToEvent = (ev: DeliveryEvent, switchImuView?: string) => {
+              const targetKey = `${ev.seq}:${ev.start_ts}`;
+              setHighlightKeyMap((o) => ({ ...o, [dKey]: targetKey }));
+
+              // 如果是在「对比」模式下点了某个单 IMU 的时间轴，切换到对应视图方便查看它的事件列表
+              const nextView = switchImuView !== undefined ? switchImuView : imuView;
+              if (switchImuView !== undefined && switchImuView !== imuView) {
+                setImuViewMap((o) => ({ ...o, [dKey]: switchImuView }));
+              }
+
+              const targetDog: DogDelivery =
+                nextView && nextView !== CMP_VIEW && dogFused.per_imu?.[nextView]
+                  ? { ...dogFused, ...dogFused.per_imu[nextView], source_imus: [nextView] }
+                  : dogFused;
+
+              const canReuseCurList = switchImuView === undefined || switchImuView === imuView;
+              let idx = canReuseCurList
+                ? tableRows.findIndex((r) => r.seq === ev.seq && r.start_ts === ev.start_ts)
+                : -1;
+
+              if (idx < 0) {
+                // 当前筛选条件过滤掉了该事件（或切换了 IMU 视图），自动放开筛选以便精准定位
+                setClsFilter((o) => ({ ...o, [dKey]: -1 }));
+                setMinDurFilter((o) => ({ ...o, [dKey]: 0 }));
+                setHourRange((o) => ({ ...o, [dKey]: [0, 24] }));
+                const fullGaps = gapEvents(targetDog.events, day0, day0 + 86400, nextView && nextView !== CMP_VIEW ? nextView : "");
+                const fullRows = [...targetDog.events, ...fullGaps].sort((a, b) => a.start_ts - b.start_ts);
+                idx = fullRows.findIndex((r) => r.seq === ev.seq && r.start_ts === ev.start_ts);
+              }
+
+              const targetPage = idx >= 0 ? Math.floor(idx / tablePageSize) + 1 : 1;
+              setTablePageMap((o) => ({ ...o, [dKey]: targetPage }));
+
+              window.setTimeout(() => {
+                const rowEl = tableWrapRef.current?.querySelector(".ad-highlight-row") as HTMLElement | null;
+                rowEl?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+              }, 60);
+            };
             return (
               <Card
                 size="small"
@@ -1208,11 +1730,34 @@ export default function AppDelivery() {
                     <SitePill site={dog.site || data.site} />
                     {(() => {
                       const cage = bolangwangCageNum(dog.site || data.site, dog.source_imus);
-                      return cage !== null ? <Tag color="geekblue" style={{ margin: 0 }}>{cage}号单间 · cam{cage}</Tag> : null;
+                      return cage !== null ? <Tag color="geekblue" style={{ margin: 0 }}>{cage}号单间</Tag> : null;
                     })()}
                     <Text strong style={{ fontSize: 16 }}>{dog.dog_name}</Text>
                     <Tag>{dog.device_id}</Tag>
-                    <Tag color="cyan">融合来源：{dog.source_imus.join(" + ")}</Tag>
+                    {isTestModel && (
+                      <Button
+                        size="small"
+                        type={cmpOpen[dKey] ? "primary" : "default"}
+                        loading={!!cmpLoading[dKey]}
+                        onClick={() => void loadProdForCompare(dKey, dog)}
+                      >
+                        {cmpOpen[dKey] ? "收起正式版对比" : "⚔️ 对比正式版 (v11_micro)"}
+                      </Button>
+                    )}
+                    {dogFused.per_imu ? (
+                      <Segmented
+                        size="small"
+                        value={imuView}
+                        onChange={(v) => setImuViewMap((o) => ({ ...o, [dKey]: String(v) }))}
+                        options={[
+                          { label: `融合（${dogFused.source_imus.join(" + ")}）`, value: "" },
+                          ...dogFused.source_imus.map((im) => ({ label: <span>只看 <ImuTag imu={im} /></span>, value: im })),
+                          { label: <Tooltip title="融合结果和每个项圈各自的时间轴上下对齐，查融合是否合理"><span>对比</span></Tooltip>, value: CMP_VIEW },
+                        ]}
+                      />
+                    ) : (
+                      <Tag color="cyan">来源：{dog.source_imus.join(" + ")}</Tag>
+                    )}
                     <Tag color={dog.coverage.raw_coverage_pct >= 90 ? "success" : dog.coverage.raw_coverage_pct >= 70 ? "warning" : "error"}>
                       原始覆盖率 {dog.coverage.raw_coverage_pct}%（断档 {dog.coverage.gap_count} 次）
                     </Tag>
@@ -1229,29 +1774,232 @@ export default function AppDelivery() {
                   </Space>
                 }
               >
+                {isTestModel && cmpOpen[dKey] && (() => {
+                  const prodDog = cmpProdDog[dKey];
+                  if (cmpLoading[dKey]) {
+                    return <Alert type="info" showIcon message="正在读取正式版 (v11_micro_kd61_b045) 当日缓存进行逐段对比..." style={{ marginBottom: 12 }} />;
+                  }
+                  if (!prodDog) {
+                    return <Alert type="warning" showIcon message="未找到该狗当日的正式版缓存（请确认正式版当天已推理）" style={{ marginBottom: 12 }} />;
+                  }
+                  const pSc = (prodDog.events || []).filter((e) => e.class_id === 3);
+                  const tSc = (dog.events || []).filter((e) => e.class_id === 3);
+                  const iouOf = (a: DeliveryEvent, b: DeliveryEvent) => {
+                    const a0 = a.start_ts, a1 = a.start_ts + a.duration_s;
+                    const b0 = b.start_ts, b1 = b.start_ts + b.duration_s;
+                    const inter = Math.max(0, Math.min(a1, b1) - Math.max(a0, b0));
+                    const uni = Math.max(a1, b1) - Math.min(a0, b0);
+                    return uni > 0 ? inter / uni : 0;
+                  };
+                  const pairs: Array<{ iou: number; pi: number; ti: number }> = [];
+                  pSc.forEach((pe, pi) => tSc.forEach((te, ti) => {
+                    const v = iouOf(pe, te);
+                    if (v >= 0.15) pairs.push({ iou: v, pi, ti });
+                  }));
+                  pairs.sort((a, b) => b.iou - a.iou);
+                  const usedP = new Set<number>(), usedT = new Set<number>();
+                  const matched: Array<{ p: DeliveryEvent; t: DeliveryEvent; iou: number; ds: number; de: number }> = [];
+                  for (const pr of pairs) {
+                    if (!usedP.has(pr.pi) && !usedT.has(pr.ti)) {
+                      usedP.add(pr.pi); usedT.add(pr.ti);
+                      const pe = pSc[pr.pi], te = tSc[pr.ti];
+                      matched.push({
+                        p: pe, t: te, iou: pr.iou,
+                        ds: te.start_ts - pe.start_ts,
+                        de: (te.start_ts + te.duration_s) - (pe.start_ts + pe.duration_s),
+                      });
+                    }
+                  }
+                  const dropped = pSc.filter((_, i) => !usedP.has(i));
+                  const added = tSc.filter((_, i) => !usedT.has(i));
+                  const pDur = pSc.reduce((s, e) => s + e.duration_s, 0);
+                  const tDur = tSc.reduce((s, e) => s + e.duration_s, 0);
+                  const avgIou = matched.length ? matched.reduce((s, m) => s + m.iou, 0) / matched.length : 0;
+                  const fmtT = (ts: number) => new Date(ts * 1000).toTimeString().slice(0, 8);
+                  const curTab = cmpTab[dKey] || (dropped.length ? "dropped" : added.length ? "added" : "matched");
+                  return (
+                    <Card
+                      size="small"
+                      style={{ marginBottom: 12, borderColor: "rgba(24,144,255,0.4)", background: "rgba(24,144,255,0.04)" }}
+                      title={
+                        <Space size={8} wrap>
+                          <span>⚔️ 抓挠逐段对比：正式版 (v11_micro) vs 当前测试版</span>
+                          <Tag>正式：{pSc.length} 段 ({pDur.toFixed(0)}s)</Tag>
+                          <Tag color="blue">测试：{tSc.length} 段 ({tDur.toFixed(0)}s)</Tag>
+                          <Tag color="gold">共有：{matched.length} 段{matched.length ? ` · 均 IoU ${(avgIou * 100).toFixed(0)}%` : ""}</Tag>
+                          <Tag color="green">测试去掉：{dropped.length} 段</Tag>
+                          <Tag color="cyan">测试新增：{added.length} 段</Tag>
+                        </Space>
+                      }
+                      extra={
+                        <Segmented
+                          size="small"
+                          value={curTab}
+                          onChange={(v) => setCmpTab((o) => ({ ...o, [dKey]: v as "dropped" | "added" | "matched" }))}
+                          options={[
+                            { value: "dropped", label: `🟢 测试去掉 (${dropped.length})` },
+                            { value: "added", label: `🔵 测试新增 (${added.length})` },
+                            { value: "matched", label: `🟡 双方共有 (${matched.length})` },
+                          ]}
+                        />
+                      }
+                    >
+                      {curTab === "dropped" && (
+                        dropped.length === 0 ? <Text type="secondary">测试版没有去掉任何正式版抓挠段</Text> : (
+                          <div style={{ maxHeight: 240, overflowY: "auto" }}>
+                            <Space direction="vertical" size={4} style={{ width: "100%" }}>
+                              {dropped.map((ev, i) => (
+                                <div key={i} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 12, padding: "3px 8px", borderRadius: 4, background: "rgba(255,255,255,0.03)" }}>
+                                  <span>
+                                    <Tag color="green" style={{ marginRight: 6 }}>正式有 · 测试无</Tag>
+                                    <b>{fmtT(ev.start_ts)} ~ {fmtT(ev.start_ts + ev.duration_s)}</b>
+                                    <span style={{ color: "#999", marginLeft: 8 }}>时长 {ev.duration_s.toFixed(1)}s · 置信 {(ev.confidence * 100).toFixed(0)}%</span>
+                                  </span>
+                                  <Button size="small" type="link" onClick={() => void openVideoFor(prodDog, ev, dropped)}>🎬 看视频核对</Button>
+                                </div>
+                              ))}
+                            </Space>
+                          </div>
+                        )
+                      )}
+                      {curTab === "added" && (
+                        added.length === 0 ? <Text type="secondary">测试版没有新增任何抓挠段</Text> : (
+                          <div style={{ maxHeight: 240, overflowY: "auto" }}>
+                            <Space direction="vertical" size={4} style={{ width: "100%" }}>
+                              {added.map((ev, i) => (
+                                <div key={i} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 12, padding: "3px 8px", borderRadius: 4, background: "rgba(255,255,255,0.03)" }}>
+                                  <span>
+                                    <Tag color="cyan" style={{ marginRight: 6 }}>测试新增</Tag>
+                                    <b>{fmtT(ev.start_ts)} ~ {fmtT(ev.start_ts + ev.duration_s)}</b>
+                                    <span style={{ color: "#999", marginLeft: 8 }}>时长 {ev.duration_s.toFixed(1)}s · 置信 {(ev.confidence * 100).toFixed(0)}%</span>
+                                  </span>
+                                  <Button size="small" type="link" onClick={() => void openVideoFor(dog, ev, added)}>🎬 看视频核对</Button>
+                                </div>
+                              ))}
+                            </Space>
+                          </div>
+                        )
+                      )}
+                      {curTab === "matched" && (
+                        matched.length === 0 ? <Text type="secondary">无重叠抓挠段</Text> : (
+                          <div style={{ maxHeight: 240, overflowY: "auto" }}>
+                            <Space direction="vertical" size={4} style={{ width: "100%" }}>
+                              {matched.map((m, i) => (
+                                <div key={i} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 12, padding: "3px 8px", borderRadius: 4, background: "rgba(255,255,255,0.03)" }}>
+                                  <span>
+                                    <Tag color="gold" style={{ marginRight: 6 }}>IoU {(m.iou * 100).toFixed(0)}%</Tag>
+                                    正式 {fmtT(m.p.start_ts)}~{fmtT(m.p.start_ts + m.p.duration_s)} ({m.p.duration_s.toFixed(1)}s)
+                                    <span style={{ margin: "0 6px", color: "#666" }}>vs</span>
+                                    <b>测试 {fmtT(m.t.start_ts)}~{fmtT(m.t.start_ts + m.t.duration_s)} ({m.t.duration_s.toFixed(1)}s)</b>
+                                    <span style={{ color: "#999", marginLeft: 8 }}>起 {m.ds >= 0 ? `+${m.ds.toFixed(1)}s` : `${m.ds.toFixed(1)}s`} / 止 {m.de >= 0 ? `+${m.de.toFixed(1)}s` : `${m.de.toFixed(1)}s`}</span>
+                                  </span>
+                                  <Button size="small" type="link" onClick={() => void openVideoFor(dog, m.t, matched.map((x) => x.t))}>🎬 看视频核对起止</Button>
+                                </div>
+                              ))}
+                            </Space>
+                          </div>
+                        )
+                      )}
+                    </Card>
+                  );
+                })()}
                 <Row gutter={[12, 8]} style={{ marginBottom: 10 }}>
                   <Col xs={12} sm={4}><Statistic title="抓挠次数" value={dog.summary.scratch_count} suffix="次" valueStyle={{ color: "#c44e52", fontSize: 18 }} /></Col>
                   <Col xs={12} sm={4}><Statistic title="抓挠总时长" value={dog.summary.scratch_s} suffix="s" valueStyle={{ fontSize: 18 }} /></Col>
                   <Col xs={12} sm={4}><Statistic title="活动时长" value={fmtDur(dog.summary.active_s)} valueStyle={{ color: "#55a868", fontSize: 18 }} /></Col>
-                  <Col xs={12} sm={4}><Statistic title="静止/休息" value={fmtDur(dog.summary.rest_s)} valueStyle={{ color: "#4c72b0", fontSize: 18 }} /></Col>
+                  <Col xs={12} sm={4}>
+                    <Statistic
+                      title="静止/休息"
+                      value={fmtDur(dog.summary.rest_s)}
+                      suffix={dog.summary.sleep_s != null ? <SleepTag text={`睡眠 ${fmtDur(dog.summary.sleep_s)}`} /> : undefined}
+                      valueStyle={{ color: "#4c72b0", fontSize: 18 }}
+                    />
+                  </Col>
                   <Col xs={12} sm={4}><Statistic title="未佩戴" value={fmtDur(dog.summary.unworn_s)} valueStyle={{ fontSize: 18 }} /></Col>
                   <Col xs={12} sm={4}><Statistic title="0x09 事件数" value={dog.summary.event_count} suffix="条" valueStyle={{ fontSize: 18 }} /></Col>
                 </Row>
 
-                <Timeline24h dateStr={data.date} events={dog.events} onPick={(ev) => void openVideoFor(dog, ev, filtered.length ? filtered : dog.events)} />
+                {imuView === CMP_VIEW && dogFused.per_imu ? (
+                  // 对比：融合结果和每个项圈各自的结果上下对齐，看融合有没有吃掉/拼错片段
+                  <Space direction="vertical" size={6} style={{ width: "100%" }}>
+                    <Timeline24h
+                      dateStr={data.date}
+                      events={dogFused.events}
+                      activeKey={curHighlightKey}
+                      filterSpec={{ cls: cf, minDur: md, hFrom, hTo }}
+                      label={<Text strong>融合（交付）</Text>}
+                      onPick={(ev) => jumpToEvent(ev, "")}
+                    />
+                    {dogFused.source_imus.map((im) => {
+                      const o = dogFused.per_imu?.[im];
+                      if (!o) return null;
+                      const s = o.summary;
+                      return (
+                        <Timeline24h
+                          key={im}
+                          dateStr={data.date}
+                          events={o.events}
+                          activeKey={curHighlightKey}
+                          filterSpec={{ cls: cf, minDur: md, hFrom, hTo }}
+                          label={
+                            <Tooltip title={`只看 ${im}（不融合、断档不补）：活动 ${fmtDur(s.active_s)} · 休息 ${fmtDur(s.rest_s)} · 未佩戴 ${fmtDur(s.unworn_s)} · 抓挠 ${s.scratch_count} 次 · 覆盖 ${o.coverage.raw_coverage_pct}%`}>
+                              <span>只看 <ImuTag imu={im} /> <Text type="secondary" style={{ fontSize: 11 }}>覆盖 {o.coverage.raw_coverage_pct}%</Text></span>
+                            </Tooltip>
+                          }
+                          onPick={(ev) => jumpToEvent(ev, im)}
+                        />
+                      );
+                    })}
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      对齐看同一时刻：融合按「戴着的状态优先于未佩戴」逐秒合成；某个项圈深色斜纹 = 那段它没数据。点击色块自动跳到下方列表对应页并高亮（如需播放请点该行「看视频」）
+                    </Text>
+                  </Space>
+                ) : (
+                  <Timeline24h
+                    dateStr={data.date}
+                    events={dog.events}
+                    activeKey={curHighlightKey}
+                    filterSpec={{ cls: cf, minDur: md, hFrom, hTo }}
+                    onPick={(ev) => jumpToEvent(ev)}
+                  />
+                )}
 
-                <div style={{ marginTop: 12 }}>
+                <div ref={tableWrapRef} style={{ marginTop: 12 }}>
+                  <style>{`
+                    .ad-highlight-row > td {
+                      background: rgba(250, 173, 20, 0.20) !important;
+                      transition: background 0.25s ease;
+                    }
+                    .ad-highlight-row:hover > td {
+                      background: rgba(250, 173, 20, 0.28) !important;
+                    }
+                    .ad-highlight-row > td:first-child {
+                      box-shadow: inset 3px 0 0 #faad14;
+                    }
+                  `}</style>
                   <Space size={10} wrap style={{ marginBottom: 8 }}>
                     <Segmented
                       size="small"
                       value={cf}
-                      onChange={(v) => setClsFilter((o) => ({ ...o, [dKey]: Number(v) }))}
+                      onChange={(v) => {
+                        setClsFilter((o) => ({ ...o, [dKey]: Number(v) }));
+                        setTablePageMap((o) => ({ ...o, [dKey]: 1 }));
+                      }}
                       options={[
                         { label: `全部 (${dog.events.length})`, value: -1 },
                         { label: <Space size={5}><span style={{ display: "inline-block", width: 8, height: 8, borderRadius: "50%", background: CLS_COLORS[3] }} /><span>抓挠 ({counts[3]})</span></Space>, value: 3 },
                         { label: <Space size={5}><span style={{ display: "inline-block", width: 8, height: 8, borderRadius: "50%", background: CLS_COLORS[2] }} /><span>活动 ({counts[2]})</span></Space>, value: 2 },
                         { label: <Space size={5}><span style={{ display: "inline-block", width: 8, height: 8, borderRadius: "50%", background: CLS_COLORS[1] }} /><span>静止/休息 ({counts[1]})</span></Space>, value: 1 },
+                        { label: <Space size={5}><span style={{ display: "inline-block", width: 8, height: 8, borderRadius: "50%", background: SLEEP_COLOR }} /><span>睡眠 ({sleepCnt})</span></Space>, value: SLEEP_FILTER },
                         { label: <Space size={5}><span style={{ display: "inline-block", width: 8, height: 8, borderRadius: "50%", background: CLS_COLORS[0] }} /><span>未佩戴 ({counts[0]})</span></Space>, value: 0 },
+                        {
+                          label: (
+                            <Tooltip title="没采到项圈数据的时间段（没开机/没连上/断连）。时间轴上深色斜纹那段。不做识别，也不算进上面各类时长">
+                              <Space size={5}><span style={{ display: "inline-block", width: 8, height: 8, borderRadius: 2, background: NODATA_COLOR, border: "1px solid #595959" }} /><span>无数据 ({gapsAll.length})</span></Space>
+                            </Tooltip>
+                          ),
+                          value: NODATA_FILTER,
+                        },
                       ]}
                     />
                     <Select
@@ -1266,30 +2014,93 @@ export default function AppDelivery() {
                         { label: "时长 ≥ 10s", value: 10 },
                       ]}
                     />
+                    <Space size={4}>
+                      <Text type="secondary" style={{ fontSize: 12 }}>时段</Text>
+                      <Select
+                        size="small"
+                        style={{ width: 82 }}
+                        value={hFrom}
+                        onChange={(v) => setHourRange((o) => ({ ...o, [dKey]: [Number(v), Math.max(Number(v) + 1, hTo)] }))}
+                        options={Array.from({ length: 24 }, (_, h) => ({ label: `${String(h).padStart(2, "0")}:00`, value: h }))}
+                      />
+                      <Text type="secondary">–</Text>
+                      <Select
+                        size="small"
+                        style={{ width: 82 }}
+                        value={hTo}
+                        onChange={(v) => setHourRange((o) => ({ ...o, [dKey]: [Math.min(hFrom, Number(v) - 1), Number(v)] }))}
+                        options={Array.from({ length: 24 }, (_, h) => ({ label: `${String(h + 1).padStart(2, "0")}:00`, value: h + 1 }))}
+                      />
+                      {(hFrom !== 0 || hTo !== 24) && (
+                        <Button size="small" type="link" style={{ padding: 0 }} onClick={() => setHourRange((o) => ({ ...o, [dKey]: [0, 24] }))}>
+                          全天
+                        </Button>
+                      )}
+                      <Text type="secondary" style={{ fontSize: 12 }}>共 {filtered.length} 条</Text>
+                    </Space>
                   </Space>
                   <Table
                     size="small"
-                    rowKey="seq"
-                    dataSource={filtered}
-                    pagination={{ pageSize: 12, size: "small" }}
+                    rowKey={(r) => `${r.seq}:${r.start_ts}`}
+                    dataSource={tableRows}
+                    rowClassName={(r) => {
+                      const cls: string[] = [];
+                      if (r.class_id === NODATA_CLS) cls.push("ad-nodata-row");
+                      if (`${r.seq}:${r.start_ts}` === curHighlightKey) cls.push("ad-highlight-row");
+                      return cls.join(" ");
+                    }}
+                    pagination={{
+                      current: curPage,
+                      pageSize: tablePageSize,
+                      size: "small",
+                      onChange: (p, ps) => {
+                        setTablePageMap((o) => ({ ...o, [dKey]: p }));
+                        if (ps && ps !== tablePageSize) setTablePageSize(ps);
+                      },
+                    }}
                     columns={[
                       { title: "seq", dataIndex: "seq", width: 64 },
                       { title: "开始时间", dataIndex: "start_time", width: 175, render: (v: string) => v.replace("T", " ").slice(0, 19) },
                       { title: "Unix 秒", dataIndex: "start_ts", width: 110 },
                       { title: "时长", dataIndex: "duration_s", width: 76, render: (v: number) => `${v}s` },
                       {
-                        title: "行为 (cls)", dataIndex: "class_name", width: 110,
+                        // 表头放色块图例，行里只显示名称（0x09 类别号放在图例的悬停提示里）
+                        title: (
+                          <span>
+                            行为
+                            <span style={{ marginLeft: 8, fontSize: 11, fontWeight: 400, color: "#8c8c8c", display: "inline-flex", gap: 10, verticalAlign: "middle" }}>
+                              {([[0, "未佩戴"], [1, "静止/休息"], [2, "活动"], [3, "抓挠"]] as const).map(([id, name]) => (
+                                <Tooltip key={id} title={`0x09 类别号 ${id}`}>
+                                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                                    <span style={{ width: 10, height: 10, borderRadius: 2, background: CLS_COLORS[id], display: "inline-block" }} />
+                                    {id} {name}
+                                  </span>
+                                </Tooltip>
+                              ))}
+                            </span>
+                          </span>
+                        ),
+                        dataIndex: "class_name", width: 330,
                         render: (v: string, r) => (
-                          <Tag color={CLS_COLORS[r.class_id]} style={{ margin: 0 }}>{v} ({r.class_id})</Tag>
+                          r.class_id === NODATA_CLS ? (
+                            <Tag style={{ margin: 0, borderStyle: "dashed", color: "#8c8c8c", background: "transparent" }}>无数据（没采到项圈数据）</Tag>
+                          ) : <Space size={4}>
+                            <Tag color={CLS_COLORS[r.class_id]} style={{ margin: 0 }}>{v}</Tag>
+                            {r.sleep && (
+                              <Tooltip title="连续休息 ≥3 分钟（两段休息之间动了合计 ≤90 s、又趴回去的算没醒），且 70% 以上时间只剩呼吸起伏、头不动（波动 ≤0.010g、每 10 秒朝向变化 ≤1.5°；只用加速度，板子上也能算）">
+                                <span><SleepTag text="睡眠" /></span>
+                              </Tooltip>
+                            )}
+                          </Space>
                         ),
                       },
-                      { title: "置信度", dataIndex: "confidence", width: 72, render: (v: number) => `${v}%` },
-                      { title: "来源", dataIndex: "source_imu", width: 88, render: (v: string, r) => r.interpolated ? <Tag color="orange">断档桥接</Tag> : v },
+                      { title: "置信度", dataIndex: "confidence", width: 72, render: (v: number, r) => (r.class_id === NODATA_CLS ? "—" : `${v}%`) },
+                      { title: "来源", dataIndex: "source_imu", width: 96, render: (v: string, r) => r.interpolated ? <Tag color="orange">断档桥接</Tag> : <ImuTag imu={v} /> },
                       {
                         title: "视频复核", key: "vid", width: 96,
-                        render: (_: unknown, r) => (
+                        render: (_: unknown, r) => r.class_id === NODATA_CLS ? null : (
                           <Button size="small" type="link" icon={<VideoCameraOutlined />} style={{ padding: 0 }}
-                            onClick={() => void openVideoFor(dog, r, filtered)}>
+                            onClick={() => void openVideoFor(dog, r, videoList)}>
                             看视频
                           </Button>
                         ),
@@ -1363,6 +2174,10 @@ export default function AppDelivery() {
         ) : vidModal.info ? (() => {
           const cams = vidModal.info.cameras && vidModal.info.cameras.length > 0 ? vidModal.info.cameras : [vidModal.info];
           const curCam = cams.find((c) => c.camera === vidModal.activeCam) ?? vidModal.info;
+          // 严格按事件起止：不带前后 3 s。事件跨出这个视频文件的话截到视频内
+          const segStart = Math.max(0, curCam.event_offset_s);
+          const segEnd = vidModal.ev ? curCam.event_offset_s + vidModal.ev.duration_s : curCam.end_offset_s;
+          segRef.current = { s: segStart, e: segEnd };
           return (
           <div>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 8 }}>
@@ -1381,15 +2196,24 @@ export default function AppDelivery() {
                     />
                   </Space>
                 ) : (
-                  <Tag color="blue">{curCam.camera || "cam"} / {curCam.imu}</Tag>
+                  <Tag color="blue">{curCam.label || curCam.camera || "cam"}</Tag>
                 )}
                 <Text type="secondary" style={{ fontSize: 12 }}>
-                  文件：{curCam.filename}（已自动定位到事件前 3s：{curCam.offset_s}s 处）
+                  文件：{curCam.filename}（事件在视频 {(segStart + (curCam.clip_base_s || 0)).toFixed(1)}s – {(segEnd + (curCam.clip_base_s || 0)).toFixed(1)}s）
                 </Text>
               </Space>
               <Space size={6}>
-                <Button size="small" onClick={() => { if (videoRef.current) { videoRef.current.currentTime = curCam.offset_s; void videoRef.current.play(); } }}>
-                  重播本段 (-3s)
+                <Segmented
+                  size="small"
+                  value={playRate}
+                  onChange={(v) => { const r = Number(v); setPlayRate(r); localStorage.setItem(RATE_KEY, String(r)); }}
+                  options={[0.5, 1, 2, 4, 8, 16].map((r) => ({ label: `${r}×`, value: r }))}
+                />
+                <Checkbox checked={loopSeg} onChange={(e) => { setLoopSeg(e.target.checked); localStorage.setItem(LOOP_KEY, e.target.checked ? "1" : "0"); }}>
+                  循环本段
+                </Checkbox>
+                <Button size="small" onClick={() => { if (videoRef.current) { videoRef.current.currentTime = segStart; void videoRef.current.play(); } }}>
+                  重播本段
                 </Button>
                 <Button size="small" onClick={() => { if (videoRef.current) videoRef.current.currentTime = Math.max(0, videoRef.current.currentTime - 5); }}>
                   -5s
@@ -1421,19 +2245,162 @@ export default function AppDelivery() {
             </div>
             <video
               ref={videoRef}
-              key={curCam.video_url + "#" + curCam.offset_s}
-              src={curCam.video_url}
+              key={curCam.video_url + "#" + segStart}
+              src={blobUrlRef.current.get(curCam.video_url) || curCam.video_url}
               controls
               autoPlay
               style={{ width: "100%", maxHeight: 460, background: "#000", borderRadius: 6 }}
               onLoadedMetadata={(e) => {
-                e.currentTarget.currentTime = curCam.offset_s;
+                e.currentTarget.playbackRate = playRate;
+                e.currentTarget.currentTime = segStart;
                 void e.currentTarget.play().catch(() => {});
               }}
             />
+            {vidModal.ev && (() => {
+              // 视频时间 -> unix 秒：事件开始那一刻在视频里是 event_offset_s。波形也只画事件本身
+              const t0 = vidModal.ev.start_ts - curCam.event_offset_s;
+              const ws = vidModal.ev.start_ts;
+              // 长片段（静止/休息动不动几十分钟）波形最多看 15 分钟
+              const we = Math.min(ws + vidModal.ev.duration_s, ws + 900);
+              return (
+                <DeliveryImuWave
+                  date={data?.date ?? ""}
+                  site={vidModal.dog?.site || data?.site || ""}
+                  imu={vidModal.ev.source_imu || curCam.imu}
+                  winStartTs={ws}
+                  winEndTs={we}
+                  evStartTs={vidModal.ev.start_ts}
+                  evDurS={vidModal.ev.duration_s}
+                  videoT0={t0}
+                  videoRef={videoRef}
+                  color={CLS_COLORS[vidModal.ev.class_id]}
+                />
+              );
+            })()}
           </div>
           );
         })() : null}
+      </Modal>
+
+      <Modal
+        title="勾选要补增的待处理日期"
+        open={backfillModalOpen}
+        onCancel={() => setBackfillModalOpen(false)}
+        width={680}
+        okText={`开始补增所选（${pickedStats.count} 天 · ${pickedStats.dogDays} 只狗次）`}
+        okButtonProps={{
+          icon: <ThunderboltOutlined />,
+          disabled: pickedStats.count === 0 || !!batchStatus?.running,
+        }}
+        onOk={() => {
+          if (pickedStats.dates.length === 0) return;
+          setBackfillModalOpen(false);
+          void startBatchGenerate(undefined, undefined, pickedStats.dates);
+        }}
+      >
+        <Space direction="vertical" size={12} style={{ width: "100%" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+            <Space size={6} wrap>
+              {curMonthPending.days.length > 0 && (
+                <Button
+                  size="small"
+                  onClick={() => setPickedDates(curMonthPending.days.map((d) => d.date))}
+                >
+                  仅选当前月（{curMonthPending.month} · {curMonthPending.days.length}天）
+                </Button>
+              )}
+              <Button
+                size="small"
+                onClick={() => setPickedDates(pendingSummary.days.map((d) => d.date))}
+              >
+                全选全部（{pendingSummary.days.length}天）
+              </Button>
+              <Button size="small" onClick={() => setPickedDates([])}>
+                清空
+              </Button>
+            </Space>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              已选 <Text strong>{pickedStats.count}</Text> 天 / 待补 <Text strong>{pickedStats.dogDays}</Text> 只狗次（已缓存的狗自动 0 秒跳过）
+            </Text>
+          </div>
+
+          <div style={{ maxHeight: 420, overflowY: "auto", paddingRight: 4 }}>
+            <Space direction="vertical" size={10} style={{ width: "100%" }}>
+              {pendingByMonth.map((grp) => {
+                const grpDates = grp.days.map((d) => d.date);
+                const pickedInGrp = grpDates.filter((dt) => pickedDates.includes(dt)).length;
+                const allChecked = pickedInGrp === grpDates.length && grpDates.length > 0;
+                const indeterminate = pickedInGrp > 0 && pickedInGrp < grpDates.length;
+                return (
+                  <Card
+                    key={grp.month}
+                    size="small"
+                    styles={{ body: { padding: "8px 12px" } }}
+                    title={
+                      <Space size={8}>
+                        <Checkbox
+                          checked={allChecked}
+                          indeterminate={indeterminate}
+                          onChange={(e) => {
+                            if (e.target.checked) {
+                              setPickedDates((prev) => Array.from(new Set([...prev, ...grpDates])));
+                            } else {
+                              const rm = new Set(grpDates);
+                              setPickedDates((prev) => prev.filter((dt) => !rm.has(dt)));
+                            }
+                          }}
+                        >
+                          <Text strong>{grp.month}</Text>
+                        </Checkbox>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          共 {grp.days.length} 天待补 · {grp.dogDays} 只狗次（已选 {pickedInGrp}/{grp.days.length}）
+                        </Text>
+                      </Space>
+                    }
+                  >
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(136px, 1fr))", gap: 6 }}>
+                      {grp.days.map((d) => {
+                        const checked = pickedDates.includes(d.date);
+                        const isPartial = d.cached_dogs > 0;
+                        return (
+                          <div
+                            key={d.date}
+                            onClick={() =>
+                              setPickedDates((prev) =>
+                                prev.includes(d.date) ? prev.filter((x) => x !== d.date) : [...prev, d.date],
+                              )
+                            }
+                            style={{
+                              padding: "4px 8px",
+                              borderRadius: 6,
+                              cursor: "pointer",
+                              border: `1px solid ${checked ? token.colorPrimary : token.colorBorderSecondary}`,
+                              background: checked ? "rgba(114,46,209,0.14)" : token.colorFillQuaternary,
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 4,
+                            }}
+                          >
+                            <Checkbox checked={checked} style={{ pointerEvents: "none" }}>
+                              <span style={{ fontSize: 12 }}>{d.date.slice(5)}</span>
+                            </Checkbox>
+                            <Tag
+                              color={isPartial ? "gold" : "default"}
+                              style={{ marginInlineEnd: 0, fontSize: 11, lineHeight: "16px", padding: "0 4px" }}
+                            >
+                              {d.cached_dogs}/{d.dogs.length}
+                            </Tag>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </Card>
+                );
+              })}
+            </Space>
+          </div>
+        </Space>
       </Modal>
     </div>
   );
