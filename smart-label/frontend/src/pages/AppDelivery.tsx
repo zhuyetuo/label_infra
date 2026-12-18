@@ -772,7 +772,13 @@ export default function AppDelivery() {
       prefetchEv(dog, filteredList[idx + 1]);
       prefetchEv(dog, filteredList[idx - 1]);
       setVidModal((old) => {
-        const keepCam = sameDogOpen && old.activeCam && info.cameras?.some((c) => c.camera === old.activeCam) ? old.activeCam : info.camera;
+        const siteKey = dog.site || "";
+        const dogKey = `${siteKey}:${dog.dog_name || ""}`;
+        const savedDog = localStorage.getItem(`app_delivery_cam_dog:${dogKey}`) || "";
+        const savedSite = localStorage.getItem(`app_delivery_cam_site:${siteKey}`) || "";
+        const candidates = [sameDogOpen ? old.activeCam : "", savedDog, savedSite];
+        const matched = candidates.find((c) => c && info.cameras?.some((x) => x.camera === c));
+        const keepCam = matched || info.camera;
         return { ...old, loading: false, activeCam: keepCam, info, err: null };
       });
     } catch (e) {
@@ -2318,7 +2324,14 @@ export default function AppDelivery() {
                     <Segmented
                       size="small"
                       value={curCam.camera}
-                      onChange={(v) => setVidModal((o) => ({ ...o, activeCam: String(v) }))}
+                      onChange={(v) => {
+                        const cam = String(v);
+                        const siteKey = vidModal.dog?.site || "";
+                        const dogKey = `${siteKey}:${vidModal.dog?.dog_name || ""}`;
+                        localStorage.setItem(`app_delivery_cam_dog:${dogKey}`, cam);
+                        localStorage.setItem(`app_delivery_cam_site:${siteKey}`, cam);
+                        setVidModal((o) => ({ ...o, activeCam: cam }));
+                      }}
                       options={cams.map((c) => ({
                         label: c.label || (c.camera === vidModal.info?.camera ? `${c.camera} (主)` : c.camera),
                         value: c.camera,
