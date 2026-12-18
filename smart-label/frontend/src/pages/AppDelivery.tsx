@@ -591,7 +591,7 @@ export default function AppDelivery() {
       video.style.transform = "";
       video.style.transition = "";
     };
-  }, [vidModal.open, vidModal.camIdx, vidModal.idx, vidModal.res]);
+  }, [vidModal.open, vidModal.activeCam, vidModal.idx, vidModal.info]);
   // 循环本段：逐帧检查（timeupdate 只有 ~4 次/秒，16× 时会冲出去好几秒），
   // 到事件结束就跳回事件开始；拖到事件外面也拉回来
   const segRef = useRef<{ s: number; e: number } | null>(null);
