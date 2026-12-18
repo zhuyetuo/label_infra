@@ -1,0 +1,306 @@
+import { useState } from "react";
+import { Card, Segmented, Space, Table, Tag, Typography } from "antd";
+
+const { Text } = Typography;
+
+interface ArchRow {
+  key: string;
+  cat: "ml" | "srv_dl" | "edge_dl";
+  catLabel: string;
+  arch: string;
+  rep: string;
+  io: "M2O" | "M2M";
+  perf: string;
+  pros: string;
+  cons: string;
+  status: "ok" | "mid" | "no";
+  verdict: string;
+}
+
+const ARCH_ROWS: ArchRow[] = [
+  {
+    key: "rf", cat: "ml", catLabel: "传统机器学习",
+    arch: "Random Forest (随机森林)", rep: "早期 1s 窗基线", io: "M2O",
+    perf: "抓挠事件 F1 ~0.44，起止误差 >1.5s",
+    pros: "训练快、无需 GPU、特征可解释性强",
+    cons: "依赖手工频域/统计特征，跨狗泛化差，树模型体积大难上 MCU",
+    status: "no", verdict: "已淘汰（仅作早期基线）",
+  },
+  {
+    key: "xgb", cat: "ml", catLabel: "传统机器学习",
+    arch: "XGBoost (梯度提升树)", rep: "#78 (88 KB 端侧树)", io: "M2O",
+    perf: "11-27 窗口 F1 89.2% / 事件 F1 62.1%",
+    pros: "表格特征强、训练稳定、可导出 C if-else 树",
+    cons: "无法直接学习原始波形时序形态；88 KB 体积大，在同测试集上被 4.8 KB CNN 反超",
+    status: "no", verdict: "已被轻量 1D-CNN / TCN 反超",
+  },
+  {
+    key: "srv_cnn", cat: "srv_dl", catLabel: "服务端深度学习",
+    arch: "6 轴 1D-CNN", rep: "#88 / #91 (50Hz 9类)", io: "M2O",
+    perf: "抓挠片段 F1 ~0.92，事件级 IoU≥0.5 ~0.58",
+    pros: "推理极快、结构简单、训练成本低",
+    cons: "感受野偏短，复杂动作（甩头/舔/啃/蹦跳）上下文区分不如注意力模型",
+    status: "mid", verdict: "已被 ASFormer 替代",
+  },
+  {
+    key: "bigru", cat: "srv_dl", catLabel: "服务端深度学习",
+    arch: "ResNet-BiGRU", rep: "#83 (77万参) / #84 (191万参) / #90", io: "M2O",
+    perf: "博朗旺高召回，跨影棚泛化偏弱",
+    pros: "双向循环捕捉前后文时序依赖，长段召回高",
+    cons: "串行 RNN 推理慢，单场地训练容易偏科，不如空洞卷积+注意力稳健",
+    status: "no", verdict: "过渡方案，已升级 ASFormer",
+  },
+  {
+    key: "conformer", cat: "srv_dl", catLabel: "服务端深度学习",
+    arch: "Conformer1D", rep: "#85 (6轴 9类)", io: "M2O",
+    perf: "多类均衡，训练耗时偏高",
+    pros: "兼顾局部卷积与全局自注意力",
+    cons: "小数据集易过拟合，且对动作边界切分不如 MS-TCN++ / ASFormer 专精",
+    status: "no", verdict: "对照实验，未作主力",
+  },
+  {
+    key: "mstcnpp", cat: "srv_dl", catLabel: "服务端深度学习",
+    arch: "MS-TCN++ (多阶段空洞 TCN)", rep: "#107 (50Hz 2s 10类)", io: "M2O",
+    perf: "10 类高分辨率，边界响应快",
+    pros: "纯多阶段空洞卷积，抗帧间抖动能力强",
+    cons: "全局跨段注意力略弱于 ASFormer，含吠叫 10 类受限于无麦克风",
+    status: "mid", verdict: "端侧 Tiny-MSTCN 的架构灵感来源",
+  },
+  {
+    key: "asformer", cat: "srv_dl", catLabel: "服务端深度学习",
+    arch: "ASFormer1D (空洞卷积 + 自注意力) ⭐", rep: "#110 (9类 inv_pose, 9.58M参)", io: "M2O",
+    perf: "4套盲测零门控 IoU≥0.3 F1 77.3% / IoU≥0.5 69.9% (+10pp) · 进食 70.2%",
+    pros: "长视野自注意力 + SO(3) 倾角通道，兼顾抓挠高精度与吃喝舔啃甩头 9 类识别",
+    cons: "体积 ~2MB 需 GPU 推理，4s 大窗中位边界误差 0.65s（需 0.25s 能量精修）",
+    status: "ok", verdict: "⭐ 服务端当前主力 & 端侧蒸馏老师",
+  },
+  {
+    key: "ul_cnn", cat: "edge_dl", catLabel: "端侧轻量模型",
+    arch: "极小 1D-CNN ([8,16,24] k=5)", rep: "#79 / #82 (4.8 KB, 101K MACs)", io: "M2O",
+    perf: "11-27 二分类窗口 93.9% / 事件 70.3%",
+    pros: "极致小巧（4.8 KB 全进 8K Cache），算力极低（~3 ms）",
+    cons: "仅做二分类（抓挠 vs 活动），多类行为扩展和复杂场景上限受限于感受野",
+    status: "mid", verdict: "早期极简标杆，已升级 Tiny-MSTCN",
+  },
+  {
+    key: "dscnn", cat: "edge_dl", catLabel: "端侧轻量模型",
+    arch: "DS-CNN (MobileNet 深度可分离)", rep: "edge_kd_ds_cnn (~10 KB)", io: "M2O",
+    perf: "4套盲测抓挠事件 IoU≥0.3 F1 69.9%",
+    pros: "经典移动端轻量卷积，CMSIS-NN 原生加速友好",
+    cons: "同体积（~10 KB）下时间多尺度感受野不如空洞 TCN，F1 低 1.7pp",
+    status: "no", verdict: "架构 PK 落败于 Tiny-MSTCN",
+  },
+  {
+    key: "cnngru", cat: "edge_dl", catLabel: "端侧轻量模型",
+    arch: "Tiny-CNN + 单向 GRU", rep: "edge_kd_cnn_gru (~10 KB)", io: "M2O",
+    perf: "4套盲测抓挠事件 IoU≥0.3 F1 67.4%",
+    pros: "单向 GRU 可流式传递隐状态（仅 128B）",
+    cons: "端侧部署算子复杂（sigmoid/tanh 查表），且同体积精度垫底（67.4%）",
+    status: "no", verdict: "架构 PK 垫底，放弃",
+  },
+  {
+    key: "tiny_mstcn", cat: "edge_dl", catLabel: "端侧轻量模型",
+    arch: "Tiny-MSTCN (轻量因果 2 阶段 TCN) ⭐", rep: "n / s / m / l 全 8-bit 纯 C SDK", io: "M2O",
+    perf: "l 档 4套盲测 F1 73.2% / IoU≥0.5 68.0% · 中位 IoU 0.85 · 误差 0.4s",
+    pros: "纯 1D 深度可分离空洞卷积，全 8-bit 静态 RAM 仅 6.2 KB；2 阶段残差抗抖动，边界比 6 轴老师还准",
+    cons: "纯 3 轴无陀螺仪，单模上限约 73.2%（再涨需更多训练数据）",
+    status: "ok", verdict: "⭐ GR5515 量产定型架构（n+l 级联）",
+  },
+  {
+    key: "sym_m2m", cat: "edge_dl", catLabel: "端侧轻量模型",
+    arch: "SymTinyMSTCN-M2M (对称逐帧输出)", rep: "edge_m2m_sym_mstcn_l (57.8 KB)", io: "M2M",
+    perf: "4套盲测 IoU≥0.3 F1 55.7% / IoU≥0.5 36.3%",
+    pros: "每 2 秒推一次即可每 80ms 逐帧输出，理论上算力省 8 倍",
+    cons: "现有训练集为稀疏标注（未标区冲突）+ 丢失 6 轴老师软概率蒸馏，实测大幅落后 2s 蒸馏版",
+    status: "no", verdict: "当前稀疏数据下暂不采用",
+  },
+];
+
+interface EdgeTierRow {
+  key: string;
+  tier: string;
+  winIo: string;
+  flash: string;
+  ram: string;
+  latency: string;
+  power: string;
+  f1_03: string;
+  f1_05: string;
+  boundary: string;
+  prosCons: string;
+  rec: "star" | "ok" | "mid" | "no";
+}
+
+const EDGE_TIER_ROWS: EdgeTierRow[] = [
+  {
+    key: "n", tier: "Tiny-MSTCN-n（哨兵档）", winIo: "2s · M2O",
+    flash: "11.5 KB (4.6%)", ram: "6.2 KB (12.4%)", latency: "~8 ms (4%)", power: "0.47 mAh/天",
+    f1_03: "69.8% (FP仅32)", f1_05: "63.9%", boundary: "IoU 0.85 · ~0.4s",
+    prosCons: "极省电、误报最低；召回偏保守 → 极适合做 24h 常驻初筛哨兵", rec: "ok",
+  },
+  {
+    key: "s", tier: "Tiny-MSTCN-s（极简单模）", winIo: "2s · M2O",
+    flash: "16.4 KB (6.6%)", ram: "6.2 KB (12.4%)", latency: "~14 ms (7%)", power: "0.81 mAh/天",
+    f1_03: "71.6% (TP 196)", f1_05: "62.3%", boundary: "IoU 0.85 · 0.43/0.33s",
+    prosCons: "单模型即压进 1 mAh/天 预算，接入最简单；适合嵌入式第一版快速联调", rec: "ok",
+  },
+  {
+    key: "m", tier: "Tiny-MSTCN-m（中档）", winIo: "2s · M2O",
+    flash: "30.3 KB (12.1%)", ram: "6.2 KB (12.4%)", latency: "~45 ms (23%)", power: "2.66 mAh/天",
+    f1_03: "72.8% (TP 214)", f1_05: "65.3%", boundary: "IoU 0.84 · ~0.4s",
+    prosCons: "召回高、耗时适中；但单跑功耗超 1 mAh/天，性价比不如 n+l 级联", rec: "mid",
+  },
+  {
+    key: "l", tier: "Tiny-MSTCN-l（顶配单模）", winIo: "2s · M2O",
+    flash: "71.2 KB (28.5%)", ram: "6.2 KB (12.4%)", latency: "~88 ms (44%)", power: "5.16 mAh/天",
+    f1_03: "73.2% (TP 211 / FP 59)", f1_05: "68.0%", boundary: "IoU 0.85 · 0.43/0.38s · 1.00×",
+    prosCons: "3 轴 25Hz 精度天花板，起止误差比 6 轴老师还紧；单跑耗电略高，需配 n 档级联", rec: "ok",
+  },
+  {
+    key: "nl", tier: "⭐ n + l 两级级联（量产推荐）", winIo: "2s · M2O",
+    flash: "79.4 KB (31.8%)", ram: "6.2 KB (12.4%)", latency: "均 9ms / 峰 88ms", power: "~0.72 mAh/天",
+    f1_03: "73.2% (顶配精度)", f1_05: "68.0%", boundary: "IoU 0.85 · 0.4s · 1.00×",
+    prosCons: "静止门限 + n 哨兵唤醒 l 复核：兼得 <1 mAh/天 30天续航 + l 档最高精度，SDK 已交付", rec: "star",
+  },
+  {
+    key: "x", tier: "Tiny-MSTCN-x（顶格对照）", winIo: "2s · M2O",
+    flash: "109.8 KB (44%)", ram: "17.0 KB (34%)", latency: "~169 ms (85%)", power: "9.94 mAh/天",
+    f1_03: "72.8% (FP 77)", f1_05: "66.4%", boundary: "IoU 0.84 · 0.43/0.38s",
+    prosCons: "召回最高(217)但 3 轴信息已饱和，参数翻倍反增误报，不推荐", rec: "no",
+  },
+  {
+    key: "l4s", tier: "Tiny-MSTCN-l-4s（4s长窗对照）", winIo: "4s · M2O",
+    flash: "57.8 KB (23%)", ram: "29.2 KB (58%)", latency: "~176 ms (88%)", power: "5.16 mAh/天",
+    f1_03: "72.9% (最优阈值)", f1_05: "66.4%", boundary: "IoU 0.80 · 0.61/0.58s · 1.11×",
+    prosCons: "RAM 与耗时翻倍，4s 窗把事件边界拉胖到 1.11×，严标 F1 反而下降", rec: "no",
+  },
+  {
+    key: "m2m", tier: "SymTinyMSTCN-l-M2M（逐帧对照）", winIo: "4s · M2M",
+    flash: "57.8 KB (23%)", ram: "29.2 KB (58%)", latency: "~176 ms / 2s", power: "~2.5 mAh/天",
+    f1_03: "55.7%", f1_05: "36.3%", boundary: "IoU 0.57 · 1.17/1.98s",
+    prosCons: "当前稀疏标注数据集下背景标签冲突严重且缺少 6 轴蒸馏，不采用", rec: "no",
+  },
+];
+
+export default function ModelCatalogOverview() {
+  const [cat, setCat] = useState<string>("all");
+  const filteredArch = cat === "all" ? ARCH_ROWS : ARCH_ROWS.filter((r) => r.cat === cat);
+
+  return (
+    <Space direction="vertical" size={16} style={{ width: "100%" }}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
+        <Card size="small">
+          <Text type="secondary" style={{ fontSize: 12 }}>服务端主力（6 轴 50Hz）</Text>
+          <div style={{ fontSize: 20, fontWeight: 700, color: "#52c41a", marginTop: 2 }}>#110 ASFormer</div>
+          <Text type="secondary" style={{ fontSize: 12 }}>4套盲测 IoU≥0.3 F1 <b>77.3%</b> / IoU≥0.5 <b>69.9%</b></Text>
+        </Card>
+        <Card size="small">
+          <Text type="secondary" style={{ fontSize: 12 }}>端侧量产定型（GR5515 3 轴 25Hz）</Text>
+          <div style={{ fontSize: 20, fontWeight: 700, color: "#1677ff", marginTop: 2 }}>Tiny-MSTCN n+l 级联</div>
+          <Text type="secondary" style={{ fontSize: 12 }}>4套盲测 F1 <b>73.2%</b> / IoU≥0.5 <b>68.0%</b> · 误差 0.4s</Text>
+        </Card>
+        <Card size="small">
+          <Text type="secondary" style={{ fontSize: 12 }}>全 8-bit 纯 C 引擎实测占用</Text>
+          <div style={{ fontSize: 20, fontWeight: 700, color: "#13c2c2", marginTop: 2 }}>79.4 KB / 6.2 KB RAM</div>
+          <Text type="secondary" style={{ fontSize: 12 }}>预算 250KB Flash / 50KB RAM / 200ms（单次 ≤88ms）</Text>
+        </Card>
+        <Card size="small">
+          <Text type="secondary" style={{ fontSize: 12 }}>300 mAh / 30 天续航评估</Text>
+          <div style={{ fontSize: 20, fontWeight: 700, color: "#faad14", marginTop: 2 }}>~0.72 mAh / 天</div>
+          <Text type="secondary" style={{ fontSize: 12 }}>AI ≤1 mAh/天 + BLE 200B 打包 &lt;0.05 mAh/天</Text>
+        </Card>
+      </div>
+
+      <Card
+        size="small"
+        title="一、全路线模型架构横向对比（机器学习 vs 服务端深度学习 vs 端侧轻量架构）"
+        extra={
+          <Segmented
+            size="small"
+            value={cat}
+            onChange={(v) => setCat(String(v))}
+            options={[
+              { value: "all", label: "全部 (12)" },
+              { value: "ml", label: "传统机器学习 (2)" },
+              { value: "srv_dl", label: "服务端深度学习 (5)" },
+              { value: "edge_dl", label: "端侧轻量模型 (5)" },
+            ]}
+          />
+        }
+      >
+        <Table
+          size="small"
+          pagination={false}
+          dataSource={filteredArch}
+          scroll={{ x: 1050 }}
+          columns={[
+            {
+              title: "路线", dataIndex: "catLabel", width: 110,
+              render: (v: string, r: ArchRow) => (
+                <Tag color={r.cat === "ml" ? "default" : r.cat === "srv_dl" ? "blue" : "purple"}>{v}</Tag>
+              ),
+            },
+            {
+              title: "模型架构 & 代表版本", width: 220,
+              render: (_: unknown, r: ArchRow) => (
+                <div>
+                  <div style={{ fontWeight: 600 }}>{r.arch}</div>
+                  <div style={{ fontSize: 11.5, color: "#888" }}>{r.rep}</div>
+                </div>
+              ),
+            },
+            {
+              title: "输出形态", dataIndex: "io", width: 95,
+              render: (v: "M2O" | "M2M") => (
+                <Tag color={v === "M2M" ? "magenta" : "geekblue"}>{v === "M2M" ? "M2M 逐帧" : "M2O 整窗"}</Tag>
+              ),
+            },
+            { title: "实测性能效果", dataIndex: "perf", width: 210 },
+            { title: "核心优点", dataIndex: "pros", width: 200 },
+            { title: "核心缺点 / 局限", dataIndex: "cons", width: 220 },
+            {
+              title: "结论", width: 160,
+              render: (_: unknown, r: ArchRow) => (
+                <Tag color={r.status === "ok" ? "green" : r.status === "mid" ? "orange" : "red"} style={{ whiteSpace: "normal", lineHeight: 1.4 }}>
+                  {r.verdict}
+                </Tag>
+              ),
+            },
+          ]}
+        />
+      </Card>
+
+      <Card
+        size="small"
+        title="二、端侧 Tiny-MSTCN 同架构不同尺寸与窗口规格选型表（GR5515 预算：Flash ≤250KB / RAM ≤50KB / 耗时 ≤200ms / AI ≤1mAh/天）"
+      >
+        <Table
+          size="small"
+          pagination={false}
+          dataSource={EDGE_TIER_ROWS}
+          scroll={{ x: 1100 }}
+          columns={[
+            {
+              title: "规格档位", dataIndex: "tier", width: 200,
+              render: (v: string, r: EdgeTierRow) => (
+                <span style={{ fontWeight: r.rec === "star" ? 700 : 600, color: r.rec === "star" ? "#52c41a" : undefined }}>{v}</span>
+              ),
+            },
+            {
+              title: "窗 / 形态", dataIndex: "winIo", width: 95,
+              render: (v: string) => <Tag color={v.includes("M2M") ? "magenta" : "geekblue"}>{v}</Tag>,
+            },
+            { title: "Flash (全8-bit)", dataIndex: "flash", width: 120 },
+            { title: "静态 RAM", dataIndex: "ram", width: 115 },
+            { title: "GR5515 耗时", dataIndex: "latency", width: 115 },
+            { title: "日均 AI 功耗", dataIndex: "power", width: 105 },
+            { title: "IoU≥0.3 F1", dataIndex: "f1_03", width: 135 },
+            { title: "IoU≥0.5 F1", dataIndex: "f1_05", width: 85 },
+            { title: "中位 IoU / 误差", dataIndex: "boundary", width: 145 },
+            { title: "优缺点 & 推荐定位", dataIndex: "prosCons", width: 240 },
+          ]}
+        />
+      </Card>
+    </Space>
+  );
+}
