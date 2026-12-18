@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
-  Alert, AutoComplete, Button, Checkbox, DatePicker, Descriptions, Divider, Dropdown, Input, InputNumber, Modal, Popover, Popconfirm, Progress, Radio, Segmented, Select, Slider, Space, Table, Tabs,
+  Alert, AutoComplete, Button, Checkbox, Collapse, DatePicker, Descriptions, Divider, Dropdown, Input, InputNumber, Modal, Popover, Popconfirm, Progress, Radio, Segmented, Select, Slider, Space, Table, Tabs,
   Tag, Tooltip, Typography, message,
 } from "antd";
 import dayjs from "dayjs";
@@ -27,10 +27,16 @@ import DataPoolPanel from "@/components/DataPoolPanel";
 import TestPoolPanel from "@/components/TestPoolPanel";
 import { markPoolItems, type PoolReviewMark } from "@/api/dataPool";
 import ClassCompare from "@/components/ClassCompare";
+import ClassPhysicsEda from "@/components/ClassPhysicsEda";
+import PhysicsGateTuner from "@/components/PhysicsGateTuner";
 import type { LabelDefinition, Task } from "@/types";
 import {
   type DatasetCheck,
   checkDataset,
+  checkDatasetSegments,
+  globalCheckItems,
+  removeDatasetSegments,
+  syncDatasetConflicts,
   datasetStats,
   type LabelStats,
   type LabelTreeNode,
@@ -86,7 +92,7 @@ const SEG_STATE_META: Record<SegReviewState, { color: string; label: string; hin
 };
 const segStateOf = (r: DatasetSegment): SegReviewState =>
   r.item_id == null ? "unmatched" : ((r.review_state ?? "none") as SegReviewState);
-const segKey = (r: DatasetSegment) => `${r.task_id}-${r.start}-${r.label}`;
+const segKey = (r: DatasetSegment) => r.seg_key ?? `${r.task_id}|${r.start}|${r.end}|${leafOf(r)}`;
 
 const EXPORT_RANGE_KEY = "export-date-range";
 
@@ -215,9 +221,21 @@ export default function Training() {
   const qc = useQueryClient();
   // 项目页的「两版对比」直接跳到这里，带 ?tab=cmp&ab=1&project=ID：
   // 落在模型对比页签、默认打开两个版本互比、并预填这个项目
-  const [params] = useSearchParams();
+  const [params, setParams] = useSearchParams();
   const [tab, setTab] = useState(params.get("tab") || "cmp");
-  const [poolKind, setPoolKind] = useState<"train" | "test">("train");
+  const [expandedLabelDs, setExpandedLabelDs] = useState<Record<string, boolean>>({});
+  const [poolKind, setPoolKind] = useState<"train" | "test">(params.get("pool") === "test" ? "test" : "train");
+  const initDsRef = useRef<string | null>(params.get("ds"));
+  const initTaskRef = useRef<{ taskId: number; seekMs: number | null; segId: number | null; labelId: number | null } | null>(
+    params.get("task")
+      ? {
+          taskId: Number(params.get("task")),
+          seekMs: params.get("seek") != null ? Number(params.get("seek")) : null,
+          segId: params.get("seg") != null ? Number(params.get("seg")) : null,
+          labelId: params.get("labelId") != null ? Number(params.get("labelId")) : null,
+        }
+      : null
+  );
   const abMode = params.get("ab") === "1";
   const abProject = Number(params.get("project")) || undefined;
   const { data: datasets, isLoading: loadingDs } = useQuery({ queryKey: ["train-datasets"], queryFn: listDatasets });
@@ -347,7 +365,26 @@ export default function Training() {
     votes.forEach((m, name) => {
       out.set(name, [...m.entries()].sort((a, b) => b[1] - a[1])[0][0]);
     });
-    return (name: string) => out.get(name);
+    const fallback: Record<string, string> = {
+      "喘气": "#08979c",
+      "小跑": "#d48806",
+      "玩耍": "#eb2f96",
+      "溜达": "#ad6800",
+      "叼物": "#531dab",
+      "拔河": "#722ed1",
+      "趴卧": "#4a6572",
+    };
+    return (name: string) => {
+      const exact = out.get(name);
+      if (exact) return exact;
+      if (name.includes("-")) {
+        const idx = name.indexOf("-");
+        const root = name.slice(0, idx);
+        const sub = name.slice(idx + 1);
+        return out.get(sub) ?? fallback[sub] ?? out.get(root);
+      }
+      return fallback[name];
+    };
   }, [allLabels]);
 
   const [exportOpen, setExportOpen] = useState(false);
@@ -468,7 +505,7 @@ export default function Training() {
     return (taskId: number, start: string) => m.get(`${taskId}|${start}`);
   }, [dsSegs]);
 
-  const [segLabel, setSegLabel] = useState<string | null>(null);
+  const [segLabel, setSegLabel] = useState<string | null>(() => params.get("segLabel"));
   // 核对数据集时发现要改起止，直接把工作台开在这一页——不然得记下任务号，
   // 切到项目/任务页翻出来，再拖进度条找那一刻
   const [wsTask, setWsTask] = useState<Task | null>(null);
@@ -478,13 +515,23 @@ export default function Training() {
   const userId = useAuthStore((st) => st.userInfo?.id);
   // item：从数据池点「看」——打开就循环那一段（波形浮窗弹出来，能直接改类别 / 起止），片段列表只看那一类
   const [wsSeg, setWsSeg] = useState<{ id: number; labelId: number } | null>(null);
-  const openTask = async (taskId: number, seekMs?: number | null, item?: { id: number; labelId: number }) => {
+  const openTask = async (
+    taskId: number,
+    seekMs?: number | null,
+    item?: { id: number; labelId?: number; labelName?: string }
+  ) => {
     setWsOpening(taskId);
     try {
       const t = await getTask(taskId);
-      setWsLabels(await listLabels(t.project_id));
-      setWsSeg(item ?? null);
+      const lbs = await listLabels(t.project_id);
+      setWsLabels(lbs);
       if (item) {
+        const lid = item.labelId ?? lbs.find((l) => l.display_name === item.labelName)?.id;
+        setWsSeg(lid != null ? { id: item.id, labelId: lid } : null);
+      } else {
+        setWsSeg(null);
+      }
+      if (item || seekMs != null) {
         try {
           sessionStorage.removeItem(`seg-panel:${taskId}`);
         } catch {
@@ -508,17 +555,287 @@ export default function Training() {
       setChecking(false);
     }
   };
+  // 数据集详情工作区：保持与最新 datasets 列表同步（拿掉片段后统计实时刷新）
+  const activeDs = useMemo(
+    () => (dsDetail ? datasets?.find((x) => x.name === dsDetail.name) ?? dsDetail : null),
+    [dsDetail, datasets]
+  );
+  const [dsDetailTab, setDsDetailTab] = useState<"segments" | "health" | "models">(() => { const v = params.get("dsTab"); return v === "health" || v === "models" ? v : "segments"; });
+  // 训练数据集列表筛选
+  const [dsFilterKind, setDsFilterKind] = useState<"all" | "active" | "hardneg" | "archived" | "public">("all");
+  const [dsFilterSite, setDsFilterSite] = useState<string | null>(null);
+  const [dsFilterSize, setDsFilterSize] = useState<string | null>(null);
+  const [dsFilterWear, setDsFilterWear] = useState<string | null>(null);
+  const [dsFilterHz, setDsFilterHz] = useState<string | null>(null);
+  const [dsFilterKw, setDsFilterKw] = useState("");
+  const [segDog, setSegDog] = useState<string | null>(() => params.get("segDog"));
+  const [segSite, setSegSite] = useState<string | null>(() => params.get("segSite"));
+  const [segDateRange, setSegDateRange] = useState<[dayjs.Dayjs | null, dayjs.Dayjs | null] | null>(() => {
+    const f = params.get("segFrom");
+    const t = params.get("segTo");
+    if (!f && !t) return null;
+    return [f ? dayjs(f) : null, t ? dayjs(t) : null];
+  });
+  const [segChecked, setSegChecked] = useState<"all" | "yes" | "no">(() => { const v = params.get("segChecked"); return v === "all" || v === "yes" || v === "no" ? v : "all"; });
+  const [segGroupByTask, setSegGroupByTask] = useState(() => params.get("segGrp") !== "0");
+  const [segShortOnly, setSegShortOnly] = useState(() => params.get("segShort") === "1");
+  const [segDirtyOnly, setSegDirtyOnly] = useState(() => params.get("segDirty") === "1");
+  const [segState, setSegState] = useState<SegReviewState | "all">(() => (params.get("segState") as SegReviewState | "all") || "all");
+  const [segPage, setSegPage] = useState<number>(() => Math.max(1, Number(params.get("segPage")) || 1));
+  const [lastViewedGroupKey, setLastViewedGroupKey] = useState<string | null>(() => params.get("lvg"));
+  const [lastViewedSegKey, setLastViewedSegKey] = useState<string | null>(() => params.get("lvs"));
+  const [segMutating, setSegMutating] = useState(false);
+  const openDsDetail = (d: TrainDataset) => {
+    if (dsDetail?.name === d.name) {
+      setDsDetail(null);
+      return;
+    }
+    setCheckRes(null);
+    setSegLabel(null);
+    setSegDog(null);
+    setSegSite(null);
+    setSegDateRange(null);
+    setLastViewedGroupKey(null);
+    setLastViewedSegKey(null);
+    setSegPage(1);
+    setSegChecked("all");
+    setSegShortOnly(false);
+    setSegState("all");
+    setPickedSegKeys([]);
+    setDsDetailTab("segments");
+    setDsDetail(d);
+  };
+  // 刷新恢复：从 URL 自动还原打开的数据集与工作台任务
+  useEffect(() => {
+    if (!initDsRef.current || !datasets?.length) return;
+    const found = datasets.find((x) => x.name === initDsRef.current);
+    initDsRef.current = null;
+    if (found) setDsDetail(found);
+  }, [datasets]);
+
+  useEffect(() => {
+    const t = initTaskRef.current;
+    if (!t || !Number.isFinite(t.taskId) || t.taskId <= 0) return;
+    initTaskRef.current = null;
+    void openTask(
+      t.taskId,
+      t.seekMs,
+      t.segId != null && t.labelId != null ? { id: t.segId, labelId: t.labelId } : undefined
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // 双向同步当前页面状态到 URL，刷新后原样回到当前页面
+  useEffect(() => {
+    const next = new URLSearchParams();
+    next.set("tab", tab);
+    if (abMode) next.set("ab", "1");
+    if (abProject) next.set("project", String(abProject));
+    if (tab === "pool" && poolKind === "test") next.set("pool", "test");
+    if (tab === "ds" && activeDs) {
+      next.set("ds", activeDs.name);
+      if (dsDetailTab !== "segments") next.set("dsTab", dsDetailTab);
+      if (segLabel) next.set("segLabel", segLabel);
+      if (segDog) next.set("segDog", segDog);
+      if (segSite) next.set("segSite", segSite);
+      if (segDateRange?.[0]) next.set("segFrom", segDateRange[0].format("YYYY-MM-DD"));
+      if (segDateRange?.[1]) next.set("segTo", segDateRange[1].format("YYYY-MM-DD"));
+      if (segChecked !== "all") next.set("segChecked", segChecked);
+      if (!segGroupByTask) next.set("segGrp", "0");
+      if (segShortOnly) next.set("segShort", "1");
+      if (segDirtyOnly) next.set("segDirty", "1");
+      if (segState !== "all") next.set("segState", segState);
+      if (segPage > 1) next.set("segPage", String(segPage));
+      if (lastViewedGroupKey) next.set("lvg", lastViewedGroupKey);
+      if (lastViewedSegKey) next.set("lvs", lastViewedSegKey);
+    }
+    if (wsTask) {
+      next.set("task", String(wsTask.id));
+      if (wsSeg) {
+        next.set("seg", String(wsSeg.id));
+        next.set("labelId", String(wsSeg.labelId));
+      } else if (wsSeekMs != null) {
+        next.set("seek", String(Math.round(wsSeekMs)));
+      }
+    }
+    const curStr = params.toString();
+    const nextStr = next.toString();
+    if (curStr !== nextStr) {
+      setParams(next, { replace: true });
+    }
+  }, [tab, poolKind, abMode, abProject, activeDs, dsDetailTab, segLabel, segDog, segSite, segDateRange, segChecked, segGroupByTask, segShortOnly, segDirtyOnly, segState, segPage, lastViewedGroupKey, lastViewedSegKey, wsTask, wsSeg, wsSeekMs, params, setParams]);
+
   // 数据池复审：在数据集里一条条看，标「已入池 / 看过没放 / 错乱 / 没看过」
-  const [segState, setSegState] = useState<SegReviewState | "all">("all");
   const [pickedSegKeys, setPickedSegKeys] = useState<string[]>([]);
   const [markingPool, setMarkingPool] = useState(false);
+  const segDogOptions = useMemo(
+    () => Array.from(new Set((dsSegs?.rows ?? []).map((r) => r.dog_name).filter(Boolean) as string[])).sort(),
+    [dsSegs]
+  );
+  const segSiteOptions = useMemo(
+    () => Array.from(new Set((dsSegs?.rows ?? []).map((r) => r.site_name).filter(Boolean) as string[])).sort(),
+    [dsSegs]
+  );
+  // 先按类别/狗/场地/日期/时长/数据池筛选（不含抽检状态），保证分组统计总数与已看进度永远稳定不跳变
+  const segBaseRows = useMemo(() => {
+    const dFrom = segDateRange?.[0]?.format("YYYY-MM-DD") ?? null;
+    const dTo = segDateRange?.[1]?.format("YYYY-MM-DD") ?? null;
+    return (dsSegs?.rows ?? [])
+      .filter((r) => {
+        if (segLabel && leafOf(r) !== segLabel) return false;
+        if (segState !== "all" && segStateOf(r) !== segState) return false;
+        if (segDog && r.dog_name !== segDog) return false;
+        if (segSite && r.site_name !== segSite) return false;
+        if (segShortOnly && !(r.seconds != null && r.seconds < 2)) return false;
+        if (segDirtyOnly && !r.dirty_reason) return false;
+        if (dFrom || dTo) {
+          const day = (r.start || "").slice(0, 10);
+          if (dFrom && day < dFrom) return false;
+          if (dTo && day > dTo) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        if (segDirtyOnly) {
+          const sa = a.dirty_level === "error" ? 2 : a.dirty_level === "warning" ? 1 : 0;
+          const sb = b.dirty_level === "error" ? 2 : b.dirty_level === "warning" ? 1 : 0;
+          if (sb !== sa) return sb - sa;
+          return (b.seconds ?? 0) - (a.seconds ?? 0);
+        }
+        return String(b.start || "").localeCompare(String(a.start || ""));
+      });
+  }, [dsSegs, segLabel, segState, segDog, segSite, segDateRange, segShortOnly, segDirtyOnly]);
+
   const segRows = useMemo(
     () =>
-      (dsSegs?.rows ?? []).filter(
-        (r) => (!segLabel || leafOf(r) === segLabel) && (segState === "all" || segStateOf(r) === segState)
-      ),
-    [dsSegs, segLabel, segState]
+      segBaseRows.filter((r) => {
+        const isJustViewed = lastViewedSegKey && segKey(r) === lastViewedSegKey;
+        if (segChecked !== "all" && !isJustViewed && (segChecked === "yes" ? !r.checked : !!r.checked)) return false;
+        return true;
+      }),
+    [segBaseRows, segChecked, lastViewedSegKey]
   );
+
+  const groupedSegRows = useMemo(() => {
+    const map = new Map<string, {
+      groupKey: string;
+      task_id: number;
+      sample_code: string;
+      dog_name: string | null | undefined;
+      dog_size: string | null | undefined;
+      site_name: string | null | undefined;
+      leaf: string;
+      rows: DatasetSegment[];
+      keys: string[];
+      checkedCount: number;
+      totalSeconds: number;
+      firstStart: string;
+      lastEnd: string;
+    }>();
+    for (const r of segBaseRows) {
+      const leaf = leafOf(r);
+      const gk = `${r.task_id}|${leaf}`;
+      const cur = map.get(gk);
+      const k = segKey(r);
+      if (!cur) {
+        map.set(gk, {
+          groupKey: gk,
+          task_id: r.task_id,
+          sample_code: r.sample_code,
+          dog_name: r.dog_name,
+          dog_size: r.dog_size,
+          site_name: r.site_name,
+          leaf,
+          rows: [r],
+          keys: [k],
+          checkedCount: r.checked ? 1 : 0,
+          totalSeconds: r.seconds ?? 0,
+          firstStart: r.start || "",
+          lastEnd: r.end || "",
+        });
+      } else {
+        cur.rows.push(r);
+        cur.keys.push(k);
+        if (r.checked) cur.checkedCount += 1;
+        cur.totalSeconds = Math.round((cur.totalSeconds + (r.seconds ?? 0)) * 100) / 100;
+        if (r.start && (!cur.firstStart || r.start < cur.firstStart)) cur.firstStart = r.start;
+        if (r.end && (!cur.lastEnd || r.end > cur.lastEnd)) cur.lastEnd = r.end;
+      }
+    }
+    return Array.from(map.values())
+      .filter((g) => {
+        if (segChecked === "all") return true;
+        if (lastViewedGroupKey && g.groupKey === lastViewedGroupKey) return true;
+        if (segChecked === "yes") return g.checkedCount === g.rows.length;
+        return g.checkedCount < g.rows.length;
+      })
+      .sort((a, b) => (b.lastEnd || b.firstStart).localeCompare(a.lastEnd || a.firstStart));
+  }, [segBaseRows, segChecked, lastViewedGroupKey]);
+  const { dsItemIdSet, checkedItemIdSet, dsItemKeyById } = useMemo(() => {
+    const idSet = new Set<number>();
+    const ckSet = new Set<number>(dsSegs?.global_checked_item_ids ?? []);
+    const keyById = new Map<number, string[]>();
+    for (const r of dsSegs?.rows ?? []) {
+      if (r.item_id != null) {
+        idSet.add(r.item_id);
+        const list = keyById.get(r.item_id);
+        const k = segKey(r);
+        if (list) list.push(k);
+        else keyById.set(r.item_id, [k]);
+        if (r.checked) ckSet.add(r.item_id);
+      }
+    }
+    return { dsItemIdSet: idSet, checkedItemIdSet: ckSet, dsItemKeyById: keyById };
+  }, [dsSegs]);
+  const checkChainRef = useRef<Promise<unknown>>(Promise.resolve());
+  const toggleCheckSegs = (keys: string[], checked: boolean) => {
+    if (!activeDs || !keys.length) return;
+    const dsName = activeDs.name;
+    const keySet = new Set(keys);
+    // 乐观更新：瞬间亮绿「✓ 已抽检」
+    qc.setQueryData(["dataset-segments", dsName], (old: typeof dsSegs) => {
+      if (!old) return old;
+      const rows = old.rows.map((r) =>
+        keySet.has(segKey(r))
+          ? { ...r, checked, checked_scope: checked ? ("local" as const) : null, checked_source: checked ? dsName : null }
+          : r
+      );
+      const n_checked = rows.filter((r) => r.checked).length;
+      return { ...old, rows, n_checked };
+    });
+    const iids = (dsSegs?.rows ?? [])
+      .filter((r) => keySet.has(segKey(r)) && r.item_id != null)
+      .map((r) => r.item_id!);
+    // 串行化写入队列：防止连续看多条或关闭工作台时的拉取把刚写好的抽检覆盖掉
+    checkChainRef.current = checkChainRef.current
+      .catch(() => {})
+      .then(async () => {
+        setSegMutating(true);
+        try {
+          await checkDatasetSegments(dsName, keys, checked, iids);
+        } catch (err) {
+          message.error(`保存抽检状态失败：${(err as Error)?.message || "网络异常"}`);
+          await qc.invalidateQueries({ queryKey: ["dataset-segments", dsName] });
+        } finally {
+          setSegMutating(false);
+        }
+      });
+  };
+  const removeSegs = async (keys: string[]) => {
+    if (!activeDs || !keys.length) return;
+    setSegMutating(true);
+    try {
+      const res = await removeDatasetSegments(activeDs.name, keys);
+      message.success(`已从数据集拿掉 ${res.removed} 条片段（剩余 ${res.n_segments} 段 / ${res.total_hours}h）`);
+      setPickedSegKeys((prev) => prev.filter((k) => !keys.includes(k)));
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["dataset-segments", activeDs.name] }),
+        qc.invalidateQueries({ queryKey: ["train-datasets"] }),
+      ]);
+    } finally {
+      setSegMutating(false);
+    }
+  };
   const segCounts = useMemo(() => {
     const c: Record<SegReviewState, number> = { in: 0, seen: 0, bad: 0, none: 0, unmatched: 0 };
     for (const r of dsSegs?.rows ?? []) c[segStateOf(r)] += 1;
@@ -1097,6 +1414,155 @@ export default function Training() {
       return {};
     }
   };
+  const modelsByDataset = useMemo(() => {
+    const map = new Map<string, ModelVersion[]>();
+    for (const v of versions ?? []) {
+      if (v.status === "failed") continue;
+      const sp = specOf(v);
+      const names = new Set<string>();
+      if (typeof sp.date === "string" && sp.date) names.add(sp.date);
+      if (Array.isArray(sp.extra_datasets)) {
+        for (const ex of sp.extra_datasets as { date?: string }[]) {
+          if (ex && typeof ex.date === "string" && ex.date) names.add(ex.date);
+        }
+      }
+      for (const nm of names) {
+        const arr = map.get(nm) ?? [];
+        arr.push(v);
+        map.set(nm, arr);
+      }
+    }
+    for (const arr of map.values()) arr.sort((a, b) => b.id - a.id);
+    return map;
+  }, [versions]);
+
+  const DATASET_ZH_MAP: Record<string, string> = {
+    pool_blw_core_50hz: "博朗旺·中大犬核心主池",
+    pool_blw_eat_50hz: "博朗旺·进食负例",
+    pool_blw_drink_50hz: "博朗旺·饮水负例",
+    pool_blw_chew_50hz: "博朗旺·啃负例",
+    pool_blw_lick_50hz: "博朗旺·舔负例",
+    pool_blw_shake_50hz: "博朗旺·甩头抖身负例",
+    pool_sz_small_50hz: "深圳雷诺·小型犬",
+    pool_sz_medlarge_50hz: "深圳雷诺·中大型犬",
+    pool_yp_small_50hz: "影棚·小型犬",
+    pool_yp_medlarge_50hz: "影棚·中大型犬",
+    pool_latest_20261120_165839: "历史快照·1120综合池",
+    ds_old_0828: "早期影棚·0828",
+    ds_old_0811_0827: "早期影棚·0811-0827",
+    ds_old1_0714_0729: "早期影棚·0714-0729 (16Hz)",
+    pub_vehkaoja2022: "公开·Vehkaoja犬行为(项圈)",
+    pub_vehkaoja2022_back: "公开·Vehkaoja犬行为(背部)",
+    pub_marcato2023: "公开·Marcato犬姿态(项圈)",
+    pub_marcato2023_back: "公开·Marcato犬姿态(背部)",
+    pub_marcato2023_chest: "公开·Marcato犬姿态(胸背)",
+  };
+
+  const datasetZhName = (name: string): string => {
+    if (DATASET_ZH_MAP[name]) return DATASET_ZH_MAP[name];
+    const parts: string[] = [];
+    if (name.includes("_blw_")) parts.push("博朗旺");
+    else if (name.includes("_sz_")) parts.push("深圳雷诺");
+    else if (name.includes("_yp_")) parts.push("影棚");
+    else if (name.startsWith("pub_")) parts.push("公开数据集");
+    if (name.includes("small")) parts.push("小型犬");
+    else if (name.includes("medlarge")) parts.push("中大型犬");
+    else if (name.includes("core")) parts.push("核心主池");
+    else if (name.includes("eat")) parts.push("进食负例");
+    else if (name.includes("drink")) parts.push("饮水负例");
+    else if (name.includes("chew")) parts.push("啃负例");
+    else if (name.includes("lick")) parts.push("舔负例");
+    else if (name.includes("shake")) parts.push("甩头抖身负例");
+    return parts.join("·");
+  };
+
+  const datasetDisplayLabel = (x: TrainDataset): string => {
+    const zh = datasetZhName(x.name);
+    const head = zh ? `${zh}（${x.name}）` : x.name;
+    return `${head} · ${x.n_segments}段 · ${x.total_hours}h`;
+  };
+
+  const datasetTagsOf = (d: TrainDataset): { label: string; color?: string }[] => {
+    const out: { label: string; color?: string }[] = [];
+    const n = d.name;
+    const note = d.note ?? "";
+    if (d.scope === "public" || d.public) {
+      out.push({ label: "公开", color: "cyan" });
+      return out;
+    }
+    if (d.archived || n.startsWith("ds_old") || n.startsWith("pool_latest_")) {
+      out.push({ label: "历史归档", color: "gold" });
+      if (n.startsWith("ds_old")) out.push({ label: "公司影棚", color: "purple" });
+      else if (n.startsWith("pool_latest_")) out.push({ label: "全场地旧快照", color: "geekblue" });
+      return out;
+    }
+    if (n.includes("_blw_") || note.includes("博朗旺")) out.push({ label: "狗场·佛山博朗旺", color: "geekblue" });
+    else if (n.includes("_yp_") || note.includes("影棚")) out.push({ label: "公司影棚", color: "purple" });
+    else if (n.includes("_sz_") || note.includes("深圳")) out.push({ label: "狗场·深圳雷诺", color: "cyan" });
+
+    if (n.includes("_core_")) out.push({ label: "核心主集", color: "blue" });
+    else if (n.includes("_small_") || note.includes("小型犬")) out.push({ label: "小型犬", color: "lime" });
+    else if (n.includes("_medlarge_") || note.includes("中大型犬")) out.push({ label: "中大型犬", color: "gold" });
+    else if (n.includes("_sz_")) out.push({ label: "全犬6只", color: "green" });
+
+    if (n.includes("_drink_")) out.push({ label: "饮水负例", color: "blue" });
+    else if (n.includes("_eat_")) { out.push({ label: "进食负例", color: "orange" }); out.push({ label: "限3h", color: "volcano" }); }
+    else if (n.includes("_chew_")) out.push({ label: "啃咬负例", color: "red" });
+    else if (n.includes("_lick_")) out.push({ label: "舔毛负例", color: "magenta" });
+    else if (n.includes("_shake_")) out.push({ label: "甩头/蹭负例", color: "green" });
+    return out;
+  };
+
+  const shortDateRange = (a?: string | null, b?: string | null) => {
+    if (!a && !b) return "全部日期";
+    const s1 = String(a || "").slice(0, 10);
+    const s2 = String(b || "").slice(0, 10);
+    if (s1 && s2 && s1 === s2) return s1.slice(5);
+    if (s1 && s2 && s1.slice(0, 4) === s2.slice(0, 4)) return `${s1.slice(5)}~${s2.slice(5)}`;
+    const fmt = (x: string) => (x.length >= 10 ? `${x.slice(2, 4)}/${x.slice(5)}` : x || "…");
+    return `${fmt(s1)}~${fmt(s2)}`;
+  };
+
+  const wearBadgeOf = (d: TrainDataset) => {
+    const pos = d.wear_position || (d.name.includes("_back") ? "背部" : d.name.includes("_chest") ? "胸部" : "颈部");
+    const color = pos === "背部" ? "magenta" : pos === "胸部" ? "volcano" : "blue";
+    return <Tag color={color} style={{ marginRight: 0 }}>佩戴:{pos}</Tag>;
+  };
+
+  const hzBadgeOf = (d: TrainDataset) => {
+    const raw = d.sample_rate_hz ?? {};
+    const entries = Object.entries(raw).filter(([, cnt]) => cnt > 0);
+    if (!entries.length) return null;
+    const toNom = (hz: number) => (hz >= 80 ? 100 : hz >= 40 ? 50 : hz >= 28 ? 31 : hz >= 20.5 ? 25 : hz > 0 ? 16 : 0);
+    const nomMap = new Map<number, number>();
+    for (const [k, cnt] of entries) {
+      const hz = Number(k);
+      if (!Number.isFinite(hz) || hz <= 0) continue;
+      const nom = toNom(hz);
+      nomMap.set(nom, (nomMap.get(nom) ?? 0) + cnt);
+    }
+    const noms = [...nomMap.entries()].sort((a, b) => b[0] - a[0]);
+    if (!noms.length) return null;
+    const detail = entries
+      .sort((a, b) => Number(b[0]) - Number(a[0]))
+      .map(([k, cnt]) => `${k}Hz: ${cnt} 任务`)
+      .join("\n");
+    if (noms.length === 1) {
+      const hz = noms[0][0];
+      const color = hz === 100 ? "cyan" : hz === 50 ? "green" : "blue";
+      return (
+        <Tooltip title={<span style={{ whiteSpace: "pre-line" }}>{`纯 ${hz}Hz 采样\n${detail}`}</span>}>
+          <Tag color={color} style={{ marginLeft: 4, marginRight: 0 }}>{hz}Hz</Tag>
+        </Tooltip>
+      );
+    }
+    const label = `混合 ${noms.map(([h]) => h).join("/")}Hz`;
+    return (
+      <Tooltip title={<span style={{ whiteSpace: "pre-line" }}>{`混合采样率（按名义档位归类）\n${detail}`}</span>}>
+        <Tag color="orange" style={{ marginLeft: 4, marginRight: 0 }}>{label}</Tag>
+      </Tooltip>
+    );
+  };
   /** 「再训一版」：照这条记录的数据集和配置（模型、轴数、采样率、一起训的数据集、归并表、
    *  端侧尺寸……）打开训练弹窗，「方向无关」默认勾上。确认后提交，原来那版不动 */
   const retrainFrom = (v: ModelVersion) => {
@@ -1491,11 +1957,80 @@ export default function Training() {
             children: <ClassCompare />,
           },
           {
+            key: "eda",
+            label: "🔬 物理特性 EDA",
+            children: (
+              <ClassPhysicsEda
+                availableDatasets={(datasets ?? []).map((x) => x.name)}
+                onOpenTask={(tid) => openTask(tid)}
+              />
+            ),
+          },
+          {
+            key: "gate",
+            label: "🎛️ 门控调试",
+            children: (
+              <PhysicsGateTuner
+                onOpenTask={(tid, seekMs, item) => openTask(tid, seekMs, item)}
+              />
+            ),
+          },
+          {
             key: "ds",
             label: "训练数据集",
             children: (
               <>
-                <Space style={{ marginBottom: 12 }}>
+                {(() => {
+                  const sortedDatasets = [...(datasets ?? [])].sort((a, b) => {
+                    const tier = (d: TrainDataset) =>
+                      d.scope === "public" || !!d.public ? 2
+                      : (d.archived || d.name.startsWith("ds_old") || d.name.startsWith("pool_latest_")) ? 1 : 0;
+                    const ta = tier(a), tb = tier(b);
+                    if (ta !== tb) return ta - tb;
+                    if (ta === 2) return a.name.localeCompare(b.name);
+                    return String(b.exported_at ?? "").localeCompare(String(a.exported_at ?? ""));
+                  });
+                  const hasDsFilter = dsFilterKind !== "all" || !!dsFilterSite || !!dsFilterSize || !!dsFilterWear || !!dsFilterHz || !!dsFilterKw.trim();
+                  const filteredDatasets = sortedDatasets.filter((d) => {
+                    const n = d.name;
+                    const note = d.note ?? "";
+                    const isPub = d.scope === "public" || !!d.public;
+                    const isArch = !isPub && (!!d.archived || n.startsWith("ds_old") || n.startsWith("pool_latest_"));
+                    const isHardNeg = !isPub && !isArch && (n.includes("_drink_") || n.includes("_eat_") || n.includes("_chew_") || n.includes("_lick_") || n.includes("_shake_"));
+                    if (dsFilterKind === "active" && (isPub || isArch)) return false;
+                    if (dsFilterKind === "hardneg" && !isHardNeg) return false;
+                    if (dsFilterKind === "archived" && !isArch) return false;
+                    if (dsFilterKind === "public" && !isPub) return false;
+
+                    if (dsFilterSite) {
+                      const tags = datasetTagsOf(d).map((t) => t.label);
+                      if (!tags.includes(dsFilterSite)) return false;
+                    }
+                    if (dsFilterSize) {
+                      const tags = datasetTagsOf(d).map((t) => t.label);
+                      const isMedLarge = tags.includes("中大型犬") || (n.includes("_blw_") && !isPub);
+                      const isSmall = tags.includes("小型犬");
+                      if (dsFilterSize === "small" && !isSmall) return false;
+                      if (dsFilterSize === "medlarge" && !isMedLarge) return false;
+                    }
+                    if (dsFilterWear) {
+                      const pos = d.wear_position || (n.includes("_back") ? "背部" : n.includes("_chest") ? "胸部" : "颈部");
+                      if (pos !== dsFilterWear) return false;
+                    }
+                    if (dsFilterHz) {
+                      const keys = Object.keys(d.sample_rate_hz ?? {});
+                      if (dsFilterHz === "50" && !(keys.length === 1 && keys[0] === "50")) return false;
+                      if (dsFilterHz === "100" && !(keys.length === 1 && keys[0] === "100")) return false;
+                      if (dsFilterHz === "mixed" && (keys.length === 1 && (keys[0] === "50" || keys[0] === "100"))) return false;
+                    }
+                    const kw = dsFilterKw.trim().toLowerCase();
+                    if (kw && !`${n} ${note} ${d.public?.cite ?? ""}`.toLowerCase().includes(kw)) return false;
+                    return true;
+                  });
+                  const dsTableEl = (
+                    <>
+
+                <Space style={{ marginBottom: 10 }} wrap>
                   <Button type="primary" onClick={() => setExportOpen(true)}>
                     导出新数据集
                   </Button>
@@ -1503,15 +2038,121 @@ export default function Training() {
                     类别统计{pickedDs.length ? `（选中 ${pickedDs.length} 份）` : "（全部）"}
                   </Button>
                   <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    导出到 NAS 的 data_train/&lt;名字&gt;/。可以只用审核通过的任务，也可以按片段取——
-                    人确认过的那些（审了一半的任务也能用）。勾选几份可以合起来看类别够不够。
+                    导出到 NAS 的 data_train/&lt;名字&gt;/。勾选几份可合并看类别统计。
                   </Typography.Text>
                 </Space>
+                <div
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    gap: 8,
+                    marginBottom: 10,
+                    padding: "8px 10px",
+                    borderRadius: 6,
+                    background: "rgba(255,255,255,0.025)",
+                    border: "1px solid #2a2a2a",
+                  }}
+                >
+                  <Segmented
+                    size="small"
+                    value={dsFilterKind}
+                    onChange={(v) => setDsFilterKind(v as "all" | "active" | "hardneg" | "archived" | "public")}
+                    options={[
+                      { label: `全部 (${sortedDatasets.length})`, value: "all" },
+                      { label: "自采新集", value: "active" },
+                      { label: "负例专项", value: "hardneg" },
+                      { label: "历史归档", value: "archived" },
+                      { label: "公开数据集", value: "public" },
+                    ]}
+                  />
+                  <Select
+                    allowClear
+                    size="small"
+                    placeholder="按场地"
+                    style={{ width: 145 }}
+                    value={dsFilterSite ?? undefined}
+                    onChange={(v) => setDsFilterSite(v ?? null)}
+                    options={[
+                      { value: "狗场·佛山博朗旺", label: "狗场·佛山博朗旺" },
+                      { value: "狗场·深圳雷诺", label: "狗场·深圳雷诺" },
+                      { value: "公司影棚", label: "公司影棚" },
+                    ]}
+                  />
+                  <Select
+                    allowClear
+                    size="small"
+                    placeholder="按体型"
+                    style={{ width: 110 }}
+                    value={dsFilterSize ?? undefined}
+                    onChange={(v) => setDsFilterSize(v ?? null)}
+                    options={[
+                      { value: "small", label: "小型犬" },
+                      { value: "medlarge", label: "中大型犬" },
+                    ]}
+                  />
+                  <Select
+                    allowClear
+                    size="small"
+                    placeholder="按佩戴"
+                    style={{ width: 100 }}
+                    value={dsFilterWear ?? undefined}
+                    onChange={(v) => setDsFilterWear(v ?? null)}
+                    options={[
+                      { value: "颈部", label: "佩戴:颈部" },
+                      { value: "背部", label: "佩戴:背部" },
+                      { value: "胸部", label: "佩戴:胸部" },
+                    ]}
+                  />
+                  <Select
+                    allowClear
+                    size="small"
+                    placeholder="采样率"
+                    style={{ width: 105 }}
+                    value={dsFilterHz ?? undefined}
+                    onChange={(v) => setDsFilterHz(v ?? null)}
+                    options={[
+                      { value: "50", label: "纯 50Hz" },
+                      { value: "100", label: "100Hz" },
+                      { value: "mixed", label: "混合/16Hz" },
+                    ]}
+                  />
+                  <Input
+                    allowClear
+                    size="small"
+                    placeholder="搜名字 / 狗名 / 备注"
+                    style={{ width: 170 }}
+                    value={dsFilterKw}
+                    onChange={(e) => setDsFilterKw(e.target.value)}
+                  />
+                  {hasDsFilter && (
+                    <>
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        命中 {filteredDatasets.length} / {sortedDatasets.length}
+                      </Typography.Text>
+                      <Button
+                        size="small"
+                        type="link"
+                        style={{ padding: "0 4px" }}
+                        onClick={() => {
+                          setDsFilterKind("all");
+                          setDsFilterSite(null);
+                          setDsFilterSize(null);
+                          setDsFilterWear(null);
+                          setDsFilterHz(null);
+                          setDsFilterKw("");
+                        }}
+                      >
+                        重置
+                      </Button>
+                    </>
+                  )}
+                </div>
                 <Table
                   rowKey="name"
                   size="small"
                   loading={loadingDs}
-                  dataSource={datasets ?? []}
+                  dataSource={filteredDatasets}
                   pagination={false}
                   rowSelection={{
                     selectedRowKeys: pickedDs,
@@ -1527,31 +2168,98 @@ export default function Training() {
                   // 十几个标签会挤成一条竖着的细柱，比横向滚动还难看。
                   scroll={{ x: 1430 }}
                   columns={[
-                    { title: "数据集", dataIndex: "name", width: 190, render: (n: string) => <strong>{n}</strong> },
                     {
-                      title: "范围",
-                      width: 230,
-                      render: (_, d: TrainDataset) => (
-                        <span>
-                          {d.date_from} ~ {d.date_to}
-                          {d.include_submitted && <Tag color="orange" style={{ marginLeft: 4 }}>含待审核</Tag>}
-                          {d.scope === "reviewed" && (
-                            <Tooltip title="按片段取的：只包含人确认过/改过/人工加的片段，没人看过的 AI 片段没有导出">
-                              <Tag color="blue" style={{ marginLeft: 4 }}>按片段</Tag>
+                      title: "数据集",
+                      dataIndex: "name",
+                      width: 240,
+                      render: (n: string, d: TrainDataset) => {
+                        const tags = datasetTagsOf(d);
+                        const content = (
+                          <div style={{ lineHeight: 1.35 }}>
+                            <div style={{ fontWeight: 600, color: "#f0f0f0" }}>{n}</div>
+                            {tags.length > 0 && (
+                              <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 4 }}>
+                                {tags.map((t) => (
+                                  <Tag
+                                    key={t.label}
+                                    color={t.color}
+                                    style={{ margin: 0, fontSize: 11, lineHeight: "17px", padding: "0 5px" }}
+                                  >
+                                    {t.label}
+                                  </Tag>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                        return d.note ? <Tooltip title={d.note}>{content}</Tooltip> : content;
+                      },
+                    },
+                    {
+                      title: "范围 / 来源",
+                      width: 220,
+                      render: (_, d: TrainDataset) => {
+                        if (d.scope === "public" || d.public) {
+                          const pub = d.public ?? {};
+                          const hzKeys = Object.keys(d.sample_rate_hz ?? {});
+                          const hzText = hzKeys.length ? `${hzKeys.join("/")}Hz` : "";
+                          const hasScratch = Object.keys(d.labels ?? {}).some((k) => k.includes("抓挠"));
+                          const shortCite = (pub.cite ?? "").split(";")[0].split(",")[0].trim();
+                          const tip = [
+                            pub.cite && `论文：${pub.cite}`,
+                            pub.note && `说明：${pub.note}`,
+                            pub.license && `协议：${pub.license}`,
+                            pub.source && `来源：${pub.source}`,
+                          ].filter(Boolean).join("\n");
+                          return (
+                            <Tooltip title={<span style={{ whiteSpace: "pre-line" }}>{tip || "外部公开数据集"}</span>}>
+                              <div style={{ lineHeight: 1.4 }}>
+                                <div>
+                                  <Tag color="geekblue" style={{ marginRight: 4 }}>{shortCite || "公开"}</Tag>
+                                  {wearBadgeOf(d)}
+                                  {pub.n_dogs != null && <Tag color="purple" style={{ marginLeft: 4, marginRight: 4 }}>{pub.n_dogs}只狗</Tag>}
+                                  {hzText && <Tag color="cyan" style={{ marginRight: 4 }}>{hzText}</Tag>}
+                                  {!hasScratch && <Tag color="orange" style={{ marginRight: 0 }}>无抓挠</Tag>}
+                                </div>
+                                {pub.note && (
+                                  <div style={{ fontSize: 11, color: "#8c8c8c", marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 255 }}>
+                                    {pub.note}
+                                  </div>
+                                )}
+                              </div>
                             </Tooltip>
-                          )}
-                          {d.scope === "pool" && (
-                            <Tooltip title="从数据池挑出来的：审核通过 + 手动认可的片段">
-                              <Tag color="gold" style={{ marginLeft: 4 }}>★ 数据池</Tag>
+                          );
+                        }
+                        return (
+                          <div style={{ lineHeight: 1.35 }}>
+                            <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                              {wearBadgeOf(d)}
+                              {hzBadgeOf(d)}
+                              {d.include_submitted && <Tag color="orange" style={{ margin: 0 }}>含待审核</Tag>}
+                              {d.scope === "reviewed" && (
+                                <Tooltip title="按片段取的：只包含人确认过/改过/人工加的片段，没人看过的 AI 片段没有导出">
+                                  <Tag color="blue" style={{ margin: 0 }}>按片段</Tag>
+                                </Tooltip>
+                              )}
+                              {d.scope === "pool" && (
+                                <Tooltip title="从数据池挑出来的：审核通过 + 手动认可的片段">
+                                  <Tag color="gold" style={{ margin: 0 }}>★ 数据池</Tag>
+                                </Tooltip>
+                              )}
+                              {d.scope === "seg_approved" && (
+                                <Tooltip title="只包含片段审核里逐条通过的片段">
+                                  <Tag color="gold" style={{ margin: 0 }}>★ 审核通过</Tag>
+                                </Tooltip>
+                              )}
+                            </div>
+                            <Tooltip title={`${d.date_from || "不限"} ~ ${d.date_to || "不限"}`}>
+                              <div style={{ fontSize: 11, color: "#999", marginTop: 3, whiteSpace: "nowrap" }}>
+                                {shortDateRange(d.date_from, d.date_to)}
+                              </div>
                             </Tooltip>
-                          )}
-                          {d.scope === "seg_approved" && (
-                            <Tooltip title="只包含片段审核里逐条通过的片段">
-                              <Tag color="gold" style={{ marginLeft: 4 }}>★ 高质量·审核通过</Tag>
-                            </Tooltip>
-                          )}
-                        </span>
-                      ),
+                          </div>
+                        );
+                      },
                     },
                     { title: "任务", dataIndex: "n_tasks", width: 80 },
                     { title: "片段", dataIndex: "n_segments", width: 90 },
@@ -1559,17 +2267,238 @@ export default function Training() {
                     {
                       title: "各类别段数",
                       // 不给 width：让它吃掉其它列分完之后剩下的宽度。
-                      // Space 的 wrap 只有在容器有边界时才生效，上面那些列定了宽度，
-                      // 这一列才有边界可言。
-                      render: (_, d: TrainDataset) => (
-                        <Space size={4} wrap>
-                          {Object.entries(d.labels).map(([k, v]) => (
-                            <Tag key={k} color={labelColor(k)}>{k} {v}</Tag>
-                          ))}
-                        </Space>
-                      ),
+                      // 默认按一级大类合并汇总，保持每行清爽；有细类时可点「展开细分」查看全部。
+                      render: (_, d: TrainDataset) => {
+                        const raw = Object.entries(d.labels ?? {}).sort((a, b) => b[1] - a[1]);
+                        const grouped = new Map<string, { total: number; subs: [string, number][] }>();
+                        for (const [k, v] of raw) {
+                          const root = k.includes("-") ? k.split("-")[0] : k;
+                          const g = grouped.get(root) ?? { total: 0, subs: [] };
+                          g.total += v;
+                          g.subs.push([k, v]);
+                          grouped.set(root, g);
+                        }
+                        const roots = [...grouped.entries()].sort((a, b) => b[1].total - a[1].total);
+                        const hasSub = raw.length > roots.length;
+                        const open = !!expandedLabelDs[d.name];
+                        const toggle = () => setExpandedLabelDs((prev) => ({ ...prev, [d.name]: !prev[d.name] }));
+                        return (
+                          <Space size={4} wrap>
+                            {open
+                              ? raw.map(([k, v]) => (
+                                  <Tag key={k} color={labelColor(k)} style={{ marginRight: 0 }}>{k} {v}</Tag>
+                                ))
+                              : roots.map(([root, g]) => {
+                                  const tag = (
+                                    <Tag key={root} color={labelColor(root)} style={{ marginRight: 0 }}>
+                                      {root} {g.total}
+                                    </Tag>
+                                  );
+                                  if (g.subs.length <= 1) return tag;
+                                  return (
+                                    <Tooltip
+                                      key={root}
+                                      title={
+                                        <span style={{ whiteSpace: "pre-line" }}>
+                                          {g.subs.map(([sk, sv]) => `${sk}: ${sv}`).join("\n")}
+                                        </span>
+                                      }
+                                    >
+                                      {tag}
+                                    </Tooltip>
+                                  );
+                                })}
+                            {hasSub && (
+                              <Button
+                                type="link"
+                                size="small"
+                                onClick={toggle}
+                                style={{ padding: "0 4px", height: 22, fontSize: 12 }}
+                              >
+                                {open ? "收起" : `展开细分 (${raw.length})`}
+                              </Button>
+                            )}
+                          </Space>
+                        );
+                      },
                     },
-                    { title: "导出时间", dataIndex: "exported_at", width: 160 },
+                    {
+                      title: "已训模型",
+                      width: 180,
+                      render: (_, d: TrainDataset) => {
+                        const ms = modelsByDataset.get(d.name) ?? [];
+                        if (!ms.length) return <span style={{ color: "#666", fontSize: 12 }}>未训练</span>;
+                        const shown = ms.slice(0, 4);
+                        const rest = ms.slice(4);
+                        const listedCnt = ms.filter((v) => v.listed).length;
+                        const archShort = (t: string) => (t === "cnn" || t === "cnn1d" ? "CNN" : t === "rf" ? "RF" : t.toUpperCase());
+                        const renderModelCard = (v: ModelVersion) => {
+                          const isListed = !!v.listed;
+                          const isDone = v.status === "done";
+                          const accent = isListed ? "#4096ff" : isDone ? "#9254de" : "#faad14";
+                          const bg = isListed
+                            ? "rgba(22, 119, 255, 0.14)"
+                            : isDone
+                              ? "rgba(114, 46, 209, 0.14)"
+                              : "rgba(250, 173, 20, 0.12)";
+                          const pillBg = isListed ? "#1677ff" : isDone ? "#722ed1" : "#d48806";
+                          const pillText = isListed ? "已启用" : isDone ? archShort(v.model_type) : v.status;
+                          const f1 = shownF1(v);
+                          const shortTime = (v.created_at || "").slice(5, 16).replace("T", " ");
+                          return (
+                            <div
+                              key={v.id}
+                              onClick={() => setTab("runs")}
+                              style={{
+                                borderRadius: 8,
+                                padding: "8px 10px",
+                                background: bg,
+                                borderLeft: `3px solid ${accent}`,
+                                cursor: "pointer",
+                              }}
+                            >
+                              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                                  <span
+                                    style={{
+                                      background: pillBg,
+                                      color: "#fff",
+                                      fontSize: 11,
+                                      fontWeight: 600,
+                                      padding: "1px 6px",
+                                      borderRadius: 4,
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {pillText}
+                                  </span>
+                                  <span style={{ color: "#f5f5f5", fontWeight: 700, fontSize: 13 }}>
+                                    训练 #{v.id}
+                                  </span>
+                                  {isListed && (
+                                    <span style={{ color: "#91caff", fontSize: 11, fontWeight: 500 }}>
+                                      {archShort(v.model_type)}
+                                    </span>
+                                  )}
+                                </div>
+                                <span style={{ color: "#8c8c8c", fontSize: 11, whiteSpace: "nowrap" }}>
+                                  {shortTime}
+                                </span>
+                              </div>
+                              {(f1 != null || v.model_version) && (
+                                <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 4, fontSize: 12, flexWrap: "wrap" }}>
+                                  {f1 != null && (
+                                    <span style={{ color: isListed ? "#69b1ff" : "#b37feb", fontWeight: 600 }}>
+                                      Macro-F1 {(f1 * 100).toFixed(1)}%
+                                    </span>
+                                  )}
+                                  {v.model_version && (
+                                    <span style={{ color: "#999", fontSize: 11 }}>
+                                      {v.model_version}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                              {v.note && (
+                                <div
+                                  title={v.note}
+                                  style={{
+                                    color: "#bfbfbf",
+                                    fontSize: 12,
+                                    lineHeight: 1.45,
+                                    marginTop: 4,
+                                    display: "-webkit-box",
+                                    WebkitLineClamp: 2,
+                                    WebkitBoxOrient: "vertical",
+                                    overflow: "hidden",
+                                  }}
+                                >
+                                  {v.note}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        };
+                        const allModelsPopover = (
+                          <div style={{ width: 390 }}>
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                paddingBottom: 8,
+                                marginBottom: 8,
+                                borderBottom: "1px solid #303030",
+                              }}
+                            >
+                              <span style={{ color: "#f0f0f0", fontWeight: 600, fontSize: 13 }}>
+                                🤖 关联训练模型
+                              </span>
+                              <span style={{ color: "#999", fontSize: 12 }}>
+                                共 {ms.length} 个{listedCnt > 0 ? ` · ${listedCnt} 已启用` : ""}
+                              </span>
+                            </div>
+                            <div
+                              style={{
+                                maxHeight: 420,
+                                overflowY: "auto",
+                                paddingRight: 4,
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 8,
+                              }}
+                            >
+                              {ms.map(renderModelCard)}
+                            </div>
+                          </div>
+                        );
+                        return (
+                          <Space size={4} wrap>
+                            {shown.map((v) => {
+                              const color = v.listed ? "blue" : v.status === "done" ? "purple" : "gold";
+                              return (
+                                <Popover
+                                  key={v.id}
+                                  placement="left"
+                                  overlayInnerStyle={{ padding: "10px 12px" }}
+                                  content={<div style={{ width: 350 }}>{renderModelCard(v)}</div>}
+                                >
+                                  <Tag
+                                    color={color}
+                                    style={{ marginRight: 0, cursor: "pointer" }}
+                                    onClick={() => setTab("runs")}
+                                  >
+                                    #{v.id} {archShort(v.model_type)}
+                                  </Tag>
+                                </Popover>
+                              );
+                            })}
+                            {rest.length > 0 && (
+                              <Popover
+                                trigger={["hover", "click"]}
+                                placement="left"
+                                overlayInnerStyle={{ padding: "10px 12px" }}
+                                content={allModelsPopover}
+                              >
+                                <Tag color="geekblue" style={{ marginRight: 0, cursor: "pointer" }}>
+                                  +{rest.length} 全部
+                                </Tag>
+                              </Popover>
+                            )}
+                          </Space>
+                        );
+                      },
+                    },
+                    {
+                      title: "导出时间",
+                      dataIndex: "exported_at",
+                      width: 105,
+                      render: (v: string) => v ? (
+                        <Tooltip title={v}>
+                          <span style={{ fontSize: 12, color: "#aaa", whiteSpace: "nowrap" }}>{v.slice(5, 16)}</span>
+                        </Tooltip>
+                      ) : "-",
+                    },
                     {
                       title: "操作",
                       width: 200,
@@ -1578,15 +2507,9 @@ export default function Training() {
                           <Button
                             size="small"
                             type="link"
-                            onClick={() => {
-                              setCheckRes(null);
-                              setSegLabel(null);
-                              setSegState("all");
-                              setPickedSegKeys([]);
-                              setDsDetail(d);
-                            }}
+                            onClick={() => openDsDetail(d)}
                           >
-                            详情
+                            {activeDs?.name === d.name ? "收起" : "详情"}
                           </Button>
                           <Button size="small" type="link" onClick={() => openTrain(d)}>
                             用它训练
@@ -1610,6 +2533,887 @@ export default function Training() {
                     },
                   ]}
                 />
+                    </>
+                  );
+                  if (!activeDs) return dsTableEl;
+                  const activeModels = modelsByDataset.get(activeDs.name) ?? [];
+                  const nChecked = dsSegs?.n_checked ?? (dsSegs?.rows ?? []).filter((r) => r.checked).length;
+                  const archShort = (t: string) => (t === "cnn" || t === "cnn1d" ? "CNN" : t === "rf" ? "RF" : t.toUpperCase());
+                  return (
+                    <Space direction="vertical" style={{ width: "100%" }} size={12}>
+                      <div
+                        style={{
+                          display: "flex",
+                          flexWrap: "wrap",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                          padding: "10px 14px",
+                          borderRadius: 8,
+                          background: "rgba(255,255,255,0.03)",
+                          border: "1px solid #303030",
+                        }}
+                      >
+                        <Space wrap size={[8, 6]}>
+                          <Button size="small" onClick={() => setDsDetail(null)}>
+                            ← 全部数据集 ({sortedDatasets.length})
+                          </Button>
+                          <Select
+                            showSearch
+                            optionFilterProp="label"
+                            popupMatchSelectWidth={false}
+                            size="small"
+                            style={{ minWidth: 360 }}
+                            value={activeDs.name}
+                            onChange={(nm) => {
+                              const found = sortedDatasets.find((x) => x.name === nm);
+                              if (found) openDsDetail(found);
+                            }}
+                            options={sortedDatasets.map((x) => ({
+                              value: x.name,
+                              label: datasetDisplayLabel(x),
+                            }))}
+                          />
+                          {datasetTagsOf(activeDs).map((t) => (
+                            <Tag key={t.label} color={t.color} style={{ margin: 0 }}>{t.label}</Tag>
+                          ))}
+                          {wearBadgeOf(activeDs)}
+                          {hzBadgeOf(activeDs)}
+                        </Space>
+                        <Space wrap size={6}>
+                          <Button size="small" type="primary" onClick={() => openTrain(activeDs)}>
+                            用它训练
+                          </Button>
+                          <Button size="small" onClick={() => setStatsFor([activeDs.name])}>
+                            按时长看
+                          </Button>
+                          <Button size="small" onClick={() => setDsDetail(null)}>
+                            收起详情
+                          </Button>
+                        </Space>
+                      </div>
+
+                      <Space wrap size={[12, 4]} style={{ fontSize: 12, paddingLeft: 2 }}>
+                        <Typography.Text type="secondary">
+                          {activeDs.n_tasks} 任务 / {activeDs.n_segments} 段 / {activeDs.total_hours} 小时
+                        </Typography.Text>
+                        <Tag color={nChecked > 0 ? "green" : "default"} style={{ margin: 0 }}>
+                          已抽检 {nChecked} / {dsSegs?.total ?? activeDs.n_segments}
+                        </Tag>
+                        {(activeDs.n_label_conflicts ?? 0) > 0 && (
+                          <Tag
+                            color="red"
+                            style={{ margin: 0, cursor: "pointer" }}
+                            onClick={() => setDsDetailTab("health")}
+                          >
+                            类别冲突 {activeDs.n_label_conflicts} 处（点此去修）
+                          </Tag>
+                        )}
+                        {(activeDs.n_dirty ?? 0) > 0 && (
+                          <Tooltip title="自动检出的超长抓挠（≥25s / ≥60s）、超长甩头（≥10s）或超短碎片（<0.5s），点此一键筛选核对">
+                            <Tag
+                              color={(activeDs.n_dirty_severe ?? 0) > 0 ? "red" : "orange"}
+                              style={{ margin: 0, cursor: "pointer" }}
+                              onClick={() => { setDsDetailTab("segments"); setSegDirtyOnly(true); setSegGroupByTask(false); }}
+                            >
+                              ⚠ 疑似脏数据 {activeDs.n_dirty} 段{(activeDs.n_dirty_severe ?? 0) > 0 ? `（极可疑 ${activeDs.n_dirty_severe}）` : ""}
+                            </Tag>
+                          </Tooltip>
+                        )}
+                        {(activeDs.missing_excluded_min ?? 0) > 0 && (
+                          <Tag color="orange" style={{ margin: 0 }}>
+                            掉数据挖掉 {activeDs.missing_excluded_min} 分钟
+                          </Tag>
+                        )}
+                        {activeDs.note && <Typography.Text type="secondary">{activeDs.note}</Typography.Text>}
+                      </Space>
+
+                      <Collapse
+                        size="small"
+                        items={[
+                          {
+                            key: "all-ds",
+                            label: `全部训练数据集（${sortedDatasets.length}）`,
+                            children: dsTableEl,
+                          },
+                        ]}
+                      />
+
+                      <Tabs
+                        activeKey={dsDetailTab}
+                        onChange={(k) => setDsDetailTab(k as "segments" | "health" | "models")}
+                        items={[
+                          {
+                            key: "segments",
+                            label: `片段抽检 / 调整 (${dsSegs?.total ?? activeDs.n_segments})`,
+                            children: (
+                              <Space direction="vertical" style={{ width: "100%" }} size={8}>
+                                {dsSegs?.truncated && (
+                                  <Alert
+                                    type="info"
+                                    showIcon
+                                    message={`片段总数 ${dsSegs.total} 条，当前已加载前 ${dsSegs.rows.length} 条用于抽检与调整。`}
+                                  />
+                                )}
+                                <Space size={4} wrap style={{ display: "flex" }}>
+                                  <Tag.CheckableTag checked={segLabel == null} onChange={() => setSegLabel(null)}>
+                                    全部类别
+                                  </Tag.CheckableTag>
+                                  {Object.keys(activeDs.labels).map((k) => (
+                                    <Tag.CheckableTag key={k} checked={segLabel === k} onChange={() => setSegLabel(k)}>
+                                      {labelColor(k) && (
+                                        <span
+                                          style={{
+                                            display: "inline-block", width: 8, height: 8, borderRadius: 2,
+                                            background: labelColor(k), marginRight: 5, verticalAlign: "middle",
+                                          }}
+                                        />
+                                      )}
+                                      {k} {activeDs.labels[k]}
+                                    </Tag.CheckableTag>
+                                  ))}
+                                </Space>
+
+                                <Space size={8} wrap>
+                                  {segSiteOptions.length > 0 && (
+                                    <Select
+                                      allowClear
+                                      size="small"
+                                      placeholder="按场地筛选"
+                                      style={{ width: 150 }}
+                                      value={segSite ?? undefined}
+                                      onChange={(v) => setSegSite(v ?? null)}
+                                      options={segSiteOptions.map((s) => ({ value: s, label: s }))}
+                                    />
+                                  )}
+                                  {segDogOptions.length > 0 && (
+                                    <Select
+                                      allowClear
+                                      showSearch
+                                      size="small"
+                                      placeholder="按狗筛选"
+                                      style={{ width: 130 }}
+                                      value={segDog ?? undefined}
+                                      onChange={(v) => setSegDog(v ?? null)}
+                                      options={segDogOptions.map((g) => ({ value: g, label: g }))}
+                                    />
+                                  )}
+                                  <DatePicker.RangePicker
+                                    size="small"
+                                    allowClear
+                                    placeholder={["开始日期", "结束日期"]}
+                                    style={{ width: 210 }}
+                                    value={segDateRange}
+                                    onChange={(v) => setSegDateRange(v)}
+                                  />
+                                  <Segmented
+                                    size="small"
+                                    value={segChecked}
+                                    onChange={(v) => setSegChecked(v as "all" | "yes" | "no")}
+                                    options={[
+                                      { label: `全部 ${dsSegs?.rows.length ?? 0}`, value: "all" },
+                                      { label: `未抽检 ${(dsSegs?.rows.length ?? 0) - nChecked}`, value: "no" },
+                                      { label: `已抽检 ${nChecked}`, value: "yes" },
+                                    ]}
+                                  />
+                                  <Checkbox checked={segGroupByTask} onChange={(e) => setSegGroupByTask(e.target.checked)}>
+                                    按任务合并同类
+                                  </Checkbox>
+                                  <Checkbox checked={segShortOnly} onChange={(e) => setSegShortOnly(e.target.checked)}>
+                                    只看 &lt;2s 极短片段
+                                  </Checkbox>
+                                  <Checkbox
+                                    checked={segDirtyOnly}
+                                    onChange={(e) => {
+                                      setSegDirtyOnly(e.target.checked);
+                                      if (e.target.checked) setSegGroupByTask(false);
+                                    }}
+                                  >
+                                    <span style={{ color: (dsSegs?.rows.filter((r) => r.dirty_reason).length ?? 0) > 0 ? "#fa8c16" : undefined, fontWeight: 500 }}>
+                                      ⚠ 只看疑似脏数据 ({dsSegs?.rows.filter((r) => r.dirty_reason).length ?? 0})
+                                    </span>
+                                  </Checkbox>
+                                  <Divider type="vertical" />
+                                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>数据池：</Typography.Text>
+                                  <Tag.CheckableTag checked={segState === "all"} onChange={() => setSegState("all")}>
+                                    全部
+                                  </Tag.CheckableTag>
+                                  {(["none", "seen", "in", "bad", "unmatched"] as SegReviewState[]).map((k) => (
+                                    <Tooltip key={k} title={SEG_STATE_META[k].hint}>
+                                      <Tag.CheckableTag checked={segState === k} onChange={() => setSegState(k)}>
+                                        {SEG_STATE_META[k].label} {segCounts[k]}
+                                      </Tag.CheckableTag>
+                                    </Tooltip>
+                                  ))}
+                                </Space>
+
+                                {pickedSegKeys.length > 0 && (
+                                  <Space
+                                    size={6}
+                                    wrap
+                                    style={{
+                                      padding: "6px 10px",
+                                      borderRadius: 6,
+                                      background: "rgba(22, 119, 255, 0.1)",
+                                      border: "1px solid rgba(22, 119, 255, 0.3)",
+                                    }}
+                                  >
+                                    <Typography.Text strong style={{ fontSize: 12 }}>
+                                      已选 {pickedSegKeys.length} 条：
+                                    </Typography.Text>
+                                    <Button
+                                      size="small"
+                                      type="primary"
+                                      loading={segMutating}
+                                      onClick={() => toggleCheckSegs(pickedSegKeys, true)}
+                                    >
+                                      ✓ 标记已抽检
+                                    </Button>
+                                    <Button
+                                      size="small"
+                                      loading={segMutating}
+                                      onClick={() => toggleCheckSegs(pickedSegKeys, false)}
+                                    >
+                                      取消抽检
+                                    </Button>
+                                    <Popconfirm
+                                      title={`从「${activeDs.name}」拿掉这 ${pickedSegKeys.length} 条片段？`}
+                                      description="直接从训练集快照中剔除并重算统计（不删源标注）；后续用它训练不会再包含这些片段。"
+                                      okButtonProps={{ danger: true }}
+                                      onConfirm={() => removeSegs(pickedSegKeys)}
+                                    >
+                                      <Button size="small" danger loading={segMutating}>
+                                        拿掉选中 ({pickedSegKeys.length})
+                                      </Button>
+                                    </Popconfirm>
+                                    {pickedItemIds.length > 0 && (
+                                      <>
+                                        <Divider type="vertical" />
+                                        <Button size="small" loading={markingPool} onClick={() => markSegs(pickedItemIds, "in")}>
+                                          放入数据池
+                                        </Button>
+                                        <Button size="small" loading={markingPool} onClick={() => markSegs(pickedItemIds, "seen")}>
+                                          看过·未放入
+                                        </Button>
+                                        <Button size="small" danger loading={markingPool} onClick={() => markSegs(pickedItemIds, "bad")}>
+                                          错乱·不适合
+                                        </Button>
+                                      </>
+                                    )}
+                                    <Button size="small" type="link" onClick={() => setPickedSegKeys([])}>
+                                      清空选择
+                                    </Button>
+                                  </Space>
+                                )}
+
+                                {segGroupByTask ? (
+                                  <Table
+                                    size="small"
+                                    rowKey="groupKey"
+                                    loading={loadingSegs}
+                                    dataSource={groupedSegRows}
+                                    onRow={(g) => ({
+                                      style: g.groupKey === lastViewedGroupKey
+                                        ? { background: "rgba(22, 119, 255, 0.16)", boxShadow: "inset 3px 0 0 #1677ff" }
+                                        : undefined,
+                                    })}
+                                    pagination={{ current: segPage, pageSize: 25, size: "small", showSizeChanger: true, onChange: (p) => setSegPage(p) }}
+                                    scroll={{ x: 1120 }}
+                                    columns={[
+                                      {
+                                        title: "抽检",
+                                        width: 105,
+                                        render: (_, g) => {
+                                          const allDone = g.checkedCount === g.rows.length;
+                                          const partDone = g.checkedCount > 0 && !allDone;
+                                          const globalSources = Array.from(new Set(g.rows.filter((r) => r.checked_scope === "global" && r.checked_source).map((r) => r.checked_source!)));
+                                          const isGlobalOnly = allDone && globalSources.length > 0 && g.rows.every((r) => r.checked_scope === "global");
+                                          const tagEl = (
+                                            <Tag
+                                              color={isGlobalOnly ? "cyan" : allDone ? "green" : partDone ? "orange" : "default"}
+                                              style={{ margin: 0, cursor: "pointer" }}
+                                              onClick={() => toggleCheckSegs(g.keys, !allDone)}
+                                            >
+                                              {isGlobalOnly
+                                                ? `✓ 全局已核${g.rows.length > 1 ? ` (${g.rows.length})` : ""}`
+                                                : allDone
+                                                  ? `✓ 已抽检${g.rows.length > 1 ? ` (${g.rows.length})` : ""}`
+                                                  : partDone
+                                                    ? `${g.checkedCount}/${g.rows.length} 已看`
+                                                    : `未抽检${g.rows.length > 1 ? ` (${g.rows.length})` : ""}`}
+                                            </Tag>
+                                          );
+                                          const metaRow = g.rows.find((r) => r.checked_by_name || r.checked_at);
+                                          const who = metaRow?.checked_by_name || "";
+                                          const rawAt = metaRow?.checked_at ? metaRow.checked_at.replace("T", " ") : "";
+                                          const shortAt = rawAt.length >= 16 ? rawAt.slice(5, 16) : rawAt;
+                                          const wrapped = globalSources.length > 0 ? (
+                                            <Tooltip title={`已在 ${globalSources.join("、")} 核对过${who || rawAt ? `（${[who, rawAt].filter(Boolean).join(" ")}）` : ""}（全局生效，无需重复看）`}>{tagEl}</Tooltip>
+                                          ) : (who || rawAt ? <Tooltip title={`核对：${[who, rawAt].filter(Boolean).join(" ")}`}>{tagEl}</Tooltip> : tagEl);
+                                          return (
+                                            <div style={{ lineHeight: 1.3 }}>
+                                              {wrapped}
+                                              {(allDone || partDone) && (who || shortAt) && (
+                                                <div style={{ fontSize: 11, color: "#8b949e", marginTop: 2, whiteSpace: "nowrap" }}>
+                                                  {[who, shortAt].filter(Boolean).join(" ")}
+                                                </div>
+                                              )}
+                                            </div>
+                                          );
+                                        },
+                                      },
+                                      {
+                                        title: "任务 / 样本",
+                                        width: 240,
+                                        render: (_, g) => (
+                                          <div style={{ lineHeight: 1.35 }}>
+                                            <div style={{ fontWeight: 600, display: "flex", alignItems: "center", gap: 6 }}>
+                                              <span>#{g.task_id}</span>
+                                              {g.groupKey === lastViewedGroupKey && (
+                                                <Tag color="processing" style={{ margin: 0, fontSize: 10, lineHeight: "16px", padding: "0 5px" }}>
+                                                  刚看过
+                                                </Tag>
+                                              )}
+                                            </div>
+                                            <div style={{ fontSize: 11, color: "#8c8c8c", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 225 }} title={g.sample_code}>
+                                              {g.sample_code}
+                                            </div>
+                                          </div>
+                                        ),
+                                      },
+                                      {
+                                        title: "狗 / 场地",
+                                        width: 155,
+                                        render: (_, g) => {
+                                          if (!g.dog_name && !g.site_name) return <span style={{ color: "#666" }}>—</span>;
+                                          const sc = g.site_name?.includes("博朗旺") ? "geekblue" : g.site_name?.includes("影棚") ? "purple" : g.site_name?.includes("深圳") ? "cyan" : "default";
+                                          return (
+                                            <div style={{ lineHeight: 1.35 }}>
+                                              {g.dog_name && (
+                                                <div>
+                                                  <span style={{ fontWeight: 600 }}>{g.dog_name}</span>
+                                                  {g.dog_size && (
+                                                    <Tag color={g.dog_size === "小" ? "lime" : "gold"} style={{ marginLeft: 4, fontSize: 10, lineHeight: "15px", padding: "0 4px" }}>
+                                                      {g.dog_size}
+                                                    </Tag>
+                                                  )}
+                                                </div>
+                                              )}
+                                              {g.site_name && (
+                                                <Tag color={sc} style={{ margin: "2px 0 0", fontSize: 10, lineHeight: "15px", padding: "0 4px" }}>
+                                                  {g.site_name}
+                                                </Tag>
+                                              )}
+                                            </div>
+                                          );
+                                        },
+                                      },
+                                      {
+                                        title: "类别 × 段数",
+                                        width: 210,
+                                        render: (_, g) => (
+                                          <Space size={4} wrap>
+                                            <Tag color={labelColor(g.leaf)} style={{ margin: 0 }}>{g.leaf}</Tag>
+                                            {g.rows.length > 1 && (
+                                              <Tag color="blue" style={{ margin: 0 }}>× {g.rows.length} 段</Tag>
+                                            )}
+                                          </Space>
+                                        ),
+                                      },
+                                      {
+                                        title: "时间范围",
+                                        width: 200,
+                                        sorter: (a, b) => (a.firstStart || "").localeCompare(b.firstStart || ""),
+                                        render: (_, g) => (
+                                          <Tooltip
+                                            title={
+                                              <span style={{ whiteSpace: "pre-line" }}>
+                                                {g.rows.map((r, i) => `${i + 1}. ${(r.start || "").slice(11, 19)} ~ ${(r.end || "").slice(11, 19)} (${r.seconds ?? "-"}s)${r.checked ? " ✓" : ""}`).join("\n")}
+                                              </span>
+                                            }
+                                          >
+                                            <div style={{ fontSize: 12, lineHeight: 1.35 }}>
+                                              <div>{g.firstStart.slice(5, 19)}</div>
+                                              <div style={{ color: "#8c8c8c" }}>→ {g.lastEnd.slice(11, 19)}</div>
+                                            </div>
+                                          </Tooltip>
+                                        ),
+                                      },
+                                      {
+                                        title: "总时长",
+                                        dataIndex: "totalSeconds",
+                                        width: 90,
+                                        sorter: (a, b) => a.totalSeconds - b.totalSeconds,
+                                        render: (v: number) => <span>{v}s</span>,
+                                      },
+                                      {
+                                        title: "操作",
+                                        width: 140,
+                                        fixed: "right",
+                                        render: (_, g) => {
+                                          const target = g.rows.find((r) => !r.checked) ?? g.rows[0];
+                                          return (
+                                            <Space size={4}>
+                                              <Button
+                                                size="small"
+                                                type="link"
+                                                loading={wsOpening === g.task_id}
+                                                onClick={() => {
+                                                  setLastViewedGroupKey(g.groupKey);
+                                                  setLastViewedSegKey(segKey(target));
+                                                  openTask(
+                                                    g.task_id,
+                                                    target.start_ms,
+                                                    target.item_id != null ? { id: target.item_id, labelName: g.leaf } : undefined
+                                                  );
+                                                }}
+                                              >
+                                                看/标{g.rows.length > 1 ? `(${g.rows.length})` : ""}
+                                              </Button>
+                                              <Popconfirm
+                                                title={`拿掉该任务的这 ${g.rows.length} 条「${g.leaf}」片段？`}
+                                                description="直接从训练集快照剔除并重算统计，不删源标注。"
+                                                okButtonProps={{ danger: true }}
+                                                onConfirm={() => removeSegs(g.keys)}
+                                              >
+                                                <Button size="small" type="link" danger loading={segMutating}>
+                                                  拿掉
+                                                </Button>
+                                              </Popconfirm>
+                                            </Space>
+                                          );
+                                        },
+                                      },
+                                    ]}
+                                  />
+                                ) : (
+                                <Table<DatasetSegment>
+                                  size="small"
+                                  rowKey={segKey}
+                                  loading={loadingSegs}
+                                  dataSource={segRows}
+                                  onRow={(r) => ({
+                                    style: segKey(r) === lastViewedSegKey
+                                      ? { background: "rgba(22, 119, 255, 0.16)", boxShadow: "inset 3px 0 0 #1677ff" }
+                                      : undefined,
+                                  })}
+                                  rowSelection={{
+                                    selectedRowKeys: pickedSegKeys,
+                                    onChange: (keys) => setPickedSegKeys(keys as string[]),
+                                  }}
+                                  pagination={{ current: segPage, pageSize: 25, size: "small", showSizeChanger: true, onChange: (p) => setSegPage(p) }}
+                                  scroll={{ x: 1280 }}
+                                  columns={[
+                                    {
+                                      title: "抽检",
+                                      width: 92,
+                                      render: (_, r) => {
+                                        const k = segKey(r);
+                                        const isGlobal = r.checked && r.checked_scope === "global";
+                                        const tagEl = (
+                                          <Tag
+                                            color={isGlobal ? "cyan" : r.checked ? "green" : "default"}
+                                            style={{ margin: 0, cursor: "pointer" }}
+                                            onClick={() => toggleCheckSegs([k], !r.checked)}
+                                          >
+                                            {isGlobal ? "✓ 全局已核" : r.checked ? "✓ 已抽检" : "未抽检"}
+                                          </Tag>
+                                        );
+                                        const who = r.checked_by_name || "";
+                                        const rawAt = r.checked_at ? r.checked_at.replace("T", " ") : "";
+                                        const shortAt = rawAt.length >= 16 ? rawAt.slice(5, 16) : rawAt;
+                                        const wrapped = isGlobal && r.checked_source ? (
+                                          <Tooltip title={`已在 ${r.checked_source} 核对过${who || rawAt ? `（${[who, rawAt].filter(Boolean).join(" ")}）` : ""}（全局生效，无需重复看）`}>{tagEl}</Tooltip>
+                                        ) : (r.checked && (who || rawAt) ? <Tooltip title={`核对：${[who, rawAt].filter(Boolean).join(" ")}`}>{tagEl}</Tooltip> : tagEl);
+                                        return (
+                                          <div style={{ lineHeight: 1.3 }}>
+                                            {wrapped}
+                                            {r.checked && (who || shortAt) && (
+                                              <div style={{ fontSize: 11, color: "#8b949e", marginTop: 2, whiteSpace: "nowrap" }}>
+                                                {[who, shortAt].filter(Boolean).join(" ")}
+                                              </div>
+                                            )}
+                                          </div>
+                                        );
+                                      },
+                                    },
+                                    {
+                                      title: "任务 / 样本",
+                                      width: 240,
+                                      render: (_, r) => (
+                                        <div style={{ lineHeight: 1.35 }}>
+                                          <div style={{ fontWeight: 600, display: "flex", alignItems: "center", gap: 6 }}>
+                                            <span>#{r.task_id}</span>
+                                            {segKey(r) === lastViewedSegKey && (
+                                              <Tag color="processing" style={{ margin: 0, fontSize: 10, lineHeight: "16px", padding: "0 5px" }}>
+                                                刚看过
+                                              </Tag>
+                                            )}
+                                          </div>
+                                          <div style={{ fontSize: 11, color: "#8c8c8c", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 225 }} title={r.sample_code}>
+                                            {r.sample_code}
+                                          </div>
+                                        </div>
+                                      ),
+                                    },
+                                    {
+                                      title: "狗 / 场地",
+                                      width: 155,
+                                      render: (_, r) => {
+                                        if (!r.dog_name && !r.site_name) return <span style={{ color: "#666" }}>—</span>;
+                                        const sc = r.site_name?.includes("博朗旺") ? "geekblue" : r.site_name?.includes("影棚") ? "purple" : r.site_name?.includes("深圳") ? "cyan" : "default";
+                                        return (
+                                          <div style={{ lineHeight: 1.35 }}>
+                                            {r.dog_name && (
+                                              <div>
+                                                <span style={{ fontWeight: 600 }}>{r.dog_name}</span>
+                                                {r.dog_size && (
+                                                  <Tag color={r.dog_size === "小" ? "lime" : "gold"} style={{ marginLeft: 4, fontSize: 10, lineHeight: "15px", padding: "0 4px" }}>
+                                                    {r.dog_size}
+                                                  </Tag>
+                                                )}
+                                              </div>
+                                            )}
+                                            {r.site_name && (
+                                              <Tag color={sc} style={{ margin: "2px 0 0", fontSize: 10, lineHeight: "15px", padding: "0 4px" }}>
+                                                {r.site_name}
+                                              </Tag>
+                                            )}
+                                          </div>
+                                        );
+                                      },
+                                    },
+                                    {
+                                      title: "类别",
+                                      dataIndex: "label",
+                                      width: 195,
+                                      render: (_v: string, r: DatasetSegment) => {
+                                        const leaf = leafOf(r);
+                                        return (
+                                          <div style={{ lineHeight: 1.35 }}>
+                                            <Tag color={labelColor(leaf)} style={{ margin: 0 }}>{leaf}</Tag>
+                                            {r.dirty_reason && (
+                                              <div>
+                                                <Tooltip title={r.dirty_reason}>
+                                                  <Tag color={r.dirty_level === "error" ? "red" : "orange"} style={{ margin: "3px 0 0", fontSize: 10, lineHeight: "15px", padding: "0 4px" }}>
+                                                    ⚠ {r.dirty_level === "error" ? "极可疑超长" : r.dirty_reason.split("（")[0]}
+                                                  </Tag>
+                                                </Tooltip>
+                                              </div>
+                                            )}
+                                          </div>
+                                        );
+                                      },
+                                    },
+                                    {
+                                      title: "时间窗口",
+                                      width: 185,
+                                      sorter: (a, b) => (a.start || "").localeCompare(b.start || ""),
+                                      render: (_, r) => (
+                                        <div style={{ fontSize: 12, lineHeight: 1.35 }}>
+                                          <div>{(r.start || "").slice(5, 19)}</div>
+                                          <div style={{ color: "#8c8c8c" }}>→ {(r.end || "").slice(11, 19)}</div>
+                                        </div>
+                                      ),
+                                    },
+                                    {
+                                      title: "时长",
+                                      dataIndex: "seconds",
+                                      width: 82,
+                                      sorter: (a, b) => (a.seconds ?? 0) - (b.seconds ?? 0),
+                                      render: (v: number | null) =>
+                                        v != null ? (
+                                          <span style={{ color: v < 2 ? "#faad14" : undefined, fontWeight: v < 2 ? 600 : 400 }}>
+                                            {v}s
+                                          </span>
+                                        ) : "-",
+                                    },
+                                    {
+                                      title: "数据池复审",
+                                      width: 115,
+                                      render: (_, r) => {
+                                        const st = segStateOf(r);
+                                        return (
+                                          <Tooltip title={SEG_STATE_META[st].hint}>
+                                            <Tag color={SEG_STATE_META[st].color} style={{ margin: 0 }}>{SEG_STATE_META[st].label}</Tag>
+                                          </Tooltip>
+                                        );
+                                      },
+                                    },
+                                    {
+                                      title: "操作",
+                                      width: 175,
+                                      fixed: "right",
+                                      render: (_, r) => {
+                                        const k = segKey(r);
+                                        return (
+                                          <Space size={0}>
+                                            <Tooltip title={r.start_ms == null ? "老快照未记时间偏移，点进去会停在开头" : "在工作台打开对应时刻看视频/改标注"}>
+                                              <Button
+                                                size="small"
+                                                type="link"
+                                                loading={wsOpening === r.task_id}
+                                                onClick={() => {
+                                                  setLastViewedSegKey(segKey(r));
+                                                  setLastViewedGroupKey(`${r.task_id}|${leafOf(r)}`);
+                                                  openTask(
+                                                    r.task_id,
+                                                    r.start_ms,
+                                                    r.item_id != null ? { id: r.item_id, labelName: leafOf(r) } : undefined
+                                                  );
+                                                }}
+                                              >
+                                                看/标
+                                              </Button>
+                                            </Tooltip>
+                                            {r.item_id != null && (
+                                              <Dropdown
+                                                menu={{
+                                                  items: [
+                                                    { key: "in", label: "放入数据池" },
+                                                    { key: "seen", label: "看过·未放入" },
+                                                    { key: "bad", label: "错乱·不适合" },
+                                                    { key: "none", label: "清除标记" },
+                                                  ],
+                                                  onClick: ({ key }) => markSegs([r.item_id!], key as PoolReviewMark),
+                                                }}
+                                              >
+                                                <Button size="small" type="link">池标</Button>
+                                              </Dropdown>
+                                            )}
+                                            <Popconfirm
+                                              title="从这个训练集拿掉这一段？"
+                                              description="直接从训练集快照剔除并实时重算统计，不删源标注。"
+                                              okButtonProps={{ danger: true }}
+                                              onConfirm={() => removeSegs([k])}
+                                            >
+                                              <Button size="small" type="link" danger loading={segMutating}>
+                                                拿掉
+                                              </Button>
+                                            </Popconfirm>
+                                          </Space>
+                                        );
+                                      },
+                                    },
+                                  ]}
+                                />
+                                )}
+                              </Space>
+                            ),
+                          },
+                          {
+                            key: "health",
+                            label: (
+                              <span>
+                                质量体检
+                                {(activeDs.n_label_conflicts ?? 0) > 0 && (
+                                  <Tag color="red" style={{ marginLeft: 6, marginRight: 0, fontSize: 11 }}>
+                                    冲突 {activeDs.n_label_conflicts}
+                                  </Tag>
+                                )}
+                              </span>
+                            ),
+                            children: (
+                              <Space direction="vertical" style={{ width: "100%" }} size={12}>
+                                <Descriptions size="small" column={2} bordered>
+                                  <Descriptions.Item label="日期范围">
+                                    {activeDs.date_from || "不限"} ~ {activeDs.date_to || "不限"}
+                                  </Descriptions.Item>
+                                  <Descriptions.Item label="取法">
+                                    {activeDs.scope === "reviewed"
+                                      ? "按片段取（人确认过的）"
+                                      : activeDs.scope === "pool"
+                                        ? "数据池筛选导出"
+                                        : activeDs.scope === "public"
+                                          ? "外部公开数据集"
+                                          : "只用审核通过的任务"}
+                                  </Descriptions.Item>
+                                  <Descriptions.Item label="任务 / 片段">
+                                    {activeDs.n_tasks} / {activeDs.n_segments}
+                                  </Descriptions.Item>
+                                  <Descriptions.Item label="总时长">{activeDs.total_hours} 小时</Descriptions.Item>
+                                  <Descriptions.Item label="待定挖掉">{activeDs.n_uncertain_excluded ?? 0} 段</Descriptions.Item>
+                                  <Descriptions.Item label="同类别重叠并掉">{activeDs.n_merged_overlaps ?? 0} 段</Descriptions.Item>
+                                  <Descriptions.Item label="类别冲突">
+                                    <span style={{ color: activeDs.n_label_conflicts ? "#cf1322" : undefined }}>
+                                      {activeDs.n_label_conflicts ?? 0} 处
+                                      {!!activeDs.label_conflict_excluded_sec && `（挖掉 ${activeDs.label_conflict_excluded_sec} 秒）`}
+                                    </span>
+                                  </Descriptions.Item>
+                                  <Descriptions.Item label="掉数据挖掉">{activeDs.missing_excluded_min ?? 0} 分钟</Descriptions.Item>
+                                  <Descriptions.Item label="各类别段数" span={2}>
+                                    <Space size={4} wrap>
+                                      <Button size="small" type="link" style={{ paddingLeft: 0 }} onClick={() => setStatsFor([activeDs.name])}>
+                                        按时长看
+                                      </Button>
+                                      {Object.entries(activeDs.labels).map(([k, v]) => (
+                                        <Tag key={k} color={labelColor(k)}>{k} {v}</Tag>
+                                      ))}
+                                    </Space>
+                                  </Descriptions.Item>
+                                  <Descriptions.Item label="导出文件" span={2}>
+                                    <Typography.Text code copyable style={{ fontSize: 12 }}>{activeDs.export_json}</Typography.Text>
+                                  </Descriptions.Item>
+                                </Descriptions>
+
+                                {(activeDs.conflicts?.length ?? 0) > 0 && (
+                                  <div>
+                                    <Space size={8} wrap>
+                                      <Typography.Text strong>
+                                        类别冲突（{activeDs.n_label_conflicts ?? 0} 处，共挖掉 {activeDs.label_conflict_excluded_sec ?? 0} 秒）
+                                      </Typography.Text>
+                                      <Button
+                                        size="small"
+                                        loading={segMutating}
+                                        onClick={async () => {
+                                          setSegMutating(true);
+                                          try {
+                                            const r = await syncDatasetConflicts(activeDs.name);
+                                            if (r.resolved > 0) {
+                                              message.success(`已核对并清除 ${r.resolved} 处已修复的冲突，剩余 ${r.remaining} 处`);
+                                              qc.invalidateQueries({ queryKey: ["train-datasets"] });
+                                            } else {
+                                              message.info(`核对完成，当前仍有 ${r.remaining} 处冲突未消除`);
+                                            }
+                                          } finally {
+                                            setSegMutating(false);
+                                          }
+                                        }}
+                                      >
+                                        刷新冲突状态
+                                      </Button>
+                                    </Space>
+                                    <Table
+                                      style={{ marginTop: 6 }}
+                                      size="small"
+                                      rowKey={(r) => `${r.task_id}-${r.start_ms}`}
+                                      dataSource={activeDs.conflicts}
+                                      pagination={{ pageSize: 10, size: "small" }}
+                                      columns={[
+                                        { title: "任务", dataIndex: "task_id", width: 80 },
+                                        { title: "样本", dataIndex: "sample_code", ellipsis: true },
+                                        {
+                                          title: "两个类别",
+                                          width: 200,
+                                          render: (_, r) => (
+                                            <Space size={4}>
+                                              <Tag color={labelColor(r.label_a)}>{r.label_a}</Tag>
+                                              <Tag color={labelColor(r.label_b)}>{r.label_b}</Tag>
+                                            </Space>
+                                          ),
+                                        },
+                                        { title: "挖掉(秒)", dataIndex: "seconds", width: 90 },
+                                        {
+                                          title: "",
+                                          width: 80,
+                                          render: (_, r) => (
+                                            <Button size="small" type="link" loading={wsOpening === r.task_id} onClick={() => openTask(r.task_id, r.start_ms)}>
+                                              去修
+                                            </Button>
+                                          ),
+                                        },
+                                      ]}
+                                    />
+                                  </div>
+                                )}
+
+                                <div>
+                                  <Space size={8} wrap>
+                                    <Button size="small" loading={checking} onClick={() => runCheck(activeDs.name)}>
+                                      检查重复 / 重叠
+                                    </Button>
+                                    <Popconfirm
+                                      title="对这份数据集一键去重？"
+                                      description="对文件里每个任务合并同类别重叠段、去掉被细类盖住的粗类段（改的是源标注）。"
+                                      onConfirm={() => runDedupe(activeDs.name)}
+                                    >
+                                      <Button size="small" loading={deduping}>一键去重</Button>
+                                    </Popconfirm>
+                                  </Space>
+                                  {checkRes && (
+                                    <Alert
+                                      style={{ marginTop: 8 }}
+                                      type={checkRes.n_exact_dups || checkRes.n_overlaps ? "warning" : "success"}
+                                      showIcon
+                                      message={`体检完成：共 ${checkRes.n_segments} 段，完全重复 ${checkRes.n_exact_dups} 处，时间重叠 ${checkRes.n_overlaps} 处`}
+                                    />
+                                  )}
+                                </div>
+
+                                <div>
+                                  <Typography.Text strong>跳过的任务 / 提示（{activeDs.warnings.length}）</Typography.Text>
+                                  {activeDs.warnings.length === 0 ? (
+                                    <div style={{ color: "#888", fontSize: 12, marginTop: 4 }}>没有跳过任何任务</div>
+                                  ) : (
+                                    <div style={{ maxHeight: 220, overflow: "auto", fontSize: 12, marginTop: 4 }}>
+                                      {activeDs.warnings.map((w, i) => <div key={i}>{w}</div>)}
+                                    </div>
+                                  )}
+                                </div>
+                              </Space>
+                            ),
+                          },
+                          {
+                            key: "models",
+                            label: `关联模型 (${activeModels.length})`,
+                            children: activeModels.length === 0 ? (
+                              <Typography.Text type="secondary">还没有用这份数据集训练过模型。</Typography.Text>
+                            ) : (
+                              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(340px, 1fr))", gap: 10 }}>
+                                {activeModels.map((v) => {
+                                  const isListed = !!v.listed;
+                                  const isDone = v.status === "done";
+                                  const accent = isListed ? "#4096ff" : isDone ? "#9254de" : "#faad14";
+                                  const bg = isListed ? "rgba(22, 119, 255, 0.14)" : isDone ? "rgba(114, 46, 209, 0.14)" : "rgba(250, 173, 20, 0.12)";
+                                  const pillBg = isListed ? "#1677ff" : isDone ? "#722ed1" : "#d48806";
+                                  const pillText = isListed ? "已启用" : isDone ? archShort(v.model_type) : v.status;
+                                  const f1 = shownF1(v);
+                                  const shortTime = (v.created_at || "").slice(5, 16).replace("T", " ");
+                                  return (
+                                    <div
+                                      key={v.id}
+                                      onClick={() => setTab("runs")}
+                                      style={{
+                                        borderRadius: 8,
+                                        padding: "10px 12px",
+                                        background: bg,
+                                        borderLeft: `3px solid ${accent}`,
+                                        cursor: "pointer",
+                                      }}
+                                    >
+                                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                          <span style={{ background: pillBg, color: "#fff", fontSize: 11, fontWeight: 600, padding: "1px 6px", borderRadius: 4 }}>
+                                            {pillText}
+                                          </span>
+                                          <span style={{ color: "#f5f5f5", fontWeight: 700, fontSize: 13 }}>训练 #{v.id}</span>
+                                          {isListed && <span style={{ color: "#91caff", fontSize: 11 }}>{archShort(v.model_type)}</span>}
+                                        </div>
+                                        <span style={{ color: "#8c8c8c", fontSize: 11 }}>{shortTime}</span>
+                                      </div>
+                                      {(f1 != null || v.model_version) && (
+                                        <div style={{ display: "flex", gap: 8, marginTop: 4, fontSize: 12 }}>
+                                          {f1 != null && <span style={{ color: isListed ? "#69b1ff" : "#b37feb", fontWeight: 600 }}>Macro-F1 {(f1 * 100).toFixed(1)}%</span>}
+                                          {v.model_version && <span style={{ color: "#999", fontSize: 11 }}>{v.model_version}</span>}
+                                        </div>
+                                      )}
+                                      {v.note && (
+                                        <div style={{ color: "#bfbfbf", fontSize: 12, lineHeight: 1.45, marginTop: 4 }}>
+                                          {v.note}
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            ),
+                          },
+                        ]}
+                      />
+                    </Space>
+                  );
+                })()}
+
               </>
             ),
           },
@@ -1700,82 +3504,68 @@ export default function Training() {
                     ),
                   },
                   {
-                    title: "数据集",
+                    title: "训练模型",
+                    width: 320,
                     render: (_, v: ModelVersion) => {
                       const sp = specOf(v);
-                      const extra = (sp.extra_datasets as unknown[] | undefined)?.length ?? 0;
-                      // 用到的数据集是不是都是「片段审核通过」导出的：都是 = 高质量；混了别的要看得出来
-                      const names = [sp.date as string, ...((sp.extra_datasets as { date: string }[] | undefined) ?? []).map((e) => e.date)];
-                      const scopes = names.map((n) => (datasets ?? []).find((d) => d.name === n)?.scope);
-                      const nHq = scopes.filter((x) => x === "seg_approved" || x === "pool").length;
+                      const m = metricsOf(v) ?? {};
+                      const isM2M = Boolean(sp.m2m || m.m2m || sp.label_mode === "frame" || m.label_mode === "frame");
+                      const ws = windowOf(v);
                       return (
-                        <Popover
-                          trigger="hover"
-                          placement="topLeft"
-                          mouseEnterDelay={0.15}
-                          overlayStyle={{ maxWidth: 500 }}
-                          content={usedDatasetsTip(v)}
-                        >
-                          <Space size={4} wrap style={{ cursor: "help" }}>
-                            <span>{(sp.date as string) ?? "-"}</span>
-                          {extra > 0 && <Tag>+{extra} 份</Tag>}
-                          {nHq === names.length && (
-                            <Tooltip title="用到的数据集全部是「片段审核通过」导出的高质量数据">
-                              <Tag color="gold">★ 高质量</Tag>
-                            </Tooltip>
-                          )}
-                          {nHq > 0 && nHq < names.length && (
-                            <Tooltip title={`${names.length} 份数据集里 ${nHq} 份是审核通过的高质量数据，其余是按任务 / 按片段导出的`}>
-                              <Tag color="orange">部分高质量 {nHq}/{names.length}</Tag>
-                            </Tooltip>
-                          )}
-                          {/* 轴数：3 轴和 6 轴的模型不能拿来直接比，一眼得看出来 */}
-                          <Tag color={Number(sp.axes) === 3 ? "purple" : undefined}>
-                            {Number(sp.axes) === 3 ? "3 轴" : "6 轴"}
-                          </Tag>
-                          {/* 训练采样率：端侧要跟项圈 IMU 实际采样率一致（QMI8658 原生 31.25），
-                              不同采样率的模型不能混用。老记录没存就是默认 16 */}
-                          <Tag color={Number(sp.hz) === 31.25 || Number(sp.hz) === 15.625 ? "gold" : undefined}>{String(sp.hz ?? 16)}Hz</Tag>
-                          {/* 窗口 / 步长：直接决定误报片段最短有多长、短促抓挠会不会被冲淡。
-                              8 秒窗口的误报一段至少 8 秒，抓挠这种一两秒的动作很容易被邻段的动作盖过去 */}
-                          {(() => {
-                            const ws = windowOf(v);
-                            if (!ws) return null;
-                            return (
-                              <Tooltip title={
-                                <div style={{ fontSize: 12, lineHeight: 1.6 }}>
-                                  <div>窗口 {ws.win}s：一次判决喂给模型的时长；步长 {ws.stride}s：窗口每次往前挪多少。</div>
-                                  <div style={{ marginTop: 4 }}>窗口越长，一次判决覆盖的时间越长：短促抓挠容易被前后的动作冲淡，误报的片段也至少有一个窗口那么长（{ws.win}s 窗口的误报一段至少 {ws.win} 秒）。</div>
-                                  <div style={{ marginTop: 4, opacity: 0.75 }}>早期 RF 是 1s 窗 / 0.5s 步；新版默认 4s 窗 / 1s 步。</div>
-                                </div>
-                              }>
-                                <Tag color={ws.win >= 6 ? "volcano" : ws.win >= 4 ? "orange" : undefined} style={{ cursor: "help" }}>
-                                  窗 {ws.win}s / 步 {ws.stride}s
+                        <Tooltip title={renderModelHoverTip(v)} overlayStyle={{ maxWidth: 440 }} placement="topLeft">
+                          <div style={{ fontSize: 12, lineHeight: 1.5, cursor: "help" }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 2 }}>
+                              <b style={{ fontSize: 12.5, wordBreak: "break-all" }}>{v.model_version || `${v.model_type}#${v.id}`}</b>
+                              <a
+                                onClick={(e) => { e.stopPropagation(); setNoteModal(v); setNoteDraft(v.note || ""); }}
+                                style={{ fontSize: 11, fontWeight: 400 }}
+                              >
+                                {v.note ? "改备注" : "+备注"}
+                              </a>
+                            </div>
+                            {v.note ? (
+                              <div style={{ color: "#4096ff", fontSize: 11.5, marginBottom: 4, maxWidth: 310, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                📝 {v.note}
+                              </div>
+                            ) : null}
+                            <Space size={4} wrap>
+                              <Tag color="blue" style={{ margin: 0 }}>{v.model_type}</Tag>
+                              <Tooltip
+                                title={
+                                  isM2M
+                                    ? "Many-to-Many（逐帧输出）：一次推理对窗口内每一帧输出概率，直接切分起止"
+                                    : "Many-to-One（整窗输出）：一次推理输出该时间窗口的单个分类概率，经滑窗+Viterbi/精修还原起止"
+                                }
+                              >
+                                <Tag color={isM2M ? "magenta" : "geekblue"} style={{ margin: 0 }}>
+                                  {isM2M ? "M2M 逐帧" : "M2O 整窗"}
                                 </Tag>
                               </Tooltip>
-                            );
-                          })()}
-                          <Tag>{v.model_type}</Tag>
-                          {/* 端侧尺寸的跟不限深的大模型不能直接比分数：一个要塞进 128KB，
-                              一个没限制。混在一起看，端侧那版永远像是"更差的那个" */}
-                          {Boolean(sp.edge_size) && <Tag color="cyan">端侧尺寸</Tag>}
-                          {(() => {
-                            // 负例挖掘模型：进食 / 饮水 / 嗅闻…各自成了一类（没并进「活动」）。
-                            // 项目批量预标注勾「只补负例片段」时选它，判成这些类的片段直接写成 AI 片段给人确认
-                            const negs = negClassesOf(Object.values((sp.label_remap as Record<string, string> | undefined) ?? {}));
-                            return negs.length > 0 ? (
-                              <Tooltip title="负例挖掘模型：这几类各自成一类训的。项目里批量 AI 预标注勾「只补负例片段」、版本选它，判成这些类的片段会直接写成 AI 片段给标注员确认；标注员补了数据，回这里用同一套设置重训">
-                                <Tag color="lime">负例挖掘：{negs.join(" / ")}</Tag>
-                              </Tooltip>
-                            ) : null;
-                          })()}
-                          {sp.channel_mode === "inv" && (
-                            <Tooltip title="方向无关输入 + 旋转增强：佩戴方向不影响识别">
-                              <Tag color="green">方向无关</Tag>
-                            </Tooltip>
-                          )}
-                          </Space>
-                        </Popover>
+                              <Tag color={Number(sp.axes) === 3 ? "purple" : undefined} style={{ margin: 0 }}>
+                                {Number(sp.axes) === 3 ? "3 轴" : "6 轴"}
+                              </Tag>
+                              <Tag color={Number(sp.hz) === 31.25 || Number(sp.hz) === 15.625 ? "gold" : undefined} style={{ margin: 0 }}>
+                                {String(sp.hz ?? 16)}Hz
+                              </Tag>
+                              {ws && (
+                                <Tag color={ws.win >= 6 ? "volcano" : ws.win >= 4 ? "orange" : undefined} style={{ margin: 0 }}>
+                                  窗 {ws.win}s / 步 {ws.stride}s
+                                </Tag>
+                              )}
+                              {Boolean(sp.edge_size) && <Tag color="cyan" style={{ margin: 0 }}>端侧尺寸</Tag>}
+                              {sp.channel_mode === "inv_pose" && (
+                                <Tooltip title="SO(3) 3D 旋转不变 + 相对低头倾角通道（饮食/抓挠兼得）">
+                                  <Tag color="green" style={{ margin: 0 }}>inv_pose</Tag>
+                                </Tooltip>
+                              )}
+                              {sp.channel_mode === "inv" && (
+                                <Tooltip title="方向无关输入 + 旋转增强：佩戴方向不影响识别">
+                                  <Tag color="green" style={{ margin: 0 }}>方向无关</Tag>
+                                </Tooltip>
+                              )}
+                            </Space>
+                          </div>
+                        </Tooltip>
                       );
                     },
                   },
@@ -2088,29 +3878,46 @@ export default function Training() {
                     },
                   },
                   {
-                    title: "标签 / 备注",
-                    width: 170,
-                    render: (_, v: ModelVersion) => (
-                      <Tooltip title={renderModelHoverTip(v)} overlayStyle={{ maxWidth: 420 }} placement="left">
-                        <div style={{ fontSize: 12, cursor: "help" }}>
-                          <div style={{ fontWeight: 500 }}>{v.model_version || "-"}</div>
-                          {v.note ? (
-                            <div style={{ color: "#1677ff", maxWidth: 165, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                              📝 {v.note}
+                    title: "所用数据集",
+                    width: 225,
+                    render: (_, v: ModelVersion) => {
+                      const sp = specOf(v);
+                      const extra = (sp.extra_datasets as unknown[] | undefined)?.length ?? 0;
+                      const names = [sp.date as string, ...((sp.extra_datasets as { date: string }[] | undefined) ?? []).map((e) => e.date)];
+                      const scopes = names.map((n) => (datasets ?? []).find((d) => d.name === n)?.scope);
+                      const nHq = scopes.filter((x) => x === "seg_approved" || x === "pool").length;
+                      const negs = negClassesOf(Object.values((sp.label_remap as Record<string, string> | undefined) ?? {}));
+                      return (
+                        <Popover
+                          trigger="hover"
+                          placement="left"
+                          mouseEnterDelay={0.15}
+                          overlayStyle={{ maxWidth: 500 }}
+                          content={usedDatasetsTip(v)}
+                        >
+                          <div style={{ fontSize: 12, lineHeight: 1.5, cursor: "help" }}>
+                            <Space size={4} wrap>
+                              <span style={{ fontWeight: 500 }}>{(sp.date as string) ?? "-"}</span>
+                              {extra > 0 && <Tag style={{ margin: 0 }}>+{extra} 份</Tag>}
+                              {nHq === names.length && (
+                                <Tag color="gold" style={{ margin: 0 }}>★ 高质量</Tag>
+                              )}
+                              {nHq > 0 && nHq < names.length && (
+                                <Tag color="orange" style={{ margin: 0 }}>部分高质量 {nHq}/{names.length}</Tag>
+                              )}
+                            </Space>
+                            {negs.length > 0 && (
+                              <div style={{ marginTop: 3 }}>
+                                <Tag color="lime" style={{ margin: 0, fontSize: 11 }}>负例挖掘：{negs.join(" / ")}</Tag>
+                              </div>
+                            )}
+                            <div style={{ color: "#888", fontSize: 11, marginTop: 2 }}>
+                              {v.created_at?.replace("T", " ").slice(5, 16)}
                             </div>
-                          ) : null}
-                          <div style={{ color: "#888", display: "flex", alignItems: "center", gap: 6 }}>
-                            <span>{v.created_at?.replace("T", " ").slice(5, 16)}</span>
-                            <a
-                              onClick={(e) => { e.stopPropagation(); setNoteModal(v); setNoteDraft(v.note || ""); }}
-                              style={{ fontSize: 11 }}
-                            >
-                              {v.note ? "改备注" : "+备注"}
-                            </a>
                           </div>
-                        </div>
-                      </Tooltip>
-                    ),
+                        </Popover>
+                      );
+                    },
                   },
                   {
                     title: "操作",
@@ -2506,6 +4313,31 @@ export default function Training() {
         initialSegId={wsSeg?.id ?? null}
         focusLabelIds={wsSeg ? [wsSeg.labelId] : undefined}
         jumpToFocus={!!wsSeg}
+        hideCandidates
+        datasetSegIds={activeDs ? dsItemIdSet : undefined}
+        checkedSegIds={activeDs ? checkedItemIdSet : undefined}
+        onToggleCheckedSeg={
+          activeDs
+            ? (itemId, checked) => {
+                const ks = dsItemKeyById.get(itemId);
+                if (ks && ks.length > 0) {
+                  toggleCheckSegs(ks, checked);
+                } else {
+                  const dsName = activeDs.name;
+                  qc.setQueryData(["dataset-segments", dsName], (old: typeof dsSegs) => {
+                    if (!old) return old;
+                    const gSet = new Set<number>(old.global_checked_item_ids ?? []);
+                    if (checked) gSet.add(itemId);
+                    else gSet.delete(itemId);
+                    return { ...old, global_checked_item_ids: Array.from(gSet) };
+                  });
+                  checkChainRef.current = checkChainRef.current
+                    .catch(() => {})
+                    .then(() => globalCheckItems([itemId], checked, dsName));
+                }
+              }
+            : undefined
+        }
         readOnly={!(wsTask?.status === "IN_PROGRESS" && wsTask?.locked_by === userId)}
         onClaim={
           wsTask && wsTask.status !== "APPROVED"
@@ -2515,467 +4347,43 @@ export default function Training() {
               }
             : undefined
         }
-        onClose={() => setWsTask(null)}
-        onSubmitted={() => setWsTask(null)}
+        onClose={async () => {
+          setWsTask(null);
+          setWsSeg(null);
+          setWsSeekMs(null);
+          if (activeDs && (activeDs.conflicts?.length ?? 0) > 0) {
+            try {
+              const r = await syncDatasetConflicts(activeDs.name);
+              if (r.resolved > 0) {
+                message.success(`已自动同步：${r.resolved} 处类别冲突已修完并消除`);
+                qc.invalidateQueries({ queryKey: ["train-datasets"] });
+              }
+            } catch { /* ignore */ }
+          }
+          if (activeDs) {
+            await checkChainRef.current.catch(() => {});
+            qc.invalidateQueries({ queryKey: ["dataset-segments", activeDs.name] });
+          }
+        }}
+        onSubmitted={async () => {
+          setWsTask(null);
+          setWsSeg(null);
+          setWsSeekMs(null);
+          if (activeDs && (activeDs.conflicts?.length ?? 0) > 0) {
+            try {
+              const r = await syncDatasetConflicts(activeDs.name);
+              if (r.resolved > 0) {
+                message.success(`已自动同步：${r.resolved} 处类别冲突已修完并消除`);
+                qc.invalidateQueries({ queryKey: ["train-datasets"] });
+              }
+            } catch { /* ignore */ }
+          }
+          if (activeDs) {
+            await checkChainRef.current.catch(() => {});
+            qc.invalidateQueries({ queryKey: ["dataset-segments", activeDs.name] });
+          }
+        }}
       />
-
-      <Modal
-        title={`数据集详情 - ${dsDetail?.name ?? ""}`}
-        open={dsDetail != null}
-        onCancel={() => setDsDetail(null)}
-        footer={null}
-        // 跟着屏幕走，别写死。原来固定 980px，片段明细那张表六列排不下，
-        // 每次点「去修」都得先往右拖一段。大屏上明明有空间，白白浪费。
-        width="94vw"
-        style={{ maxWidth: 1400, top: 24 }}
-      >
-        {dsDetail && (
-          <>
-            <Descriptions size="small" column={2} bordered>
-              <Descriptions.Item label="日期范围">
-                {dsDetail.date_from} ~ {dsDetail.date_to}
-              </Descriptions.Item>
-              <Descriptions.Item label="取法">
-                {/* 「人确认过的」而不是「人碰过的」：打开看一眼不算，得真的点了
-                    「通过」、改过、或者自己画的。下面「跳过没人看过的 AI 片段」
-                    那一栏就是被这条规则挡下来的数量 */}
-                {dsDetail.scope === "reviewed" ? (
-                  <Tooltip title="三种算数：点过「通过」的、改过的（换了标签或拖过起止）、人自己画的（含从「疑似片段」确认上来的）。只是打开看过、没点的不算——那些就是下面「跳过没人看过的 AI 片段」的数量">
-                    <span style={{ borderBottom: "1px dashed #bbb" }}>按片段取（人确认过的）</span>
-                  </Tooltip>
-                ) : (
-                  "只用审核通过的任务"
-                )}
-              </Descriptions.Item>
-              <Descriptions.Item label="任务 / 片段">
-                {dsDetail.n_tasks} / {dsDetail.n_segments}
-              </Descriptions.Item>
-              <Descriptions.Item label="总时长">{dsDetail.total_hours} 小时</Descriptions.Item>
-              {dsDetail.scope === "reviewed" && (
-                <Descriptions.Item label="跳过没人看过的 AI 片段">
-                  {dsDetail.n_untouched_skipped ?? 0} 条
-                </Descriptions.Item>
-              )}
-              <Descriptions.Item label="待定挖掉">{dsDetail.n_uncertain_excluded ?? 0} 段</Descriptions.Item>
-              {dsDetail.flatten != null && (
-                <Descriptions.Item label="互斥轨折叠">
-                  <Tooltip title="分了互斥轨的项目：高优先级轨盖住的时间从低优先级轨里挖掉（卧着舔前爪：那几秒归「舔」），折成一个时刻一个标签。各轨各导了几段见括号；设备轨（颈圈松动）单独放在 aux 里，不进类别">
-                    <span style={{ cursor: "help" }}>
-                      {dsDetail.flatten
-                        ? `${(dsDetail.track_priority ?? []).map((t) => TRACK_NAME[t] ?? t).join(" > ")}，让出 ${dsDetail.flattened_sec ?? 0} 秒`
-                        : "没折叠（各轨原样）"}
-                      {dsDetail.tracks && Object.keys(dsDetail.tracks).length > 0 &&
-                        `（${Object.entries(dsDetail.tracks).map(([k, n]) => `${TRACK_NAME[k] ?? "没分轨"} ${n} 段`).join("、")}）`}
-                      {dsDetail.n_device_segments ? `，设备轨 ${dsDetail.n_device_segments} 段` : ""}
-                    </span>
-                  </Tooltip>
-                </Descriptions.Item>
-              )}
-              <Descriptions.Item label="同类别重叠并掉">
-                <Tooltip title="「疑似片段」补上来的段常跟已有 AI 段覆盖同一次动作，只是起止差几百毫秒。不并的话重叠那部分会被导两遍，等于偷偷加权">
-                  <span style={{ cursor: "help" }}>{dsDetail.n_merged_overlaps ?? 0} 段</span>
-                </Tooltip>
-              </Descriptions.Item>
-              <Descriptions.Item label="类别冲突">
-                <Tooltip title="同一段时间标了两个类别（比如既是活动又是抓挠）。不能替人决定谁对，重叠那一小段已经从两边都挖掉了，各自剩下的部分照常用；下面「跳过的任务 / 提示」里逐条列了出来，回工作台改起止">
-                  <span style={{ cursor: "help", color: dsDetail.n_label_conflicts ? "#cf1322" : undefined }}>
-                    {dsDetail.n_label_conflicts ?? 0} 处
-                    {!!dsDetail.label_conflict_excluded_sec && `（挖掉 ${dsDetail.label_conflict_excluded_sec} 秒）`}
-                  </span>
-                </Tooltip>
-              </Descriptions.Item>
-              <Descriptions.Item label="掉数据挖掉">{dsDetail.missing_excluded_min ?? 0} 分钟</Descriptions.Item>
-              <Descriptions.Item label="各类别段数" span={2}>
-                <Space size={4} wrap>
-                  <Button size="small" type="link" style={{ paddingLeft: 0 }}
-                          onClick={() => setStatsFor([dsDetail.name])}>
-                    按时长看
-                  </Button>
-                  {Object.entries(dsDetail.labels).map(([k, v]) => (
-                    <Tag key={k} color={labelColor(k)}>
-                      {k} {v}
-                    </Tag>
-                  ))}
-                </Space>
-              </Descriptions.Item>
-              <Descriptions.Item label="导出文件" span={2}>
-                <Typography.Text code copyable style={{ fontSize: 12 }}>
-                  {dsDetail.export_json}
-                </Typography.Text>
-              </Descriptions.Item>
-            </Descriptions>
-            {(dsDetail.conflicts?.length ?? 0) > 0 && (
-              <>
-                <Typography.Text strong style={{ display: "block", marginTop: 12 }}>
-                  类别冲突（{dsDetail.n_label_conflicts ?? 0} 处，共挖掉{" "}
-                  {dsDetail.label_conflict_excluded_sec ?? 0} 秒）
-                </Typography.Text>
-                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                  同一段时间标了两个类别，重叠那一小段两边都没要。点「去修」直接把工作台开到那一刻，
-                  改完起止重新导一次就能拿回来。
-                </Typography.Text>
-                {/* 挖掉一两秒无所谓，挖掉一大截就不是"边角料"了，得回去改 */}
-                {(dsDetail.label_conflict_excluded_sec ?? 0) > dsDetail.total_hours * 3600 * 0.05 && (
-                  <Alert
-                    type="warning"
-                    showIcon
-                    style={{ marginTop: 4 }}
-                    message={`挖掉的时间占了这份数据的 ${(
-                      ((dsDetail.label_conflict_excluded_sec ?? 0) / (dsDetail.total_hours * 3600)) *
-                      100
-                    ).toFixed(1)}%，建议先把起止改开再导`}
-                  />
-                )}
-                <Table
-                  style={{ marginTop: 4 }}
-                  size="small"
-                  rowKey={(r) => `${r.task_id}-${r.start_ms}`}
-                  dataSource={dsDetail.conflicts}
-                  pagination={{ pageSize: 8, size: "small" }}
-                  scroll={{ x: "max-content", y: 220 }}
-                  columns={[
-                    { title: "任务", dataIndex: "task_id", width: 80 },
-                    { title: "样本", dataIndex: "sample_code", ellipsis: true },
-                    {
-                      title: "两个类别",
-                      width: 160,
-                      render: (_, r) => (
-                        <>
-                          <Tag>{r.label_a}</Tag>
-                          <Tag>{r.label_b}</Tag>
-                        </>
-                      ),
-                    },
-                    { title: "挖掉(秒)", dataIndex: "seconds", width: 90 },
-                    {
-                      title: "",
-                      width: 80,
-                      render: (_, r) => (
-                        <Button
-                          size="small"
-                          type="link"
-                          loading={wsOpening === r.task_id}
-                          onClick={() => openTask(r.task_id, r.start_ms)}
-                        >
-                          去修
-                        </Button>
-                      ),
-                    },
-                  ]}
-                />
-              </>
-            )}
-
-            {/* 重复和重叠都是"看汇总数字看不出来、进了训练才吃亏"的毛病，
-                单独给个体检 */}
-            <div style={{ marginTop: 12 }}>
-              <Space size={6} wrap>
-                <Button size="small" loading={checking} onClick={() => runCheck(dsDetail.name)}>
-                  检查重复 / 重叠
-                </Button>
-                <Popconfirm
-                  title="对这份数据集一键去重？"
-                  description="对文件里每个任务合并同类别的重叠段、去掉被细类盖住的粗类段。改的是源标注，做完要重新导出这份数据集才生效；不会顺手把这些段标成审核通过。"
-                  okText="去重"
-                  onConfirm={() => runDedupe(dsDetail.name)}
-                >
-                  <Button size="small" loading={deduping}>
-                    一键去重
-                  </Button>
-                </Popconfirm>
-              </Space>
-              {checkRes && (
-                <div style={{ marginTop: 8 }}>
-                  <Space size={6} wrap>
-                    <Tag color={checkRes.n_exact_dups ? "red" : "green"}>
-                      完全重复 {checkRes.n_exact_dups}
-                    </Tag>
-                    <Tooltip title="同一个任务里两段时间压在一起。同类别的说明该合成一段；不同类别的是矛盾标注——同一段时间既是活动又是抓挠，模型学到的是噪声">
-                      <Tag color={checkRes.n_overlaps ? "orange" : "green"}>
-                        时间重叠 {checkRes.n_overlaps}
-                      </Tag>
-                    </Tooltip>
-                    <Tooltip title="同一个样本出现在两个任务里（同一份数据建了两次任务），两边都审过的话同一段时间会以两条记录进训练集">
-                      <Tag color={checkRes.n_shared_samples ? "orange" : "green"}>
-                        样本进了多个任务 {checkRes.n_shared_samples}
-                      </Tag>
-                    </Tooltip>
-                    <Tag color={checkRes.n_bad_range ? "red" : "green"}>起止异常 {checkRes.n_bad_range}</Tag>
-                  </Space>
-                  {checkRes.n_exact_dups === 0 &&
-                    checkRes.n_overlaps === 0 &&
-                    checkRes.n_shared_samples === 0 &&
-                    checkRes.n_bad_range === 0 && (
-                      <Typography.Text type="secondary" style={{ fontSize: 12, display: "block", marginTop: 4 }}>
-                        没查出问题，{checkRes.n_segments} 段都是干净的
-                      </Typography.Text>
-                    )}
-                  {checkRes.overlaps.length > 0 && (
-                    <Table
-                      style={{ marginTop: 8 }}
-                      size="small"
-                      rowKey={(r) => `${r.task_id}-${r.start_a}-${r.start_b}`}
-                      dataSource={checkRes.overlaps}
-                      pagination={{ pageSize: 10, size: "small" }}
-                      scroll={{ x: "max-content", y: 240 }}
-                      columns={[
-                        { title: "任务", dataIndex: "task_id", width: 80 },
-                        {
-                          title: "两段",
-                          render: (_, r) => (
-                            <span>
-                              <Tag color={labelColor(r.label_a)}>{r.label_a}</Tag>
-                              {r.start_a.slice(11)} ~ {r.end_a.slice(11)}
-                              {" ／ "}
-                              <Tag color={labelColor(r.label_b)}>{r.label_b}</Tag>
-                              {r.start_b.slice(11)} ~ {r.end_b.slice(11)}
-                            </span>
-                          ),
-                        },
-                        { title: "重叠(秒)", dataIndex: "overlap_sec", width: 100 },
-                        {
-                          title: "类型",
-                          width: 110,
-                          render: (_, r) =>
-                            r.same_label ? <Tag>同类别</Tag> : <Tag color="red">不同类别</Tag>,
-                        },
-                        {
-                          title: "",
-                          width: 80,
-                          fixed: "right",
-                          // 重叠这一行原来只能看不能动，想核对得自己去任务列表里翻。
-                          // 而"这两段是不是同一次动作"恰恰是只有看画面才判断得了的。
-                          render: (_, r) => {
-                            const ms = msOfSeg(r.task_id, r.start_a);
-                            return (
-                              <Button
-                                size="small"
-                                type="link"
-                                loading={wsOpening === r.task_id}
-                                onClick={() => openTask(r.task_id, ms)}
-                              >
-                                去修
-                              </Button>
-                            );
-                          },
-                        },
-                      ]}
-                    />
-                  )}
-                  {checkRes.shared_samples.length > 0 && (
-                    <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 8 }}>
-                      同一样本进了多个任务：
-                      {checkRes.shared_samples
-                        .slice(0, 10)
-                        .map((x) => `${x.sample_code}（任务 ${x.task_ids.join("/")}）`)
-                        .join("；")}
-                      {checkRes.shared_samples.length > 10 ? "…" : ""}
-                    </Typography.Paragraph>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {/* 到底装了什么：直接读最终喂给训练的那个 json，不是重算一遍 */}
-            <Typography.Text strong style={{ display: "block", marginTop: 12 }}>
-              片段明细（{dsSegs?.total ?? 0}）
-              {dsSegs?.truncated && (
-                <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 400 }}>
-                  {" "}
-                  · 太多了，只列前 {dsSegs.rows.length} 条
-                </Typography.Text>
-              )}
-            </Typography.Text>
-            <Space size={4} wrap style={{ display: "flex", margin: "4px 0" }}>
-              <Tag.CheckableTag checked={segLabel == null} onChange={() => setSegLabel(null)}>
-                全部
-              </Tag.CheckableTag>
-              {Object.keys(dsDetail.labels).map((k) => (
-                <Tag.CheckableTag key={k} checked={segLabel === k} onChange={() => setSegLabel(k)}>
-                  {/* CheckableTag 没有 color 属性——它的底色是用来表达"选中没选中"的，
-                      硬塞颜色会把这个区别弄没。所以在名字前点一个小色块，
-                      既能对上类别颜色，又不动选中态。 */}
-                  {labelColor(k) && (
-                    <span
-                      style={{
-                        display: "inline-block", width: 8, height: 8, borderRadius: 2,
-                        background: labelColor(k), marginRight: 5, verticalAlign: "middle",
-                      }}
-                    />
-                  )}
-                  {k} {dsDetail.labels[k]}
-                </Tag.CheckableTag>
-              ))}
-            </Space>
-            {/* 数据池复审：旧数据集里有一批没人复核过就进了池，这里一条条过。
-                先按结论筛，再勾选批量标；看不出来哪些看过、哪些没看过就无从下手 */}
-            <Space size={4} wrap style={{ display: "flex", margin: "0 0 4px" }}>
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                数据池复审：
-              </Typography.Text>
-              <Tag.CheckableTag checked={segState === "all"} onChange={() => setSegState("all")}>
-                全部 {dsSegs?.rows.length ?? 0}
-              </Tag.CheckableTag>
-              {(["none", "seen", "in", "bad", "unmatched"] as SegReviewState[]).map((k) => (
-                <Tooltip key={k} title={SEG_STATE_META[k].hint}>
-                  <Tag.CheckableTag checked={segState === k} onChange={() => setSegState(k)}>
-                    {SEG_STATE_META[k].label} {segCounts[k]}
-                  </Tag.CheckableTag>
-                </Tooltip>
-              ))}
-            </Space>
-            {pickedItemIds.length > 0 && (
-              <Space size={6} wrap style={{ display: "flex", margin: "0 0 6px" }}>
-                <Typography.Text style={{ fontSize: 12 }}>已选 {pickedItemIds.length} 条：</Typography.Text>
-                <Button size="small" type="primary" loading={markingPool} onClick={() => markSegs(pickedItemIds, "in")}>
-                  放入数据池
-                </Button>
-                <Button size="small" loading={markingPool} onClick={() => markSegs(pickedItemIds, "seen")}>
-                  看过·未放入
-                </Button>
-                <Button size="small" danger loading={markingPool} onClick={() => markSegs(pickedItemIds, "bad")}>
-                  错乱·不适合
-                </Button>
-                <Button size="small" onClick={() => markSegs(pickedItemIds, "none")}>
-                  清除标记
-                </Button>
-              </Space>
-            )}
-            <Table<DatasetSegment>
-              size="small"
-              rowKey={segKey}
-              loading={loadingSegs}
-              dataSource={segRows}
-              rowSelection={{
-                selectedRowKeys: pickedSegKeys,
-                onChange: (keys) => setPickedSegKeys(keys as string[]),
-                // 对不上数据库的段标不了——别让人勾了才发现
-                getCheckboxProps: (r) => ({ disabled: r.item_id == null }),
-              }}
-              pagination={{ pageSize: 20, size: "small" }}
-              // max-content 会按内容无限撑宽，「去修」被推到屏幕外；给个下限，
-              // 剩下的宽度归「样本」那一列。
-              scroll={{ x: 1260, y: 300 }}
-              tableLayout="fixed"
-              columns={[
-                { title: "任务", dataIndex: "task_id", width: 80 },
-                // 给「样本」定宽。原来它是唯一没有宽度的列，于是把弹窗放宽之后
-                // 多出来的空间全被它吃了——样本编号明明 230px 就够，却撑出一大片
-                // 空白，把「类别」推到老远。260 = 编号本身 230 + 内边距。
-                { title: "样本", dataIndex: "sample_code", width: 260, ellipsis: true },
-                {
-                  // 整条链一起显示：只给根的话，行上永远是「抓挠」，跟上面
-                  // 按类别统计出来的「抓挠-躯干 15」对不上，人会以为二级标签
-                  // 没导进去——其实导出文件里一直是全的，是这一列只画了 labels[0]
-                  title: "类别", dataIndex: "label", width: 190,
-                  render: (v: string, r: DatasetSegment) => {
-                    // 显示**叶子全名**，跟上面那排 chip 一模一样（抓挠-躯干）。
-                    // 之前显示的是 labels[0]（根），所以这一列永远只有「抓挠」，
-                    // 看不出标到了哪个部位
-                    const leaf = leafOf(r);
-                    return (
-                      <Space size={2}>
-                        <Tag color={labelColor(v)}>{leaf}</Tag>
-                        {/* labels 整个字段都没有 = 后端还是旧版，这一列画不出二级标签。
-                            不标出来的话人分不清"本来就没有子标签"和"服务还没更新"，
-                            只会反复重导数据集——而重导改不了这件事 */}
-                        {!("labels" in r) && (
-                          <Tooltip title="这个接口还是旧版，只回了根那一级。导出文件里二级/三级标签一直是全的，重新部署一次就能看到——重导数据集没用">
-                            <Tag style={{ background: "transparent" }}>旧版接口</Tag>
-                          </Tooltip>
-                        )}
-                      </Space>
-                    );
-                  },
-                },
-                // 2026-08-22 14:38:43.248 实际约 170px，190 是拍脑袋定的
-                { title: "开始", dataIndex: "start", width: 175 },
-                { title: "结束", dataIndex: "end", width: 175 },
-                {
-                  title: "时长(秒)",
-                  dataIndex: "seconds",
-                  width: 100,
-                  sorter: (a, b) => (a.seconds ?? 0) - (b.seconds ?? 0),
-                },
-                {
-                  title: "数据池复审",
-                  width: 130,
-                  render: (_, r) => {
-                    const st = segStateOf(r);
-                    return (
-                      <Tooltip title={SEG_STATE_META[st].hint}>
-                        <Tag color={SEG_STATE_META[st].color}>{SEG_STATE_META[st].label}</Tag>
-                      </Tooltip>
-                    );
-                  },
-                },
-                {
-                  title: "",
-                  width: 150,
-                  // 钉在右边：横向滚动时也够得着。列一多就得先往右拖才能点，
-                  // 而这一列恰恰是这张表存在的意义——看到不对的就地点开改。
-                  fixed: "right",
-                  render: (_, r) => (
-                    <Space size={0}>
-                      <Dropdown
-                        disabled={r.item_id == null}
-                        menu={{
-                          items: [
-                            { key: "in", label: "放入数据池" },
-                            { key: "seen", label: "看过·未放入" },
-                            { key: "bad", label: "错乱·不适合" },
-                            { key: "none", label: "清除标记（回到自动）" },
-                          ],
-                          onClick: ({ key }) => markSegs([r.item_id!], key as PoolReviewMark),
-                        }}
-                      >
-                        <Button size="small" type="link" disabled={r.item_id == null}>
-                          标记
-                        </Button>
-                      </Dropdown>
-                      {/* start_ms 是后加的字段，早先导出的数据集里没有。没有它就只能
-                          把工作台开在开头，人还得自己按时间戳找——那跟"就地改"差远了。
-                          与其静默地跳不过去，不如说清楚为什么、以及怎么办。 */}
-                      <Tooltip
-                        title={
-                          r.start_ms == null
-                            ? "这份数据集导出得早，片段里没记时间偏移，点进去只能停在开头。重新导出一次就能直接跳到这一段。"
-                            : undefined
-                        }
-                      >
-                        <Button
-                          size="small"
-                          type="link"
-                          loading={wsOpening === r.task_id}
-                          onClick={() => openTask(r.task_id, r.start_ms)}
-                        >
-                          去修{r.start_ms == null ? "（无法定位）" : ""}
-                        </Button>
-                      </Tooltip>
-                    </Space>
-                  ),
-                },
-              ]}
-            />
-
-            {/* 哪个任务因为什么没进来，全在这儿。导完对不对，主要看这一段 */}
-            <Typography.Text strong style={{ display: "block", marginTop: 12 }}>
-              跳过的任务 / 提示（{dsDetail.warnings.length}）
-            </Typography.Text>
-            {dsDetail.warnings.length === 0 ? (
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                没有跳过任何任务
-              </Typography.Text>
-            ) : (
-              <div style={{ maxHeight: 260, overflow: "auto", fontSize: 12, marginTop: 4 }}>
-                {dsDetail.warnings.map((w, i) => (
-                  <div key={i}>{w}</div>
-                ))}
-              </div>
-            )}
-          </>
-        )}
-      </Modal>
 
       <Modal
         title={`提交训练 - ${trainFor?.name ?? ""}`}
