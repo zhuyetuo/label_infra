@@ -29,6 +29,7 @@ import { markPoolItems, type PoolReviewMark } from "@/api/dataPool";
 import ClassCompare from "@/components/ClassCompare";
 import ClassPhysicsEda from "@/components/ClassPhysicsEda";
 import PhysicsGateTuner from "@/components/PhysicsGateTuner";
+import ModelCatalogOverview from "@/components/ModelCatalogOverview";
 import type { LabelDefinition, Task } from "@/types";
 import {
   type DatasetCheck,
@@ -1918,6 +1919,11 @@ export default function Training() {
         </Tooltip>
         }
         items={[
+          {
+            key: "catalog",
+            label: "📊 模型选型总览",
+            children: <ModelCatalogOverview />,
+          },
           {
             key: "cmp",
             label: "模型对比",
