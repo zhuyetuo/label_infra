@@ -122,6 +122,7 @@ interface EdgeTierRow {
   winIo: string;
   flash: string;
   ram: string;
+  macs: string;
   latency: string;
   power: string;
   f1_03: string;
@@ -134,49 +135,49 @@ interface EdgeTierRow {
 const EDGE_TIER_ROWS: EdgeTierRow[] = [
   {
     key: "n", tier: "Tiny-MSTCN-n（哨兵档）", winIo: "2s · M2O",
-    flash: "11.5 KB (4.6%)", ram: "6.2 KB (12.4%)", latency: "~8 ms (4%)", power: "0.47 mAh/天",
+    flash: "11.5 KB (4.6%)", ram: "6.2 KB (12.4%)", macs: "0.26M (260K)", latency: "~8 ms (4%)", power: "0.47 mAh/天",
     f1_03: "69.8% (FP仅32)", f1_05: "63.9%", boundary: "IoU 0.85 · ~0.4s",
     prosCons: "极省电、误报最低；召回偏保守 → 极适合做 24h 常驻初筛哨兵", rec: "ok",
   },
   {
     key: "s", tier: "Tiny-MSTCN-s（极简单模）", winIo: "2s · M2O",
-    flash: "16.4 KB (6.6%)", ram: "6.2 KB (12.4%)", latency: "~14 ms (7%)", power: "0.81 mAh/天",
+    flash: "16.4 KB (6.6%)", ram: "6.2 KB (12.4%)", macs: "0.44M (440K)", latency: "~14 ms (7%)", power: "0.81 mAh/天",
     f1_03: "71.6% (TP 196)", f1_05: "62.3%", boundary: "IoU 0.85 · 0.43/0.33s",
     prosCons: "单模型即压进 1 mAh/天 预算，接入最简单；适合嵌入式第一版快速联调", rec: "ok",
   },
   {
     key: "m", tier: "Tiny-MSTCN-m（中档）", winIo: "2s · M2O",
-    flash: "30.3 KB (12.1%)", ram: "6.2 KB (12.4%)", latency: "~45 ms (23%)", power: "2.66 mAh/天",
+    flash: "30.3 KB (12.1%)", ram: "6.2 KB (12.4%)", macs: "1.45M", latency: "~45 ms (23%)", power: "2.66 mAh/天",
     f1_03: "72.8% (TP 214)", f1_05: "65.3%", boundary: "IoU 0.84 · ~0.4s",
     prosCons: "召回高、耗时适中；但单跑功耗超 1 mAh/天，性价比不如 n+l 级联", rec: "mid",
   },
   {
     key: "l", tier: "Tiny-MSTCN-l（顶配单模）", winIo: "2s · M2O",
-    flash: "71.2 KB (28.5%)", ram: "6.2 KB (12.4%)", latency: "~88 ms (44%)", power: "5.16 mAh/天",
+    flash: "71.2 KB (28.5%)", ram: "6.2 KB (12.4%)", macs: "2.81M", latency: "~88 ms (44%)", power: "5.16 mAh/天",
     f1_03: "73.2% (TP 211 / FP 59)", f1_05: "68.0%", boundary: "IoU 0.85 · 0.43/0.38s · 1.00×",
     prosCons: "3 轴 25Hz 精度天花板，起止误差比 6 轴老师还紧；单跑耗电略高，需配 n 档级联", rec: "ok",
   },
   {
     key: "nl", tier: "⭐ n + l 两级级联（量产推荐）", winIo: "2s · M2O",
-    flash: "79.4 KB (31.8%)", ram: "6.2 KB (12.4%)", latency: "均 9ms / 峰 88ms", power: "~0.72 mAh/天",
+    flash: "79.4 KB (31.8%)", ram: "6.2 KB (12.4%)", macs: "均 0.30M / 峰 2.81M", latency: "均 9ms / 峰 88ms", power: "~0.72 mAh/天",
     f1_03: "73.2% (顶配精度)", f1_05: "68.0%", boundary: "IoU 0.85 · 0.4s · 1.00×",
     prosCons: "静止门限 + n 哨兵唤醒 l 复核：兼得 <1 mAh/天 30天续航 + l 档最高精度，SDK 已交付", rec: "star",
   },
   {
     key: "x", tier: "Tiny-MSTCN-x（顶格对照）", winIo: "2s · M2O",
-    flash: "109.8 KB (44%)", ram: "17.0 KB (34%)", latency: "~169 ms (85%)", power: "9.94 mAh/天",
+    flash: "109.8 KB (44%)", ram: "17.0 KB (34%)", macs: "5.42M", latency: "~169 ms (85%)", power: "9.94 mAh/天",
     f1_03: "72.8% (FP 77)", f1_05: "66.4%", boundary: "IoU 0.84 · 0.43/0.38s",
     prosCons: "召回最高(217)但 3 轴信息已饱和，参数翻倍反增误报，不推荐", rec: "no",
   },
   {
     key: "l4s", tier: "Tiny-MSTCN-l-4s（4s长窗对照）", winIo: "4s · M2O",
-    flash: "57.8 KB (23%)", ram: "29.2 KB (58%)", latency: "~176 ms (88%)", power: "5.16 mAh/天",
+    flash: "57.8 KB (23%)", ram: "29.2 KB (58%)", macs: "5.62M", latency: "~176 ms (88%)", power: "5.16 mAh/天",
     f1_03: "72.9% (最优阈值)", f1_05: "66.4%", boundary: "IoU 0.80 · 0.61/0.58s · 1.11×",
     prosCons: "RAM 与耗时翻倍，4s 窗把事件边界拉胖到 1.11×，严标 F1 反而下降", rec: "no",
   },
   {
     key: "m2m", tier: "SymTinyMSTCN-l-M2M（逐帧对照）", winIo: "4s · M2M",
-    flash: "57.8 KB (23%)", ram: "29.2 KB (58%)", latency: "~176 ms / 2s", power: "~2.5 mAh/天",
+    flash: "57.8 KB (23%)", ram: "29.2 KB (58%)", macs: "5.62M / 2s", latency: "~176 ms / 2s", power: "~2.5 mAh/天",
     f1_03: "55.7%", f1_05: "36.3%", boundary: "IoU 0.57 · 1.17/1.98s",
     prosCons: "当前稀疏标注数据集下背景标签冲突严重且缺少 6 轴蒸馏，不采用", rec: "no",
   },
@@ -292,6 +293,7 @@ export default function ModelCatalogOverview() {
             },
             { title: "Flash (全8-bit)", dataIndex: "flash", width: 120 },
             { title: "静态 RAM", dataIndex: "ram", width: 115 },
+            { title: "计算量 (MACs)", dataIndex: "macs", width: 120 },
             { title: "GR5515 耗时", dataIndex: "latency", width: 115 },
             { title: "日均 AI 功耗", dataIndex: "power", width: 105 },
             { title: "IoU≥0.3 F1", dataIndex: "f1_03", width: 135 },
