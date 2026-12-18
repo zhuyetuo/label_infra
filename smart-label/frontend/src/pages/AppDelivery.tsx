@@ -382,7 +382,7 @@ export default function AppDelivery() {
     if (cmpProdDog[dKey]) return;
     setCmpLoading((o) => ({ ...o, [dKey]: true }));
     try {
-      const resp = await generateDelivery({
+      const resp = (await request.post("/app-delivery/generate", {
         date: data.date,
         site: dog.site || data.site,
         dog_names: [dog.dog_name],
@@ -390,8 +390,8 @@ export default function AppDelivery() {
         gap_mode: gapMode,
         slice_checkpoints: sliceCkpt,
         force: false,
-      });
-      const found = (resp.dogs || []).find((x) => x.dog_name === dog.dog_name) || null;
+      })) as unknown as DeliveryPayload;
+      const found = (resp.dogs || []).find((x: DogDelivery) => x.dog_name === dog.dog_name) || null;
       setCmpProdDog((o) => ({ ...o, [dKey]: found }));
     } catch (e: unknown) {
       message.error(`拉取正式版对照失败：${e instanceof Error ? e.message : String(e)}`);
