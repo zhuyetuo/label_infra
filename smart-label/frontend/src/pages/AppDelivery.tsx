@@ -452,6 +452,8 @@ export default function AppDelivery() {
     err: string | null;
   }>({ open: false, loading: false, dog: null, ev: null, list: [], idx: -1, activeCam: "", info: null, err: null });
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const videoWrapRef = useRef<HTMLDivElement | null>(null);
+  const [vidZoom, setVidZoom] = useState<number>(1);
   // 看视频默认循环本段（事件前后各 3s），关掉的话记住
   const [loopSeg, setLoopSeg] = useState(() => localStorage.getItem(LOOP_KEY) !== "0");
   // 倍速：长片段（几分钟的活动 / 半小时的休息）1 倍速看太慢。记住上次选的，切上一条/下一条不用重选
@@ -462,6 +464,134 @@ export default function AppDelivery() {
   useEffect(() => {
     if (videoRef.current) videoRef.current.playbackRate = playRate;
   }, [playRate]);
+
+  // 视频局部点击放大 3× / 拖拽平移 / 滚轮缩放（与标注页 SyncedVideoGroup 保持一致）
+  useEffect(() => {
+    if (!vidModal.open) return;
+    const wrapper = videoWrapRef.current;
+    const video = videoRef.current;
+    if (!wrapper || !video) return;
+
+    const ZOOM_MIN = 1;
+    const ZOOM_MAX = 6;
+    const state = { scale: 1, tx: 0, ty: 0 };
+    const clamp = () => {
+      const maxX = ((state.scale - 1) * wrapper.clientWidth) / 2;
+      const maxY = ((state.scale - 1) * wrapper.clientHeight) / 2;
+      state.tx = Math.max(-maxX, Math.min(maxX, state.tx));
+      state.ty = Math.max(-maxY, Math.min(maxY, state.ty));
+    };
+    const apply = (smooth = false) => {
+      clamp();
+      video.style.transition = smooth ? "transform 0.16s ease-out" : "none";
+      video.style.transform = `translate(${state.tx}px, ${state.ty}px) scale(${state.scale})`;
+      wrapper.style.cursor = state.scale > ZOOM_MIN + 0.05 ? "zoom-out" : "zoom-in";
+      setVidZoom(Math.round(state.scale * 10) / 10);
+    };
+    apply(false);
+
+    let dragging = false;
+    let downX = 0, downY = 0, lastX = 0, lastY = 0;
+    let moved = false;
+
+    const isControlZone = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && target.closest("button, a, input, .ant-btn")) return true;
+      const rect = wrapper.getBoundingClientRect();
+      // 避开底部 48px 原生 <video> 播放控制栏
+      if (e.clientY > rect.bottom - 48) return true;
+      return false;
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      if (!e.shiftKey && state.scale <= ZOOM_MIN + 0.05) return;
+      e.preventDefault();
+      const prevScale = state.scale;
+      const next = e.deltaY < 0 ? prevScale * 1.18 : prevScale / 1.18;
+      state.scale = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, next));
+      if (state.scale <= ZOOM_MIN + 0.05) {
+        state.scale = 1;
+        state.tx = 0;
+        state.ty = 0;
+      } else {
+        const rect = wrapper.getBoundingClientRect();
+        const px = e.clientX - rect.left - rect.width / 2;
+        const py = e.clientY - rect.top - rect.height / 2;
+        const k = state.scale / prevScale;
+        state.tx = px - (px - state.tx) * k;
+        state.ty = py - (py - state.ty) * k;
+      }
+      apply(false);
+    };
+
+    const onMouseDown = (e: MouseEvent) => {
+      if (e.button !== 0 || isControlZone(e)) return;
+      downX = lastX = e.clientX;
+      downY = lastY = e.clientY;
+      moved = false;
+      if (state.scale > ZOOM_MIN + 0.05) {
+        dragging = true;
+        wrapper.style.cursor = "grabbing";
+        e.preventDefault();
+      }
+    };
+    const onMouseMove = (e: MouseEvent) => {
+      if (Math.hypot(e.clientX - downX, e.clientY - downY) > 5) moved = true;
+      if (!dragging) return;
+      state.tx += e.clientX - lastX;
+      state.ty += e.clientY - lastY;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      apply(false);
+    };
+    const onMouseUp = () => {
+      if (!dragging) return;
+      dragging = false;
+      apply(false);
+    };
+    const onClick = (e: MouseEvent) => {
+      if (e.button !== 0 || moved || isControlZone(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (state.scale <= ZOOM_MIN + 0.05) {
+        const rect = wrapper.getBoundingClientRect();
+        const px = e.clientX - rect.left - rect.width / 2;
+        const py = e.clientY - rect.top - rect.height / 2;
+        state.scale = 3;
+        state.tx = -px * state.scale;
+        state.ty = -py * state.scale;
+      } else {
+        state.scale = 1;
+        state.tx = 0;
+        state.ty = 0;
+      }
+      apply(true);
+    };
+    const onDblClick = (e: MouseEvent) => {
+      if (isControlZone(e)) return;
+      state.scale = 1;
+      state.tx = 0;
+      state.ty = 0;
+      apply(true);
+    };
+
+    wrapper.addEventListener("wheel", onWheel, { passive: false });
+    wrapper.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+    wrapper.addEventListener("click", onClick, true);
+    wrapper.addEventListener("dblclick", onDblClick, true);
+    return () => {
+      wrapper.removeEventListener("wheel", onWheel);
+      wrapper.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+      wrapper.removeEventListener("click", onClick, true);
+      wrapper.removeEventListener("dblclick", onDblClick, true);
+      video.style.transform = "";
+      video.style.transition = "";
+    };
+  }, [vidModal.open, vidModal.camIdx, vidModal.idx, vidModal.res]);
   // 循环本段：逐帧检查（timeupdate 只有 ~4 次/秒，16× 时会冲出去好几秒），
   // 到事件结束就跳回事件开始；拖到事件外面也拉回来
   const segRef = useRef<{ s: number; e: number } | null>(null);
@@ -2243,19 +2373,50 @@ export default function AppDelivery() {
                 )}
               </Space>
             </div>
-            <video
-              ref={videoRef}
-              key={curCam.video_url + "#" + segStart}
-              src={blobUrlRef.current.get(curCam.video_url) || curCam.video_url}
-              controls
-              autoPlay
-              style={{ width: "100%", maxHeight: 460, background: "#000", borderRadius: 6 }}
-              onLoadedMetadata={(e) => {
-                e.currentTarget.playbackRate = playRate;
-                e.currentTarget.currentTime = segStart;
-                void e.currentTarget.play().catch(() => {});
+            <div
+              ref={videoWrapRef}
+              style={{
+                position: "relative",
+                width: "100%",
+                maxHeight: 460,
+                background: "#000",
+                borderRadius: 6,
+                overflow: "hidden",
+                userSelect: "none",
               }}
-            />
+            >
+              <video
+                ref={videoRef}
+                key={curCam.video_url + "#" + segStart}
+                src={blobUrlRef.current.get(curCam.video_url) || curCam.video_url}
+                controls
+                autoPlay
+                style={{ width: "100%", maxHeight: 460, display: "block", background: "#000", transformOrigin: "center center" }}
+                onLoadedMetadata={(e) => {
+                  e.currentTarget.playbackRate = playRate;
+                  e.currentTarget.currentTime = segStart;
+                  void e.currentTarget.play().catch(() => {});
+                }}
+              />
+              <div
+                style={{
+                  position: "absolute",
+                  top: 8,
+                  right: 10,
+                  pointerEvents: "none",
+                  background: "rgba(0,0,0,0.58)",
+                  color: vidZoom > 1.05 ? "#ffd666" : "rgba(255,255,255,0.85)",
+                  fontSize: 11,
+                  padding: "2px 8px",
+                  borderRadius: 10,
+                  backdropFilter: "blur(2px)",
+                }}
+              >
+                {vidZoom > 1.05
+                  ? `🔍 ${vidZoom.toFixed(1)}× · 拖动平移 · 滚轮缩放 · 点击还原`
+                  : "🔍 点击画面任意处局部放大 3×"}
+              </div>
+            </div>
             {vidModal.ev && (() => {
               // 视频时间 -> unix 秒：事件开始那一刻在视频里是 event_offset_s。波形也只画事件本身
               const t0 = vidModal.ev.start_ts - curCam.event_offset_s;
