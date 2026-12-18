@@ -1447,6 +1447,48 @@ async def summarize_project_models(db: AsyncSession, project_ids: list[int]) -> 
     if not project_ids:
         return {}
 
+    # Load model_versions lookup so tooltips show real model_type / model_version / note instead of generic "dl_cnn_best.pt"
+    mv_rows = (
+        await db.execute(
+            _text("SELECT id, algo_job_id, model_type, model_version, model_path, note FROM model_versions")
+        )
+    ).fetchall()
+    mv_by_path: dict[str, tuple] = {}
+    mv_by_id: dict[int, tuple] = {}
+    mv_by_job: dict[int, tuple] = {}
+    for mid, ajid, mtype, mver, mpath, mnote in mv_rows:
+        info = (mid, mtype or "", mver or "", (mnote or "").strip())
+        mv_by_id[int(mid)] = info
+        if ajid is not None:
+            try:
+                mv_by_job[int(ajid)] = info
+            except Exception:
+                pass
+        if mpath:
+            mv_by_path[str(mpath)] = info
+
+    def _enrich_model(mode_s, mp_s, m_full_s):
+        import re as _re
+        info = mv_by_path.get(str(mp_s or ""))
+        if not info and mode_s:
+            mm = _re.search(r"train(\d+)", str(mode_s))
+            if mm:
+                num = int(mm.group(1))
+                info = mv_by_job.get(num) or mv_by_id.get(num)
+        if not info and mp_s:
+            mm = _re.search(r"__job(\d+)", str(mp_s))
+            if mm:
+                info = mv_by_job.get(int(mm.group(1)))
+        if info:
+            _, mtype, mver, mnote = info
+            full_name = f"{m_full_s} · {mtype}" if mtype and mtype not in (m_full_s or "") else m_full_s
+            if mver and mver not in (full_name or ""):
+                full_name = f"{full_name} ({mver})"
+            short_note = (mnote[:36] + "…") if len(mnote) > 36 else mnote
+            return full_name, (short_note or mver or mtype or None)
+        bf = _os.path.basename(mp_s) if mp_s else None
+        return m_full_s, (None if bf == "dl_cnn_best.pt" else bf)
+
     rows = (
         await db.execute(
             select(AuditLog)
@@ -1470,12 +1512,13 @@ async def summarize_project_models(db: AsyncSession, project_ids: list[int]) -> 
         mode = d.get("mode")
         mp = d.get("model_path")
         lbl, m_full, pp_full = _parse_model_and_postproc(mode, mp)
+        m_full, m_desc = _enrich_model(mode, mp, m_full)
         by_pid[pid].append({
             "label": lbl,
             "model_full": m_full,
             "postproc": pp_full,
             "mode": mode,
-            "model_file": _os.path.basename(mp) if mp else None,
+            "model_file": m_desc,
             "run_kind": d.get("run_kind"),
             "succeeded": succ,
             "total": int(d.get("total") or 0),
