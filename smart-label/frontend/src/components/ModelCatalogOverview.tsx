@@ -134,6 +134,18 @@ interface EdgeTierRow {
 
 const EDGE_TIER_ROWS: EdgeTierRow[] = [
   {
+    key: "s4cls", tier: "🏆 Tiny-MSTCN-s-4cls（4类专精单模·新冠军）", winIo: "2s · M2O",
+    flash: "16.4 KB (6.6%)", ram: "6.2 KB (12.4%)", macs: "0.44M (440K)", latency: "~14 ms (7%)", power: "0.81 mAh/天",
+    f1_03: "77.0% (FP仅35)", f1_05: "69.2% (s=0.50)", boundary: "IoU 0.83 · 0.38/0.34s · 0.92×",
+    prosCons: "全面反超现网 v11 (75.0%/67.5%)，小狗 #23 飙至 84.1%！无需级联、单模直压 <1 mAh/天，量产首选", rec: "star",
+  },
+  {
+    key: "l4cls", tier: "Tiny-MSTCN-l-4cls（4类大模对照）", winIo: "2s · M2O",
+    flash: "71.2 KB (28.5%)", ram: "6.2 KB (12.4%)", macs: "2.81M", latency: "~88 ms (44%)", power: "5.16 mAh/天",
+    f1_03: "73.3% (FP 52)", f1_05: "65.1%", boundary: "IoU 0.82 · ~0.4s",
+    prosCons: "4类任务下 58K 参数过拟合(训练acc 95.2%)，反而不如 9.2KB 的 s-4cls 泛化好，不推荐", rec: "no",
+  },
+  {
     key: "n", tier: "Tiny-MSTCN-n（哨兵档）", winIo: "2s · M2O",
     flash: "11.5 KB (4.6%)", ram: "6.2 KB (12.4%)", macs: "0.26M (260K)", latency: "~8 ms (4%)", power: "0.47 mAh/天",
     f1_03: "69.8% (FP仅32)", f1_05: "63.9%", boundary: "IoU 0.85 · ~0.4s",
@@ -158,10 +170,10 @@ const EDGE_TIER_ROWS: EdgeTierRow[] = [
     prosCons: "3 轴 25Hz 精度天花板，起止误差比 6 轴老师还紧；单跑耗电略高，需配 n 档级联", rec: "ok",
   },
   {
-    key: "nl", tier: "⭐ n + l 两级级联（量产推荐）", winIo: "2s · M2O",
+    key: "nl", tier: "n + l 两级级联（9类多行为备用）", winIo: "2s · M2O",
     flash: "79.4 KB (31.8%)", ram: "6.2 KB (12.4%)", macs: "均 0.30M / 峰 2.81M", latency: "均 9ms / 峰 88ms", power: "~0.72 mAh/天",
     f1_03: "73.2% (顶配精度)", f1_05: "68.0%", boundary: "IoU 0.85 · 0.4s · 1.00×",
-    prosCons: "静止门限 + n 哨兵唤醒 l 复核：兼得 <1 mAh/天 30天续航 + l 档最高精度，SDK 已交付", rec: "star",
+    prosCons: "9类多行为需兼顾饮食/甩头时的备用方案；纯抓挠交付已被 s-4cls 单模全面反超", rec: "ok",
   },
   {
     key: "x", tier: "Tiny-MSTCN-x（顶格对照）", winIo: "2s · M2O",
@@ -197,17 +209,17 @@ export default function ModelCatalogOverview() {
         </Card>
         <Card size="small">
           <Text type="secondary" style={{ fontSize: 12 }}>端侧量产定型（GR5515 3 轴 25Hz）</Text>
-          <div style={{ fontSize: 20, fontWeight: 700, color: "#1677ff", marginTop: 2 }}>Tiny-MSTCN n+l 级联</div>
-          <Text type="secondary" style={{ fontSize: 12 }}>4套盲测 F1 <b>73.2%</b> / IoU≥0.5 <b>68.0%</b> · 误差 0.4s</Text>
+          <div style={{ fontSize: 20, fontWeight: 700, color: "#1677ff", marginTop: 2 }}>Tiny-MSTCN-s-4cls 单模</div>
+          <Text type="secondary" style={{ fontSize: 12 }}>4套盲测 F1 <b>77.0%</b> / IoU≥0.5 <b>69.2%</b> · 误差 0.36s</Text>
         </Card>
         <Card size="small">
           <Text type="secondary" style={{ fontSize: 12 }}>全 8-bit 纯 C 引擎实测占用</Text>
-          <div style={{ fontSize: 20, fontWeight: 700, color: "#13c2c2", marginTop: 2 }}>79.4 KB / 6.2 KB RAM</div>
-          <Text type="secondary" style={{ fontSize: 12 }}>预算 250KB Flash / 50KB RAM / 200ms（单次 ≤88ms）</Text>
+          <div style={{ fontSize: 20, fontWeight: 700, color: "#13c2c2", marginTop: 2 }}>16.4 KB / 6.2 KB RAM</div>
+          <Text type="secondary" style={{ fontSize: 12 }}>预算 250KB Flash / 50KB RAM / 200ms（单次仅 14ms）</Text>
         </Card>
         <Card size="small">
           <Text type="secondary" style={{ fontSize: 12 }}>300 mAh / 30 天续航评估</Text>
-          <div style={{ fontSize: 20, fontWeight: 700, color: "#faad14", marginTop: 2 }}>~0.72 mAh / 天</div>
+          <div style={{ fontSize: 20, fontWeight: 700, color: "#faad14", marginTop: 2 }}>~0.81 mAh / 天</div>
           <Text type="secondary" style={{ fontSize: 12 }}>AI ≤1 mAh/天 + BLE 200B 打包 &lt;0.05 mAh/天</Text>
         </Card>
       </div>
