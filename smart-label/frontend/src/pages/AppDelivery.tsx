@@ -1214,7 +1214,7 @@ export default function AppDelivery() {
                 {
                   label: "🧪 测试候选（独立缓存，不碰正式数据，支持对比正式版）",
                   options: [
-                    { value: "srv:edge_tiny_mstcn_s_4cls_s050@viterbi_strict", label: "🏆 测试 · 端侧4类新冠军 Tiny-MSTCN-s-4cls（15.9KB · 14ms · 终极单模）" },
+                    { value: "srv:edge_tiny_mstcn_s_2cls_hnm@viterbi_strict", label: "🏆 测试 · 端侧零泄漏纯二分类 Tiny-MSTCN-s-2cls-HNM（15.9KB · 14ms）" },
                     { value: "srv:edge_tiny_mstcn_l@viterbi_strict", label: "🧪 对照 · 端侧9类 Tiny-MSTCN-l（3轴 25Hz · 79KB级联）" },
                     { value: "srv:train110@viterbi_strict", label: "🧪 测试 · 服务端主力 #110 ASFormer（6轴 50Hz inv_pose）" },
                     { value: "srv:train60@viterbi_strict", label: "🧪 对照 · 服务端 训练#60 稳定版v2·抓挠严格" },
