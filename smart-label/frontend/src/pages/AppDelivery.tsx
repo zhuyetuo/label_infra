@@ -1327,7 +1327,21 @@ export default function AppDelivery() {
             }
           />
         )}
-        {batchStatus?.running ? (
+        {batchStatus?.running ? (() => {
+          const elapsedS = batchStatus.started_at > 0 ? Math.max(0, Math.floor(Date.now() / 1000 - batchStatus.started_at)) : 0;
+          const fmtDur = (sec: number) => {
+            if (sec < 60) return `${sec}s`;
+            const m = Math.floor(sec / 60);
+            const r = sec % 60;
+            if (m < 60) return `${m}m${r > 0 ? `${r}s` : ""}`;
+            const h = Math.floor(m / 60);
+            return `${h}h${m % 60}m`;
+          };
+          const avgS = batchStatus.done > 0 && elapsedS > 0 ? elapsedS / batchStatus.done : 0;
+          const remCount = Math.max(0, batchStatus.total - batchStatus.done);
+          const etaS = avgS > 0 ? Math.round(avgS * remCount) : 0;
+          const finishTime = etaS > 0 ? new Date(Date.now() + etaS * 1000).toTimeString().slice(0, 5) : "";
+          return (
           <Alert
             type="info"
             showIcon
@@ -1339,6 +1353,20 @@ export default function AppDelivery() {
                   {batchStatus.current || "处理中"}
                   {batchStatus.total > 0 ? `（${batchStatus.done} / ${batchStatus.total}）` : ""}
                 </Text>
+                {elapsedS > 0 && (
+                  <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                    已耗时 {fmtDur(elapsedS)}
+                  </Tag>
+                )}
+                {etaS > 0 ? (
+                  <Tag color="purple" style={{ marginInlineEnd: 0 }}>
+                    均速 {fmtDur(Math.round(avgS))}/项 · 预估剩余 {fmtDur(etaS)}（约 {finishTime} 完成）
+                  </Tag>
+                ) : (
+                  <Tag color="default" style={{ marginInlineEnd: 0 }}>
+                    正在测算剩余耗时...
+                  </Tag>
+                )}
               </Space>
             }
             description={
@@ -1352,7 +1380,8 @@ export default function AppDelivery() {
               ) : undefined
             }
           />
-        ) : pendingSummary.days.length > 0 ? (
+          );
+        })() : pendingSummary.days.length > 0 ? (
           <Alert
             type="warning"
             showIcon
