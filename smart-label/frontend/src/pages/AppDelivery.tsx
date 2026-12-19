@@ -402,7 +402,16 @@ export default function AppDelivery() {
   const [sliceCkpt, setSliceCkpt] = useState(true);
   const [busy, setBusy] = useState(false);
   const [data, setData] = useState<DeliveryPayload | null>(null);
-  const [clsFilter, setClsFilter] = useState<Record<string, number>>({});
+  const [clsFilter, setClsFilter] = useState<number>(() => {
+    try {
+      const saved = localStorage.getItem("ad_cls_filter");
+      return saved !== null ? Number(saved) : -1;
+    } catch { return -1; }
+  });
+  const updateClsFilter = (v: number) => {
+    setClsFilter(v);
+    try { localStorage.setItem("ad_cls_filter", String(v)); } catch {}
+  };
   const [activeDog, setActiveDog] = useState<string>(() => searchParams.get("dog") || ""); // `${site}::${dog_name}`
   const pendingSeqRef = useRef<number | null>(
     searchParams.get("seq") ? Number(searchParams.get("seq")) : null
@@ -1857,7 +1866,7 @@ export default function AppDelivery() {
             const imuView = imuViewMap[dKey] ?? "";
             const one = imuView && imuView !== CMP_VIEW && dogFused.per_imu ? dogFused.per_imu[imuView] : undefined;
             const dog: DogDelivery = one ? { ...dogFused, ...one, source_imus: [imuView] } : dogFused;
-            const cf = clsFilter[dKey] ?? -1;
+            const cf = clsFilter;
             const md = minDurFilter[dKey] ?? 0;
             const counts = { 0: 0, 1: 0, 2: 0, 3: 0 } as Record<number, number>;
             for (const ev of dog.events) counts[ev.class_id] = (counts[ev.class_id] ?? 0) + 1;
@@ -1905,7 +1914,7 @@ export default function AppDelivery() {
 
               if (idx < 0) {
                 // 当前筛选条件过滤掉了该事件（或切换了 IMU 视图），自动放开筛选以便精准定位
-                setClsFilter((o) => ({ ...o, [dKey]: -1 }));
+                updateClsFilter(-1);
                 setMinDurFilter((o) => ({ ...o, [dKey]: 0 }));
                 setHourRange((o) => ({ ...o, [dKey]: [0, 24] }));
                 const fullGaps = gapEvents(targetDog.events, day0, day0 + 86400, nextView && nextView !== CMP_VIEW ? nextView : "");
@@ -2182,7 +2191,7 @@ export default function AppDelivery() {
                       size="small"
                       value={cf}
                       onChange={(v) => {
-                        setClsFilter((o) => ({ ...o, [dKey]: Number(v) }));
+                        updateClsFilter(Number(v));
                         setTablePageMap((o) => ({ ...o, [dKey]: 1 }));
                       }}
                       options={[
