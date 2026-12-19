@@ -1255,7 +1255,7 @@ export default function AppDelivery() {
                 setData(null);
                 setCmpOpen({});
                 setCmpProdDog({});
-                void loadDays(false, v);
+                void loadDays(true, v);
               }}
               options={[
                 {
@@ -1326,7 +1326,7 @@ export default function AppDelivery() {
             style={{ marginBottom: 10 }}
             message={
               <Space size={8} wrap>
-                <Text strong>正在后台补增端侧推理...</Text>
+                <Text strong>正在后台补增端侧推理（可直接切换上方模型查看其它已缓存数据）...</Text>
                 <Text type="secondary" style={{ fontSize: 12 }}>
                   {batchStatus.current || "处理中"}
                   {batchStatus.total > 0 ? `（${batchStatus.done} / ${batchStatus.total}）` : ""}

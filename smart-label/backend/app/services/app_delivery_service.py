@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from datetime import date as _date, datetime, timedelta, timezone
+import asyncio
 import csv
 import io
 import json
@@ -17,13 +18,48 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.services import edge_client
+from app.services import algo_client, edge_client
 from app.services.dog_name_service import dog_index
 
 TZ_CN = timezone(timedelta(hours=8))
 CACHE_DIR = Path(settings.nas_root) / "_smart_label_meta" / "app_delivery"
 _DAY_DIR_RE = re.compile(r"^(\d{4})_(\d{1,2})_(\d{1,2})_([A-Za-z0-9_-]+)$")
 _IMU_FILE_RE = re.compile(r"_imu(\d+)_raw\.csv$", re.IGNORECASE)
+
+# 交付用的是狗身上戴的 WitMotion 项圈数据，传感器跟开发板（SC7U22）不一样，动作门按它的底噪定：
+#   WitMotion 平放底噪 ~0.0006g → 未佩戴门限 0.001g（模型自带 0.00048g 比底噪还低，摘下来放着也判成静止）
+#   静止门限用模型自带的（None = 不改）
+#   未佩戴之后 <10 s 的短暂静止仍算未佩戴（同板上 pet_behavior.c PB_NW_STILL_HOLD_MS）
+# 开发板那边是 0.0030g / 0.015g（固件 pb_set_gate），在端侧服务设备调试接口里，不走这里。
+#   活动里 <3 s 的短停顿先算活动（still_blip_s）：走走停停时活动被 1~4 s 停顿切成 <15 s 的小截，
+#   「活动 <15 s → 静止」会把整段走动改成几十秒的「静止/休息」（奥迪 12-01 14:52:08 那段 59 s）
+STILL_BLIP_S = 3.0
+#   短活动并入静止的阈值：板上 15 s 会把休息中间 5~15 s 的明显动作吞掉（奥迪 12-01 15:19:03 那 7.7 s），
+#   交付用 5 s——更短的（睡觉抽动、翻个身）照样并回休息
+ACTIVE_MIN_S = 5.0
+WITMOTION_GATE = {"gate_notworn_g": 0.001, "gate_still_g": None, "nw_still_hold_s": 10.0,
+                  "still_blip_s": STILL_BLIP_S, "active_min_s": ACTIVE_MIN_S}
+# 后处理版本：改了上面的参数就换一个，旧缓存自然失效、日历上显示待推理
+#   前后都戴着、不到 10 分钟的未佩戴算静止/休息（戴着趴着不动，项圈被压住）
+SHORT_NOTWORN_S = 600.0
+#   10~30 分钟的再看朝向：戴在身上，呼吸、身体慢慢转，重力方向一直在漂；摘下放着纹丝不动。
+#   小七 12-02（北京时间）：04:45 / 05:00 / 09:28 戴着睡 11~16 min，漂 3~12°；
+#   15:38 / 17:56 / 18:14 / 22:57 真摘下 10~19 min，只漂 0.01~0.03°（陀螺恒 0 佐证）。只用加速度，板子上也能算
+MID_NOTWORN_S = 1800.0
+MID_NOTWORN_DRIFT_DEG = 0.2
+#   10~30 分钟的额外看 10 s 窗核心中位波动（去首尾各 10 s）：
+#   WitMotion 真摘下平放 10 s 窗中位波动恒为 0.00054~0.00063g；戴着熟睡有呼吸起伏（3~5 s 周期），
+#   2 s 窗会漏进未佩戴但 10 s 窗中位稳定 ≥0.0012g（小七 12-08 03:51 熟睡 11.8 min 实测 0.00122g，朝向漂移仅 0.06°）。
+MID_NOTWORN_STD_G = 0.00090
+# 睡眠标志（附加在「静止/休息」上，不改 0x09 类别）：连续 ≥3 min、80% 的 10 s 小格波动小且头不动
+# 只用加速度（自己的板子没有陀螺仪）
+SLEEP_MIN_S = 180.0       # 有了朝向这条，醒着趴着能排除，短的小睡（3 min+）也能标
+SLEEP_STD_G = 0.010       # 深呼吸的睡眠能到 0.007g
+SLEEP_TILT_DEG = 1.5      # 相邻 10 s 平均重力方向的夹角：睡着中位 ≤0.8°，醒着晃头中位 ~3°
+SLEEP_QUIET_FRAC = 0.7    # 奥迪 12-01 视频核对：睡着的片段 ≥73%，醒着趴着 30%，刚趴下调整 14%
+SLEEP_WAKE_GAP_S = 90.0   # 两段休息之间的活动/抓挠合计不超过这么多秒，算没醒透、前后拼成一段
+SLEEP_BIN_S = 10          # 安静程度按 10 s 小格算
+POST_VER = "wm_g001_h10_b2_s3_n600_a5_z9_c1_d02_m09_v4"  # d02：10~30 分钟未佩戴看朝向漂移  # c1：被断档隔开的短未佩戴按组算  # b2：桥接段并进真实段；s3：活动里 <3 s 停顿算活动；n600：短未佩戴算休息
 
 # 0x09 协议类别映射（与 libpetbehavior.a 完全一致）
 LABEL_TO_CLS: dict[str, int] = {
@@ -75,7 +111,61 @@ def _day_dir_for(date_str: str, site: str) -> Path | None:
     return None
 
 
+# 日历页一进来要扫 90 天的目录（每天几百个 CSV + 视频，在 NAS 上逐个 stat 很慢，~3 s）。
+# 目录内容只有加文件 / 删文件时才变，而那会改目录的 mtime：按 (路径, mtime) 记住扫描结果，
+# 之后进页面只需每天一次 stat。用 scandir 不对每个文件单独 stat
+_IMU_SCAN_CACHE: dict[str, tuple[int, list[str]]] = {}
+_DAYS_LIST_CACHE: dict[tuple[int, str], tuple[float, list[dict[str, Any]]]] = {}
+
+
+def _imu_files_of(dpath: Path) -> list[str]:
+    """当天目录里每个 IMU 原始 CSV 的编号（一个文件一项，带重复）。"""
+    key = str(dpath)
+    try:
+        mt = dpath.stat().st_mtime_ns
+    except OSError:
+        return []
+    hit = _IMU_SCAN_CACHE.get(key)
+    if hit and hit[0] == mt:
+        return hit[1]
+    nums: list[str] = []
+    with os.scandir(dpath) as it:
+        for e in it:
+            im = _IMU_FILE_RE.search(e.name)
+            if im and e.is_file():
+                nums.append(im.group(1))
+    _IMU_SCAN_CACHE[key] = (mt, nums)
+    return nums
+
+
+def _warm_imu_scan() -> None:
+    """服务启动时后台把所有日期目录扫一遍，第一个打开日历页的人也不用等。"""
+    raw_root = Path(settings.nas_root) / "data_raw"
+    try:
+        for e in os.scandir(raw_root):
+            if e.is_dir() and _DAY_DIR_RE.match(e.name):
+                _imu_files_of(Path(e.path))
+    except OSError:
+        pass
+
+
+import threading as _threading  # noqa: E402
+
+_threading.Thread(target=_warm_imu_scan, name="app-delivery-warm", daemon=True).start()
+
+
 async def list_available_days(db: AsyncSession, limit: int = 30, model: str = "v11_micro_kd61_b045") -> list[dict[str, Any]]:
+    _ck = (limit, model)
+    _now = time.time()
+    _hit = _DAYS_LIST_CACHE.get(_ck)
+    if _hit and (_now - _hit[0]) < 15.0:
+        return _hit[1]
+    res = await _list_available_days_uncached(db, limit=limit, model=model)
+    _DAYS_LIST_CACHE[_ck] = (time.time(), res)
+    return res
+
+
+async def _list_available_days_uncached(db: AsyncSession, limit: int = 30, model: str = "v11_micro_kd61_b045") -> list[dict[str, Any]]:
     raw_root = Path(settings.nas_root) / "data_raw"
     if not raw_root.is_dir():
         return []
@@ -95,30 +185,35 @@ async def list_available_days(db: AsyncSession, limit: int = 30, model: str = "v
         found.append((date_iso, site, entry))
     found.sort(key=lambda x: (x[0], x[1]), reverse=True)
 
+    # 缓存文件是否存在：各列一次目录，不对每天每只狗单独 stat
+    def _names(p: Path) -> set[str]:
+        try:
+            with os.scandir(p) as it:
+                return {e.name for e in it}
+        except OSError:
+            return set()
+    day_cache_names = _names(CACHE_DIR)
+    dog_cache_names = _names(CACHE_DIR / "dogs")
+
     out: list[dict[str, Any]] = []
     for date_iso, site, dpath in found[:limit]:
         dog_imus: dict[str, set[str]] = {}
         dog_csvs: dict[str, int] = {}
         csv_count = 0
-        for f in dpath.iterdir():
-            if not f.is_file():
-                continue
-            im = _IMU_FILE_RE.search(f.name)
-            if not im:
-                continue
+        for imu_num in _imu_files_of(dpath):
             csv_count += 1
-            imu_id = f"IMU{im.group(1)}"
+            imu_id = f"IMU{imu_num}"
             dog_name = idx.name(imu_id, site=site, date_str=date_iso) or imu_id
             dog_imus.setdefault(dog_name, set()).add(imu_id)
             dog_csvs[dog_name] = dog_csvs.get(dog_name, 0) + 1
         if csv_count == 0:
             continue
         # Check cached dogs for default config (train82 + bridge_short + ckpt)
-        day_cached_all = (CACHE_DIR / f"{date_iso}_{site}_{model}_bridge_short_ckpt.json").exists()
+        day_cached_all = f"{date_iso}_{site}_{model}_bridge_short_ckpt_{POST_VER}.json" in day_cache_names
         dogs_list = []
         cached_dogs = 0
         for dn, imus in sorted(dog_imus.items()):
-            d_cached = day_cached_all or (CACHE_DIR / "dogs" / f"{date_iso}_{site}_{dn}_{model}_bridge_short_ckpt.json").exists()
+            d_cached = day_cached_all or f"{date_iso}_{site}_{dn}_{model}_bridge_short_ckpt_{POST_VER}.json" in dog_cache_names
             if d_cached:
                 cached_dogs += 1
             dogs_list.append({
@@ -144,6 +239,8 @@ def _board_state_absorb(
     notworn_min_s: float = 120.0,
     active_min_s: float = 15.0,
     still_min_s: float = 30.0,
+    feats: dict[str, dict[int, tuple]] | None = None,
+    day_start: int = 0,
 ) -> list[dict[str, Any]]:
     """与 GR5515 板端 tm_post.c 完全一致的三级状态吸收（消除双项圈融合/整点切文件产生的短碎片）：
     Stage 1: 未佩戴(0) < 120s -> 静止/休息(1)，合并相邻同类段（<=1s）
@@ -153,11 +250,21 @@ def _board_state_absorb(
     """
     def _pass(items: list[dict[str, Any]], src_cls: int, dst_cls: int, min_s: float) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
-        for it in items:
+        n_it = len(items)
+        for idx, it in enumerate(items):
             r = dict(it)
             dur = r["end_s"] - r["start_s"]
             if min_s > 0 and r["cls"] == src_cls and dur < min_s:
-                r["cls"] = dst_cls
+                if src_cls == 1 and dst_cls == 2:
+                    prev_c = items[idx - 1]["cls"] if idx > 0 else None
+                    next_c = items[idx + 1]["cls"] if idx + 1 < n_it else None
+                    # 夹在未佩戴中间的短静止（如桌面微震），归回未佩戴，绝不改成活动
+                    if (prev_c == 0 and next_c in (0, None)) or (next_c == 0 and prev_c in (0, None)):
+                        r["cls"] = 0
+                    else:
+                        r["cls"] = dst_cls
+                else:
+                    r["cls"] = dst_cls
             if out and out[-1]["cls"] == r["cls"] and r["start_s"] <= out[-1]["end_s"] + 1:
                 m = out[-1]
                 d1 = m["end_s"] - m["start_s"]
@@ -172,10 +279,141 @@ def _board_state_absorb(
                 out.append(r)
         return out
 
-    cur = _pass(runs, 0, 1, notworn_min_s)
+    # 第 0 步同板上 tm_post still_blip_ms：活动里的短停顿先算活动，再做后面三步
+    cur = _pass(runs, 1, 2, STILL_BLIP_S)
+    cur = _pass(cur, 0, 1, notworn_min_s)
     cur = _pass(cur, 2, 1, active_min_s)
     cur = _pass(cur, 1, 2, still_min_s)
+    # 兜底：若单文件 tm_post 先把夹在未佩戴中间的 <30s 桌面微震静止(1)改成了活动(2)，
+    # 用 10s 原始加速度特征复核：全程 std<0.007g 且 朝向变化<0.5°（完全没动）→ 归回未佩戴(0)
+    if feats and still_min_s > 0:
+        cleaned: list[dict[str, Any]] = []
+        n_c = len(cur)
+        for idx, it in enumerate(cur):
+            r = dict(it)
+            dur = r["end_s"] - r["start_s"]
+            prev_c = cur[idx - 1]["cls"] if idx > 0 else None
+            next_c = cur[idx + 1]["cls"] if idx + 1 < n_c else None
+            if r["cls"] == 2 and dur <= max(still_min_s, 60.0):
+                s_imu = r.get("source_imu") or ""
+                fmap = feats.get(s_imu)
+                if fmap:
+                    b0 = int((day_start + r["start_s"]) // SLEEP_BIN_S) * SLEEP_BIN_S
+                    b1 = int((day_start + r["end_s"]) // SLEEP_BIN_S) * SLEEP_BIN_S
+                    vals = [fmap[b] for b in range(b0, b1 + SLEEP_BIN_S, SLEEP_BIN_S) if b in fmap]
+                    if vals and max(v[0] for v in vals) < 0.007 and max(v[1] for v in vals) < 0.5:
+                        if (prev_c == 0 and next_c in (0, None)) or (next_c == 0 and prev_c in (0, None)):
+                            r["cls"] = 0
+                        else:
+                            r["cls"] = 1
+            if cleaned and cleaned[-1]["cls"] == r["cls"] and r["start_s"] <= cleaned[-1]["end_s"] + 1:
+                m = cleaned[-1]
+                d1, d2 = m["end_s"] - m["start_s"], r["end_s"] - r["start_s"]
+                m["conf"] = (m["conf"] * d1 + r["conf"] * d2) / max(1, d1 + d2)
+                m["end_s"] = max(m["end_s"], r["end_s"])
+            else:
+                cleaned.append(r)
+        cur = cleaned
     return cur
+
+
+def _orient_drift_deg(feats: dict[int, tuple] | None, a_ts: float, b_ts: float) -> float | None:
+    """[a_ts, b_ts) 里 10 s 小格平均重力方向，离第一格最远偏了几度；可判的格不到一半返回 None。"""
+    if not feats:
+        return None
+    import math
+    bs = SLEEP_BIN_S
+    grid = range(int((a_ts + bs - 1) // bs * bs), int(b_ts // bs * bs) - bs + 1, bs)
+    vs = [feats[m][2:5] for m in grid if m in feats and len(feats[m]) >= 5]
+    if not grid or len(vs) < 0.5 * len(grid) or len(vs) < 2:
+        return None
+    def unit(v):
+        n = math.sqrt(sum(x * x for x in v)) or 1e-9
+        return [x / n for x in v]
+    v0 = unit(vs[0])
+    return max(math.degrees(math.acos(max(-1.0, min(1.0, sum(x * y for x, y in zip(v0, unit(v))))))) for v in vs)
+
+
+def _short_notworn_to_rest(runs: list[dict[str, Any]], max_s: float,
+                           feats: dict[str, dict[int, tuple]] | None = None, day_start: int = 0) -> list[dict[str, Any]]:
+    """短暂的「未佩戴」其实是戴着趴着不动 → 静止/休息，再合并相邻同类段。
+
+    戴着趴着一动不动时，项圈加速度波动跟摘下放桌上一样（都 ~0.0006g），动作门分不开。
+    真摘下来（充电）一般几小时；所以一组未佩戴总共不到 max_s、而且这组前后最近的真实状态
+    都是戴着的（静止/活动/抓挠），就改成休息。
+
+    「一组」= 中间只隔着断档（采集没录到）的相邻几段未佩戴，断档本身不计时长：
+    断档是采集电脑/录像停了，跟狗戴没戴无关。巴利 12-07：活动 → 未佩戴 222 s → 断档 74 min
+    → 未佩戴 123 s → 活动；以前要求前后紧挨着，被断档挡住，两段都留成了未佩戴。
+    整点切文件那 ~1 s 的缝同理（巴利 12-05 00:55~01:00）。
+    挨着一天开头/结尾的不改——那边看不到前后是什么状态，分不清是不是真摘了。"""
+    if max_s <= 0:
+        return runs
+    out = [dict(r) for r in runs]
+    i = 0
+    n = len(out)
+    while i < n:
+        if out[i]["cls"] != 0:
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and out[j + 1]["cls"] == 0:
+            j += 1
+        total = sum(out[k]["end_s"] - out[k]["start_s"] for k in range(i, j + 1))
+        worn_both = i > 0 and j < n - 1 and out[i - 1]["cls"] in (1, 2, 3) and out[j + 1]["cls"] in (1, 2, 3)
+        ok = worn_both and total < max_s
+        matched_imu = None
+        if worn_both and not ok and total < MID_NOTWORN_S and feats:
+            # 10~30 分钟：看朝向漂移（≥0.2°）或 10s 核心中位波动（≥0.00090g，熟睡呼吸起伏 vs 平放底噪 ~0.0006g）
+            # 双项圈融合时，若另一只闲置在桌上的项圈恰好排在前面，out[k]["source_imu"] 会指向桌上那只；
+            # 因此优先检查前后正在佩戴的项圈（out[i-1]/out[j+1]）及本段 source_imu。
+            cand_imus: list[str] = []
+            for s in [out[i - 1].get("source_imu"), out[j + 1].get("source_imu"), *(out[k].get("source_imu") for k in range(i, j + 1))]:
+                if s and s != "bridged" and s in feats and s not in cand_imus:
+                    cand_imus.append(s)
+            for c_imu in cand_imus:
+                fmap = feats.get(c_imu)
+                if not fmap:
+                    continue
+                grp_drift = _orient_drift_deg(fmap, day_start + out[i]["start_s"], day_start + out[j]["end_s"])
+                if grp_drift is not None and grp_drift >= MID_NOTWORN_DRIFT_DEG:
+                    ok = True
+                    matched_imu = c_imu
+                    break
+                for k in range(i, j + 1):
+                    ts0, ts1 = day_start + out[k]["start_s"], day_start + out[k]["end_s"]
+                    drift = _orient_drift_deg(fmap, ts0, ts1)
+                    b0 = int(ts0 // SLEEP_BIN_S) * SLEEP_BIN_S + SLEEP_BIN_S
+                    b1 = int(ts1 // SLEEP_BIN_S) * SLEEP_BIN_S - SLEEP_BIN_S
+                    if b1 < b0:
+                        b0 = int(ts0 // SLEEP_BIN_S) * SLEEP_BIN_S
+                        b1 = int(ts1 // SLEEP_BIN_S) * SLEEP_BIN_S
+                    stds = sorted(fmap[b][0] for b in range(b0, b1 + SLEEP_BIN_S, SLEEP_BIN_S) if b in fmap)
+                    med_std = stds[len(stds) // 2] if stds else None
+                    if (drift is not None and drift >= MID_NOTWORN_DRIFT_DEG) or (med_std is not None and med_std >= MID_NOTWORN_STD_G):
+                        ok = True
+                        matched_imu = c_imu
+                        break
+                if ok:
+                    break
+        if ok:
+            for k in range(i, j + 1):
+                out[k]["cls"] = 1
+                if matched_imu:
+                    out[k]["source_imu"] = matched_imu
+        i = j + 1
+    merged: list[dict[str, Any]] = []
+    for r in out:
+        if merged and merged[-1]["cls"] == r["cls"] and merged[-1]["end_s"] == r["start_s"]:
+            m = merged[-1]
+            d1, d2 = m["end_s"] - m["start_s"], r["end_s"] - r["start_s"]
+            m["conf"] = (m["conf"] * d1 + r["conf"] * d2) / max(1, d1 + d2)
+            m["end_s"] = r["end_s"]
+            if m["interpolated"] and not r["interpolated"]:
+                m["interpolated"], m["source_imu"] = False, r["source_imu"]
+        else:
+            merged.append(r)
+    return merged
 
 
 def _slice_0x09_segments(
@@ -246,8 +484,11 @@ def _merge_dog_day(
     raw_segments: list[dict[str, Any]],
     gap_mode: str = "bridge_short",
     slice_checkpoints: bool = True,
+    board_post: bool = True,
+    bin_feats: dict[str, dict[int, tuple]] | None = None,
 ) -> dict[str, Any]:
-    """把同一只狗的多个 WitMotion 项圈（轮换佩戴）合并成 1 个虚拟自制项圈的 24h 事件流。"""
+    """把同一只狗的多个 WitMotion 项圈（轮换佩戴）合并成 1 个虚拟自制项圈的 24h 事件流。
+    board_post=False：服务端模型对照用，片段已经过它自己的后处理（稳定版 v2 等），不再套板端的三级吸收"""
     day_dt = datetime.fromisoformat(date_str).replace(tzinfo=TZ_CN)
     day_start = int(day_dt.timestamp())
     day_end = day_start + 86400
@@ -328,25 +569,37 @@ def _merge_dog_day(
         if not bridged:
             pass  # strict 或超长断档：如实留空
 
-    # 合并相邻同类段（保持 interpolated 标记区分或合并）
+    # 合并相邻同类段。桥接出来的那一小段要并进前后的真实段里：以前按 interpolated 分开，
+    # 整点切文件留下的 1 s 空洞被桥接成单独 1 s 的「未佩戴」，下一步状态吸收把它
+    # （<120 s 未佩戴 → 静止，<30 s 静止 → 活动）变成了夹在两段未佩戴中间的「1 s 活动」，
+    # 还把一整段未佩戴切成两段、重新从 120 s 检查点算起。板子是连续跑的，不会有这种缝。
+    # 只要有一部分是真实数据，合并后就算真实段（断档统计另外在 coverage 里报）
     merged: list[dict[str, Any]] = []
     for r in filled_runs:
         if (
             merged
             and merged[-1]["cls"] == r["cls"]
             and merged[-1]["end_s"] == r["start_s"]
-            and merged[-1]["interpolated"] == r["interpolated"]
         ):
             m = merged[-1]
             d1 = m["end_s"] - m["start_s"]
             d2 = r["end_s"] - r["start_s"]
             m["conf"] = (m["conf"] * d1 + r["conf"] * d2) / max(1, d1 + d2)
             m["end_s"] = r["end_s"]
+            if m["interpolated"] and not r["interpolated"]:
+                m["interpolated"] = False
+                m["source_imu"] = r["source_imu"]
         else:
             merged.append(dict(r))
 
+    # 戴着趴着一动不动：项圈被压住、呼吸带不起来，波动掉到跟平放桌上一样（~0.0009g），
+    # 动作门判成未佩戴（奥迪 12-01 16:48 / 17:13，视频确认是戴着趴着）。
+    # 真摘下来充电一般几小时；前后都是戴着的状态、又不到 10 分钟（10~30 分钟要朝向在漂）的未佩戴 → 算静止/休息
+    merged = _short_notworn_to_rest(merged, SHORT_NOTWORN_S, feats=bin_feats, day_start=day_start)
+
     # 双项圈融合后再走一遍板端同款三级状态吸收（120s 未佩戴 / 15s 活动 / 30s 静止）
-    merged = _board_state_absorb(merged, notworn_min_s=120.0, active_min_s=15.0, still_min_s=30.0)
+    if board_post:
+        merged = _board_state_absorb(merged, notworn_min_s=120.0, active_min_s=ACTIVE_MIN_S, still_min_s=30.0, feats=bin_feats, day_start=day_start)
 
     # 转为绝对 Unix 时间并按 0x09 规则切段
     abs_runs = [
@@ -393,6 +646,183 @@ def _merge_dog_day(
     }
 
 
+def _minute_std(paths: list[Path], imus: list[str]) -> dict[str, dict[int, tuple[float, float]]]:
+    """每个项圈每 SLEEP_BIN_S 秒的 |a| 标准差（g）。key = 该格起点的 Unix 秒（北京时间墙钟，同 _parse_ts_sec）。
+    一格里样本不到一半的不算（断连）。
+
+    用 10 s 小格而不是 1 分钟：睡眠里翻身、抖一下只有几秒，按分钟算的话那一整分钟都变「不安静」
+    （奥迪 12-01 19:32–20:06 有 9 分钟因此不过，整段 33 min 判不成睡眠）。"""
+    import numpy as np
+    import pandas as pd
+
+    out: dict[str, dict[int, tuple[float, float]]] = {}
+    for p, imu in zip(paths, imus):
+        out.setdefault(imu, {}).update(_bin_feats_file(p))
+    return out
+
+
+def _bin_feats_file(p: Path) -> dict[int, tuple[float, float]]:
+    """一个文件的 10 s 小格特征 {格起点: (|a| 标准差, 朝向变化°)}。单独拆出来，好丢进进程池并行。"""
+    import numpy as np
+    import pandas as pd
+
+    # 只用加速度：自己的板子（SC7U22）只有三轴加速度，没有陀螺仪
+    try:
+        df = pd.read_csv(p, usecols=["timestamp", "acc_x", "acc_y", "acc_z"])
+    except Exception:
+        return {}
+    if df.empty:
+        return {}
+    if True:
+        ts = pd.to_datetime(df["timestamp"], errors="coerce")
+        # 坏文件里会混进空字节（bolangwang 11-10 有一行是 '0.2\x00\x00…'），astype(float) 整个报错、
+        # 连带当天所有狗的睡眠都算不出来；读不成数的当缺值，后面 dropna 丢掉
+        ax, ay, az = (pd.to_numeric(df[c], errors="coerce") for c in ("acc_x", "acc_y", "acc_z"))
+        a = np.sqrt(ax ** 2 + ay ** 2 + az ** 2)
+        sec = (ts - pd.Timestamp("1970-01-01")).dt.total_seconds() - 8 * 3600  # 墙钟(+8) → Unix
+        mkey = (sec // SLEEP_BIN_S * SLEEP_BIN_S).to_numpy(dtype=float)
+        g = pd.DataFrame({"m": mkey, "a": a.to_numpy(), "x": ax.to_numpy(), "y": ay.to_numpy(), "z": az.to_numpy()}) \
+            .dropna().groupby("m").agg(std=("a", "std"), count=("a", "count"), x=("x", "mean"), y=("y", "mean"), z=("z", "mean"))
+        med_n = float(g["count"].median()) if len(g) else 0.0
+        g = g[g["count"] >= med_n * 0.5]
+        # 朝向变化：这 10 s 的平均重力方向跟上一个 10 s 差了几度。睡着头不动 ≤0.4°；醒着趴着转头、晃头 ~1.8°
+        v = g[["x", "y", "z"]].to_numpy()
+        v = v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-9)
+        tilt = np.full(len(v), np.nan)
+        if len(v) > 1:
+            consecutive = np.diff(g.index.to_numpy()) == SLEEP_BIN_S
+            dots = np.clip((v[1:] * v[:-1]).sum(axis=1), -1.0, 1.0)
+            tilt[1:] = np.where(consecutive, np.degrees(np.arccos(dots)), np.nan)
+        # 前一格缺数据就不算朝向变化
+        # (波动, 朝向变化°, 平均方向 x, y, z)：后三个给「10~30 分钟未佩戴」看朝向有没有漂
+        return {int(m): (float(s), 0.0 if np.isnan(t) else float(t), float(x), float(y), float(z))
+                for m, s, t, x, y, z in zip(g.index, g["std"], tilt, g["x"], g["y"], g["z"])}
+
+
+_SLEEP_POOL = None
+_SLEEP_POOL_LOCK = _threading.Lock()
+
+
+def _sleep_pool():
+    """睡眠特征的进程池（读 CSV + pandas 分组是 CPU 活，线程被 GIL 卡住）。
+    白天要给标注留资源，默认 8 个进程；SLEEP_FEAT_WORKERS 可调"""
+    global _SLEEP_POOL
+    with _SLEEP_POOL_LOCK:
+        if _SLEEP_POOL is None:
+            import multiprocessing as mp
+            from concurrent.futures import ProcessPoolExecutor
+            _SLEEP_POOL = ProcessPoolExecutor(
+                max_workers=int(os.environ.get("SLEEP_FEAT_WORKERS", "8")),
+                mp_context=mp.get_context("forkserver"))
+        return _SLEEP_POOL
+
+
+async def _sleep_feats_parallel(files: list[tuple[str, Path]]) -> dict[str, dict[int, tuple[float, float]]]:
+    """所有项圈的所有文件一起并行算，按项圈合起来。进程池出问题就退回单线程顺序算"""
+    loop = asyncio.get_running_loop()
+    try:
+        pool = _sleep_pool()
+        parts = await asyncio.gather(*[loop.run_in_executor(pool, _bin_feats_file, p) for _imu, p in files])
+    except Exception:
+        global _SLEEP_POOL
+        _SLEEP_POOL = None
+        return await asyncio.to_thread(_minute_std, [p for _i, p in files], [i for i, _p in files])
+    out: dict[str, dict[int, tuple[float, float]]] = {}
+    for (imu, _p), d in zip(files, parts):
+        out.setdefault(imu, {}).update(d)
+    return out
+
+
+def _annotate_sleep(dog_obj: dict[str, Any], mstd: dict[str, dict[int, tuple[float, float]]]) -> None:
+    """给「静止/休息」打睡眠标志（只是附加字段 sleep，不改 0x09 类别）。
+
+    一段连续休息（0x09 切开的接回去，中间醒一下又趴回去的也拼上）同时满足才算睡眠：
+      · 总长 ≥ SLEEP_MIN_S（3 分钟）
+      · 有数据的 10 s 小格 ≥ 90%
+      · ≥ SLEEP_QUIET_FRAC（80%）的小格「安静」：波动 ≤ SLEEP_STD_G（0.010g）且朝向变化 ≤ SLEEP_TILT_DEG（1°/10 s）
+        ——睡着头不动；醒着趴着会转头、晃头，重力方向一直在变。只用加速度，板子上也能算
+    """
+    evs = dog_obj.get("events") or []
+    # 拼连续休息：0x09 按 30 min 切开的接回去；中间夹的短暂动作（翻身、挠两下）
+    # 不算醒，前后休息拼成一段（小动作本身不标睡眠）。未佩戴 / 断档 / 长活动才把它断开
+    # 两段休息之间的活动/抓挠**加起来** ≤ SLEEP_WAKE_GAP_S 秒就算没醒透（翻身、挠两下又趴回去），
+    # 前后拼成一段。例：奥迪 12-01 23:32:49 挠了 10 s、动了 40 s，23:33:38 又完全趴下——
+    # 以前那 148 s 单独算、不满 10 min，标不上睡眠
+    runs: list[list[dict[str, Any]]] = []
+    open_run = False
+    last_end = None
+    wake_s = 0.0
+    for ev in evs:
+        ev["sleep"] = False
+        end = ev["start_ts"] + ev["duration_s"]
+        contiguous = last_end is not None and ev["start_ts"] <= last_end + 1
+        if ev["class_id"] == 1:
+            if open_run and contiguous:
+                runs[-1].append(ev)
+            else:
+                runs.append([ev])
+            open_run = True
+            wake_s = 0.0
+        elif open_run and contiguous and ev["class_id"] in (2, 3) and wake_s + ev["duration_s"] <= SLEEP_WAKE_GAP_S:
+            wake_s += ev["duration_s"]
+        else:
+            open_run = False
+        last_end = end
+    sleep_s = 0.0
+    for run in runs:
+        a = run[0]["start_ts"]
+        b = run[-1]["start_ts"] + run[-1]["duration_s"]
+        span = b - a
+        rest_total = sum(e["duration_s"] for e in run)
+        # 合并紧挨着的 0x09 切段，算簇内最长一段连续无打断的静止时长
+        max_cont_rest = 0.0
+        cur_cont = 0.0
+        prev_end = None
+        for e in run:
+            if prev_end is not None and e["start_ts"] <= prev_end + 1:
+                cur_cont += e["duration_s"]
+            else:
+                cur_cont = e["duration_s"]
+            if cur_cont > max_cont_rest:
+                max_cont_rest = cur_cont
+            prev_end = e["start_ts"] + e["duration_s"]
+        # 真睡眠必须同时满足：纯静止总长 >= 3min、静止占跨度 >= 75%、且至少有一段连续静止 >= 2min
+        # （排除醒着「动 1 分钟、趴 1 分钟」被 90s 缝串成伪睡眠，如 lulu 12-08 11:05~11:13）
+        if rest_total < SLEEP_MIN_S or span <= 0 or (rest_total / span) < 0.75 or max_cont_rest < 120.0:
+            continue
+        # 整段只管「够长」；安静不安静**逐个休息片段**判。整段一起算的话，刚趴下还在调整姿势的
+        # 那几十秒会把后面睡熟的部分一起拖下去（奥迪 12-01 19:02:51 1.4°/s 拖累 19:04:21 0.3°/s）
+        bs = SLEEP_BIN_S
+
+        def quiet_frac(e: dict[str, Any]) -> float | None:
+            """片段里整格落在片段内的 10 s 小格，有多少比例「安静」；没有可判的小格返回 None。"""
+            s0, s1 = e["start_ts"], e["start_ts"] + e["duration_s"]
+            grid = list(range(int((s0 + bs - 1) // bs * bs), int(s1 // bs * bs) - bs + 1, bs))
+            vals = []
+            for m in grid:
+                src = e.get("source_imu") or ""
+                cands = [mstd[src][m]] if src in mstd and m in mstd[src] else [d[m] for d in mstd.values() if m in d]
+                if cands:
+                    vals.append(min(cands))
+            if not grid or len(vals) < 0.9 * len(grid):
+                return None
+            # 安静 = 波动小（只剩呼吸）且头不动（朝向几乎不变）。醒着趴着晃头的波动可能比深呼吸的睡眠还小
+            # （奥迪 12-01 20:28:57 醒 0.0042g vs 16:15:13 睡 0.0068g），但朝向变化差得很开（1.8° vs ≤0.4°）
+            return sum(1 for sd, tl, *_ in vals if sd <= SLEEP_STD_G and tl <= SLEEP_TILT_DEG) / len(vals)
+
+        fr = [quiet_frac(e) for e in run]
+        known = [(f, e["duration_s"]) for f, e in zip(fr, run) if f is not None]
+        if not known:
+            continue
+        # 太短判不了的小片段（<20 s）跟着整段走：整段按时长加权够安静就算
+        run_ok = sum(f * d for f, d in known) / sum(d for _f, d in known) >= SLEEP_QUIET_FRAC
+        for ev, f in zip(run, fr):
+            if (f is not None and f >= SLEEP_QUIET_FRAC) or (f is None and run_ok):
+                ev["sleep"] = True
+                sleep_s += ev["duration_s"]
+    dog_obj["summary"]["sleep_s"] = round(sleep_s, 1)
+
+
 async def generate_delivery(
     db: AsyncSession,
     date_str: str,
@@ -410,7 +840,7 @@ async def generate_delivery(
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     dog_cache_dir = CACHE_DIR / "dogs"
     dog_cache_dir.mkdir(parents=True, exist_ok=True)
-    cfg_suffix = f"{model}_{gap_mode}_{'ckpt' if slice_checkpoints else 'raw'}"
+    cfg_suffix = f"{model}_{gap_mode}_{'ckpt' if slice_checkpoints else 'raw'}_{POST_VER}"
     cache_file = CACHE_DIR / f"{date_str}_{site}_{cfg_suffix}.json"
     if not force and not dog_names and cache_file.exists():
         try:
@@ -474,8 +904,23 @@ async def generate_delivery(
     ok_files = 0
     err_files = 0
 
+    # 睡眠特征跟端侧推理同时算：推理在 GPU / edge 服务里，特征在本容器的进程池里，互不抢
+    sleep_task = asyncio.create_task(_sleep_feats_parallel([
+        (imu, Path(settings.nas_root) / rp)
+        for dn in sorted(dog_imus.keys()) if dn not in cached_dog_map
+        for imu, rp in dog_files.get(dn) or []
+    ]))
     if items:
-        batch_res = await edge_client.infer_batch(items, model=model, post_mode="board")
+        if algo_client.is_srv(model):
+            # 服务端模型对照（如 srv:train60@viterbi_strict）：label_service 的 sample_id 要整数，换成序号再映射回来
+            srv_items = [{"sample_id": i, "path": it["path"]} for i, it in enumerate(items)]
+            batch_res = await algo_client.infer_spec(srv_items, model)
+            for e in batch_res:
+                k = e.get("sample_id")
+                if isinstance(k, int) and 0 <= k < len(items):
+                    e["sample_id"] = items[k]["sample_id"]
+        else:
+            batch_res = await edge_client.infer_batch(items, model=model, post_mode="board", extra=WITMOTION_GATE)
         for entry in batch_res:
             sid = str(entry.get("sample_id") or "")
             meta = item_meta.get(sid)
@@ -507,6 +952,12 @@ async def generate_delivery(
                         "imu_id": imu_id,
                     })
     elapsed_s = round(time.time() - t0, 2)
+    sleep_err = ""
+    try:
+        all_mstd = await sleep_task
+    except Exception as e:  # 睡眠只是附加标志，算不出来不影响交付本身
+        all_mstd, sleep_err = None, str(e)[:200]
+    sleep_wait_s = round(time.time() - t0 - elapsed_s, 2)
 
     # 3. 按狗合并双项圈并写入单狗缓存
     dogs_out: list[dict[str, Any]] = []
@@ -515,6 +966,7 @@ async def generate_delivery(
             dogs_out.append(cached_dog_map[dn])
             continue
         imus_sorted = sorted(list(dog_imus[dn]), key=lambda x: int(x[3:]) if x[3:].isdigit() else 0)
+        mstd = None if all_mstd is None else {imu: all_mstd.get(imu, {}) for imu in imus_sorted}
         dog_obj = _merge_dog_day(
             date_str=date_str,
             dog_name=dn,
@@ -522,7 +974,29 @@ async def generate_delivery(
             raw_segments=dog_raw_segs.get(dn) or [],
             gap_mode=gap_mode,
             slice_checkpoints=slice_checkpoints,
+            board_post=not algo_client.is_srv(model),
+            bin_feats=mstd,
         )
+        if sleep_err:
+            dog_obj["summary"]["sleep_error"] = sleep_err
+        if mstd is not None:
+            _annotate_sleep(dog_obj, mstd)
+        # 两个项圈的狗：再给每个项圈单独出一份（不融合、断档不桥接），页面上可以切过去只看一个项圈，
+        # 查「是不是融合出的问题」。没数据的时间段就是空着
+        if len(imus_sorted) > 1:
+            per_imu: dict[str, Any] = {}
+            for imu in imus_sorted:
+                one = _merge_dog_day(
+                    date_str=date_str, dog_name=dn, imu_ids=[imu],
+                    raw_segments=[sg for sg in dog_raw_segs.get(dn) or [] if sg.get("imu_id") == imu],
+                    gap_mode="strict", slice_checkpoints=slice_checkpoints,
+                    board_post=not algo_client.is_srv(model),
+                    bin_feats=None if mstd is None else {imu: mstd.get(imu, {})},
+                )
+                if mstd is not None:
+                    _annotate_sleep(one, {imu: mstd.get(imu, {})})
+                per_imu[imu] = {k: one[k] for k in ("coverage", "summary", "events")}
+            dog_obj["per_imu"] = per_imu
         dc_file = dog_cache_dir / f"{date_str}_{site}_{dn}_{cfg_suffix}.json"
         tmp_d = dc_file.with_suffix(".tmp")
         tmp_d.write_text(json.dumps(dog_obj, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -533,11 +1007,12 @@ async def generate_delivery(
         "schema_version": "0x09-app-delivery-v1",
         "date": date_str,
         "site": site,
-        "model": f"edge:{model}@board",
+        "model": model if algo_client.is_srv(model) else f"edge:{model}@board",
         "gap_mode": gap_mode,
         "slice_checkpoints": slice_checkpoints,
         "generated_at": datetime.now(TZ_CN).isoformat(),
         "elapsed_s": elapsed_s,
+        "sleep_wait_s": sleep_wait_s,  # 推理完之后还要等睡眠特征多久（0 = 已经跟推理并行算完）
         "source_files": {"total": len(items), "ok": ok_files, "error": err_files},
         "dogs": dogs_out,
     }
@@ -546,6 +1021,7 @@ async def generate_delivery(
         tmp = cache_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, cache_file)
+        _DAYS_LIST_CACHE.clear()
 
     return payload
 
@@ -589,6 +1065,7 @@ async def run_batch_generate_bg(
     start_date: str,
     end_date: str,
     site: str = "__all",
+    dates: list[str] | None = None,
     model: str = "train82",
     gap_mode: str = "bridge_short",
     dog_names: list[str] | None = None,
@@ -611,9 +1088,11 @@ async def run_batch_generate_bg(
     try:
         async with SessionLocal() as db:
             all_days = await list_available_days(db, limit=90)
+        date_set = set(dates) if dates else None
         targets = [
             d for d in all_days
-            if start_date <= d["date"] <= end_date and (site == "__all" or d["site"] == site)
+            if (d["date"] in date_set if date_set is not None else (start_date <= d["date"] <= end_date))
+            and (site == "__all" or d["site"] == site)
         ]
         targets.sort(key=lambda x: (x["date"], x["site"]))
         _BATCH_STATE["total"] = len(targets)
@@ -676,7 +1155,7 @@ async def collect_batch_export(
         raise ValueError(f"{start_date} 到 {end_date} 范围内没有可用数据")
 
     want_dogs = set(dog_names) if dog_names else None
-    cfg_suffix = f"{model}_{gap_mode}_{'ckpt' if slice_checkpoints else 'raw'}"
+    cfg_suffix = f"{model}_{gap_mode}_{'ckpt' if slice_checkpoints else 'raw'}_{POST_VER}"
     dog_cache_dir = CACHE_DIR / "dogs"
 
     days_out: list[dict[str, Any]] = []
@@ -717,7 +1196,7 @@ async def collect_batch_export(
             missing_days.append(f"{d_str}({st_name})")
             continue
         dogs_filtered = [
-            {**d, "site": st_name}
+            {**{k: v for k, v in d.items() if k != "per_imu"}, "site": st_name}  # 单项圈视图不导出
             for d in (day_payload.get("dogs") or [])
             if (not want_dogs or d.get("dog_name") in want_dogs)
         ]
