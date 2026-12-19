@@ -70,9 +70,40 @@ class ConfigIn(BaseModel):
     auto_sync_nas: bool | None = None
 
 
+
+# ---------------------------------------------------------------------------
+# 两套实测标定电压 -> 电量百分比曲线（基于 21 台设备 29~44h 连续实测 + 43.8h 放空标定）
+#   - 曲线 A（默认 20 台 WT901BLECL5.0 + 桌面机）：拔电满电 4.45V(±0.03V)，插电 4.82~4.87V，3.70V 拐点(15%)，3.30V=0%
+#   - 曲线 B（WT901SDCL-BT50，目前仅影棚 imu6）：标准锂电 4.16V=100%，3.78V=50%，3.45V=15%，3.20V=0%
+# ---------------------------------------------------------------------------
+_SDCL_IMUS = {"imu6"}
+_CURVE_BLE5 = [(4.45, 100), (4.26, 75), (4.05, 50), (3.86, 30), (3.70, 15), (3.55, 6), (3.30, 0)]
+_CURVE_SDCL = [(4.16, 100), (4.05, 85), (3.92, 68), (3.78, 50), (3.62, 30), (3.45, 15), (3.32, 5), (3.20, 0)]
+
+
+def volts_to_calibrated_pct(volts: float | None, imu_name: str = "") -> int | None:
+    if volts is None:
+        return None
+    v = float(volts)
+    curve = _CURVE_SDCL if (imu_name or "").strip().lower() in _SDCL_IMUS else _CURVE_BLE5
+    if v >= curve[0][0]:
+        return 100
+    if v <= curve[-1][0]:
+        return 0
+    for i in range(len(curve) - 1):
+        v_hi, p_hi = curve[i]
+        v_lo, p_lo = curve[i + 1]
+        if v >= v_lo:
+            ratio = (v - v_lo) / max(v_hi - v_lo, 1e-6)
+            return int(round(p_lo + ratio * (p_hi - p_lo)))
+    return 0
+
 @open_router.post("/heartbeat")
 async def collector_heartbeat(body: HeartbeatIn, request: Request):
     ip = request.client.host if request.client else ""
+    for _im in body.imus:
+        if _im.battery_volts is not None:
+            _im.battery_pct = volts_to_calibrated_pct(_im.battery_volts, _im.imu)
     res = hub.process_heartbeat(body.model_dump(), client_ip=ip)
     if body.collector_id in ("yingpeng", "bolangwang1", "bolangwang2", "bolangwang3"):
         _now_yp = _time.time()
@@ -345,7 +376,8 @@ async def wit_debug_push(body: WitDebugPushIn):
     if body.samples:
         st["samples"] = (list(st.get("samples") or []) + body.samples)[-300:]
     if body.battery_volts is not None:
-        st["battery_pct"] = body.battery_pct
+        _cal_pct = volts_to_calibrated_pct(body.battery_volts, body.device_name or "")
+        st["battery_pct"] = _cal_pct if _cal_pct is not None else body.battery_pct
         st["battery_volts"] = round(float(body.battery_volts), 3)
         st["battery_raw"] = body.battery_raw
         st["battery_ts"] = now
@@ -365,7 +397,7 @@ async def wit_debug_push(body: WitDebugPushIn):
                         body.device_name,
                         body.battery_raw if body.battery_raw is not None else "",
                         round(float(body.battery_volts), 3),
-                        body.battery_pct if body.battery_pct is not None else "",
+                        st["battery_pct"] if st["battery_pct"] is not None else "",
                         round(float(body.hz), 1),
                         1 if body.connected else 0,
                     ])
