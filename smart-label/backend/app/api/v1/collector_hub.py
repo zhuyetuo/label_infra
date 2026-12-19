@@ -109,7 +109,7 @@ async def collector_heartbeat(body: HeartbeatIn, request: Request):
         _now_yp = _time.time()
         try:
             for _im in body.imus:
-                if _im.battery_volts is not None and (_now_yp - _YP_LAST_LOG_TS.get(f"{body.collector_id}:{_im.imu}", 0.0)) >= 290.0:
+                if _im.connected and _im.battery_volts is not None and (_now_yp - _YP_LAST_LOG_TS.get(f"{body.collector_id}:{_im.imu}", 0.0)) >= 290.0:
                     _YP_LAST_LOG_TS[f"{body.collector_id}:{_im.imu}"] = _now_yp
                     _csv_p = _YP_CURVE_CSV if body.collector_id == "yingpeng" else (hub.HUB_DIR / "bolangwang_battery_curve.csv")
                     _csv_p.parent.mkdir(parents=True, exist_ok=True)
@@ -481,6 +481,8 @@ async def get_battery_history(hours: float = 24.0):
             with open(p, "r", encoding="utf-8") as f:
                 for r in _csv.DictReader(f):
                     try:
+                        if str(r.get("connected", "1")).strip() == "0":
+                            continue
                         ts = int(float(r.get("ts") or 0))
                         if ts < cutoff:
                             continue
