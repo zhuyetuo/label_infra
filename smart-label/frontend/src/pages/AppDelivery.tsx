@@ -696,6 +696,7 @@ export default function AppDelivery() {
   }, [visibleDays]);
 
   const [backfillModalOpen, setBackfillModalOpen] = useState(false);
+  const [backfillForce, setBackfillForce] = useState(false);
   const [pickedDates, setPickedDates] = useState<string[]>([]);
 
   // 定位结果缓存 + 预取：看一条视频时，后台把下一条的定位、视频小片段（~1MB）、波形都先拿好，
@@ -932,7 +933,7 @@ export default function AppDelivery() {
     return () => window.clearInterval(t);
   }, [batchStatus?.running]);
 
-  const startBatchGenerate = async (overrideStart?: string, overrideEnd?: string, overrideDates?: string[]) => {
+  const startBatchGenerate = async (overrideStart?: string, overrideEnd?: string, overrideDates?: string[], forceOverwrite = false) => {
     const cleanDates = overrideDates && overrideDates.length > 0 ? [...overrideDates].sort() : undefined;
     const sDate = cleanDates ? cleanDates[0] : (overrideStart ?? batchStart);
     const eDate = cleanDates ? cleanDates[cleanDates.length - 1] : (overrideEnd ?? batchEnd);
@@ -955,12 +956,12 @@ export default function AppDelivery() {
         model: edgeModel,
         gap_mode: gapMode,
         slice_checkpoints: sliceCkpt,
-        force: false,
+        force: Boolean(forceOverwrite && isTestModel),
       });
       prevBatchRunningRef.current = true;
       setBatchStatus(res);
       const desc = cleanDates ? `已选 ${cleanDates.length} 天（${sDate} ～ ${eDate}）` : `${sDate} 到 ${eDate}`;
-      message.info(`已启动后台批量端侧推理（${desc}），已缓存的狗会自动跳过`);
+      message.info(forceOverwrite && isTestModel ? `已启动强制覆盖重跑（${desc}），所选日期将全部重新推理` : `已启动后台批量端侧推理（${desc}），已缓存的狗会自动跳过`);
     } catch (e) {
       message.error(`启动批量推理失败：${errMsg(e)}`);
     }
@@ -1138,9 +1139,16 @@ export default function AppDelivery() {
     );
   }, [data]);
 
+  const modalPoolDays = useMemo(() => {
+    if (backfillForce && isTestModel) {
+      return visibleDays.filter((d) => d.dogs.length > 0).sort((a, b) => a.date.localeCompare(b.date));
+    }
+    return pendingSummary.days;
+  }, [backfillForce, isTestModel, visibleDays, pendingSummary]);
+
   const pendingByMonth = useMemo(() => {
     const mp = new Map<string, typeof pendingSummary.days>();
-    for (const d of pendingSummary.days) {
+    for (const d of modalPoolDays) {
       const ym = d.date.slice(0, 7);
       const arr = mp.get(ym) ?? [];
       arr.push(d);
@@ -1151,9 +1159,9 @@ export default function AppDelivery() {
       .map(([month, list]) => ({
         month,
         days: list,
-        dogDays: list.reduce((s, d) => s + (d.dogs.length - d.cached_dogs), 0),
+        dogDays: list.reduce((s, d) => s + (backfillForce && isTestModel ? d.dogs.length : Math.max(0, d.dogs.length - d.cached_dogs)), 0),
       }));
-  }, [pendingSummary]);
+  }, [modalPoolDays, backfillForce, isTestModel]);
 
   const curMonthPending = useMemo(() => {
     const curM = calData.curMonth;
@@ -1163,13 +1171,13 @@ export default function AppDelivery() {
 
   const pickedStats = useMemo(() => {
     const set = new Set(pickedDates);
-    const chosen = pendingSummary.days.filter((d) => set.has(d.date));
+    const chosen = modalPoolDays.filter((d) => set.has(d.date));
     return {
       count: chosen.length,
-      dogDays: chosen.reduce((s, d) => s + (d.dogs.length - d.cached_dogs), 0),
+      dogDays: chosen.reduce((s, d) => s + (backfillForce && isTestModel ? d.dogs.length : Math.max(0, d.dogs.length - d.cached_dogs)), 0),
       dates: chosen.map((d) => d.date),
     };
-  }, [pickedDates, pendingSummary]);
+  }, [pickedDates, modalPoolDays, backfillForce, isTestModel]);
 
   const openBackfillModal = () => {
     const defDates =
@@ -2461,15 +2469,19 @@ export default function AppDelivery() {
         open={backfillModalOpen}
         onCancel={() => setBackfillModalOpen(false)}
         width={680}
-        okText={`开始补增所选（${pickedStats.count} 天 · ${pickedStats.dogDays} 只狗次）`}
+        okText={backfillForce && isTestModel
+          ? `强制覆盖重跑所选（${pickedStats.count} 天 · ${pickedStats.dogDays} 只狗次）`
+          : `开始补增所选（${pickedStats.count} 天 · ${pickedStats.dogDays} 只狗次）`}
         okButtonProps={{
           icon: <ThunderboltOutlined />,
+          danger: Boolean(backfillForce && isTestModel),
           disabled: pickedStats.count === 0 || !!batchStatus?.running,
         }}
         onOk={() => {
           if (pickedStats.dates.length === 0) return;
+          const doForce = Boolean(backfillForce && isTestModel);
           setBackfillModalOpen(false);
-          void startBatchGenerate(undefined, undefined, pickedStats.dates);
+          void startBatchGenerate(undefined, undefined, pickedStats.dates, doForce);
         }}
       >
         <Space direction="vertical" size={12} style={{ width: "100%" }}>
@@ -2485,16 +2497,27 @@ export default function AppDelivery() {
               )}
               <Button
                 size="small"
-                onClick={() => setPickedDates(pendingSummary.days.map((d) => d.date))}
+                onClick={() => setPickedDates(modalPoolDays.map((d) => d.date))}
               >
-                全选全部（{pendingSummary.days.length}天）
+                全选全部（{modalPoolDays.length}天）
               </Button>
               <Button size="small" onClick={() => setPickedDates([])}>
                 清空
               </Button>
+              {isTestModel && (
+                <Checkbox
+                  checked={backfillForce}
+                  onChange={(e) => setBackfillForce(e.target.checked)}
+                >
+                  <Text style={{ fontSize: 12, color: backfillForce ? "#ff7875" : "#faad14" }}>
+                    显示已缓存日期（强制覆盖重跑）
+                  </Text>
+                </Checkbox>
+              )}
             </Space>
             <Text type="secondary" style={{ fontSize: 12 }}>
-              已选 <Text strong>{pickedStats.count}</Text> 天 / 待补 <Text strong>{pickedStats.dogDays}</Text> 只狗次（已缓存的狗自动 0 秒跳过）
+              已选 <Text strong>{pickedStats.count}</Text> 天 / {backfillForce && isTestModel ? "重跑" : "待补"} <Text strong>{pickedStats.dogDays}</Text> 只狗次
+              {backfillForce && isTestModel ? "（将强制覆盖测试缓存）" : "（已缓存的狗自动 0 秒跳过）"}
             </Text>
           </div>
 
