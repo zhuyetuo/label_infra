@@ -404,17 +404,34 @@ export default function AppDelivery() {
   const [data, setData] = useState<DeliveryPayload | null>(null);
   const [clsFilter, setClsFilter] = useState<Record<string, number>>({});
   const [activeDog, setActiveDog] = useState<string>(() => searchParams.get("dog") || ""); // `${site}::${dog_name}`
-  useEffect(() => {
-    const next = new URLSearchParams();
-    if (selectedDate) next.set("date", selectedDate);
-    if (siteFilter && siteFilter !== "__all") next.set("site", siteFilter);
-    if (activeDog) next.set("dog", activeDog);
-    if (edgeModel && edgeModel !== "v11_micro_kd61_b045") next.set("model", edgeModel);
-    if (gapMode !== "bridge_short") next.set("gap", gapMode);
-    if (next.toString() !== searchParams.toString()) {
-      setSearchParams(next, { replace: true });
+  const pendingSeqRef = useRef<number | null>(
+    searchParams.get("seq") ? Number(searchParams.get("seq")) : null
+  );
+  const copyClipUrl = (seq: number) => {
+    const u = new URL(window.location.href);
+    u.searchParams.set("seq", String(seq));
+    const urlStr = u.toString();
+    if (navigator.clipboard && window.isSecureContext) {
+      void navigator.clipboard.writeText(urlStr).then(
+        () => message.success(`已复制片段链接 (#${seq})`),
+        () => message.info(urlStr)
+      );
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = urlStr;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand("copy");
+        message.success(`已复制片段链接 (#${seq})`);
+      } catch {
+        message.info(urlStr);
+      }
+      document.body.removeChild(ta);
     }
-  }, [selectedDate, siteFilter, activeDog, edgeModel, gapMode, searchParams, setSearchParams]);
+  };
   const [minDurFilter, setMinDurFilter] = useState<Record<string, number>>({});
   // 按时段筛选（小时，[起, 止)），默认整天；跟片段有重叠就显示
   const [hourRange, setHourRange] = useState<Record<string, [number, number]>>({});
@@ -786,6 +803,34 @@ export default function AppDelivery() {
       setVidModal((old) => ({ ...old, loading: false, info: null, err: errMsg(e) }));
     }
   };
+
+  useEffect(() => {
+    const next = new URLSearchParams();
+    if (selectedDate) next.set("date", selectedDate);
+    if (siteFilter && siteFilter !== "__all") next.set("site", siteFilter);
+    if (activeDog) next.set("dog", activeDog);
+    if (edgeModel && edgeModel !== "v11_micro_kd61_b045") next.set("model", edgeModel);
+    if (gapMode !== "bridge_short") next.set("gap", gapMode);
+    const openSeq = vidModal.open && vidModal.ev ? vidModal.ev.seq : pendingSeqRef.current;
+    if (openSeq != null && Number.isFinite(openSeq)) next.set("seq", String(openSeq));
+    if (next.toString() !== searchParams.toString()) {
+      setSearchParams(next, { replace: true });
+    }
+  }, [selectedDate, siteFilter, activeDog, edgeModel, gapMode, vidModal.open, vidModal.ev, searchParams, setSearchParams]);
+
+  // URL 带 ?seq=xxx 时，数据加载完自动弹出对应片段视频
+  useEffect(() => {
+    const targetSeq = pendingSeqRef.current;
+    if (targetSeq == null || !data || !data.dogs?.length) return;
+    const dog = data.dogs.find((d) => `${d.site || data.site || ""}::${d.dog_name}` === activeDog) || data.dogs[0];
+    if (!dog) return;
+    const ev = dog.events.find((e) => e.seq === targetSeq);
+    pendingSeqRef.current = null;
+    if (ev) {
+      const sameCls = dog.events.filter((e) => e.class_id === ev.class_id);
+      void openVideoFor(dog, ev, sameCls.length > 0 ? sameCls : dog.events);
+    }
+  }, [data, activeDog]);
 
   const runGenerateFor = async (
     targetDay: MergedDayCard,
@@ -2307,6 +2352,14 @@ export default function AppDelivery() {
               <Text type="secondary" style={{ fontSize: 12 }}>
                 #{vidModal.ev.seq} · {vidModal.ev.start_time.replace("T", " ").slice(0, 19)} · 时长 {vidModal.ev.duration_s}s
               </Text>
+              <Button
+                size="small"
+                type="default"
+                style={{ fontSize: 11, height: 22, padding: "0 8px" }}
+                onClick={() => copyClipUrl(vidModal.ev!.seq)}
+              >
+                🔗 复制片段链接
+              </Button>
             </Space>
           ) : "视频复核"
         }
