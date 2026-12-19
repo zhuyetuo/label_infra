@@ -1268,6 +1268,11 @@ export default function AppDelivery() {
                   label: "🧪 测试候选（独立缓存，不碰正式数据，支持对比正式版）",
                   options: [
                     {
+      value: "srv:edge_tiny_mstcn_s_50hz_3ax_kd103@viterbi_strict",
+      label: "🏆 测试 · 端侧50Hz纯3轴新冠军 Tiny-MSTCN-s-50Hz（18KB · 0陀螺仪 · 盲测74.3%）",
+      desc: "零泄漏 50Hz 纯3轴 2s，#103+#110双教师蒸馏：保留12.5~25Hz爪子高频冲击，盲测74.3%/63.1%(全历史新高)、FP仅34、小满/bibi误报均仅2条，0陀螺仪！",
+    },
+    {
       value: "srv:edge_tiny_mstcn_s_6ax_kd103@viterbi_strict",
       label: "🏆 测试 · 端侧按需6轴新冠军 Tiny-MSTCN-s-6ax（16.5KB · 陀螺仪14~27分/天）",
       desc: "零泄漏 6轴25Hz 2s，#103+#110双教师蒸馏：盲测71.3%(+1.8pp)、小满12-02走路误报11→0、bibi真抓挠5→7，配3轴初筛每天仅开陀螺仪14~27分钟(~0.2mAh/天)",
