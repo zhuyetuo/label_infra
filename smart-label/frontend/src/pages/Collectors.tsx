@@ -630,7 +630,7 @@ export default function Collectors() {
       const rec = (col.imus || []).find((m) => m.imu.toLowerCase() === key && m.connected);
       if (rec) {
         const isOutdoor = col.role === "outdoor" || col.collector_id === "bolangwang3";
-        return { cid: col.collector_id, hz: rec.hz, isOutdoor };
+        return { cid: col.collector_id, hz: rec.hz, isOutdoor, rec };
       }
     }
     return null;
@@ -638,9 +638,10 @@ export default function Collectors() {
 
   const renderImuTooltip = (c: CollectorNode, im: CollectorImu, hasRssi: boolean) => {
     const hist = batHist[im.imu];
-    const vNow = im.battery_volts ?? hist?.last_v ?? null;
-    const pNow = im.battery_pct ?? hist?.last_p ?? null;
     const otherConn = !im.connected ? findOtherConnected(c.collector_id, im.imu) : null;
+    const liveIm = otherConn ? otherConn.rec : im;
+    const vNow = liveIm.battery_volts ?? hist?.last_v ?? null;
+    const pNow = liveIm.battery_pct ?? hist?.last_p ?? null;
     let diagBadge: React.ReactNode = null;
     if (!im.connected && otherConn) {
       diagBadge = (
@@ -655,7 +656,7 @@ export default function Collectors() {
         diagBadge = <div style={{ color: "#faad14", fontWeight: 600, marginBottom: 4 }}>🟡 掉线归因：所有电脑均未连上，掉线前仍有 {vNow.toFixed(2)}V ({pNow ?? "-"}%)，疑似遮挡/走远/信号弱</div>;
       }
     } else if (im.connected && hist && hist.pts.length >= 3) {
-      const tr = analyzeBatteryTrend(hist, vNow, im.battery_charging);
+      const tr = analyzeBatteryTrend(hist, vNow, liveIm.battery_charging);
       if (tr.state === "charging") {
         diagBadge = (
           <div style={{ color: "#69b1ff", fontWeight: 600, marginBottom: 4 }}>
@@ -1680,13 +1681,14 @@ export default function Collectors() {
                                   {cgImus.map((im) => {
                                     const hasRssi = im.rssi != null && im.rssi > -120;
                                     const rb = hasRssi && im.rssi != null ? rssiBadge(im.rssi) : null;
-                                    const lowBat = im.battery_pct != null && im.battery_pct <= 20;
-                                    const batTrend = analyzeBatteryTrend(batHist[im.imu], im.battery_volts ?? null, im.battery_charging).state;
-                                    const batIcon = im.battery_pct != null
+                                    const otherConn = !im.connected ? findOtherConnected(c.collector_id, im.imu) : null;
+                                    const liveIm = otherConn ? otherConn.rec : im;
+                                    const lowBat = liveIm.battery_pct != null && liveIm.battery_pct <= 20;
+                                    const batTrend = analyzeBatteryTrend(batHist[im.imu], liveIm.battery_volts ?? null, liveIm.battery_charging).state;
+                                    const batIcon = liveIm.battery_pct != null
                                       ? (lowBat ? "🪫" : batTrend === "charging" ? "⚡" : batTrend === "plugged_full" ? "🔌" : "🔋")
                                       : "";
-                                    const batTag = im.battery_pct != null ? `${im.battery_pct}%` : "";
-                                    const otherConn = !im.connected ? findOtherConnected(c.collector_id, im.imu) : null;
+                                    const batTag = liveIm.battery_pct != null ? `${liveIm.battery_pct}%` : "";
                                     const clr = !c.online
                                       ? "default"
                                       : im.connected
@@ -1918,13 +1920,14 @@ export default function Collectors() {
                                   {items.map((im) => {
                                     const hasRssi = im.rssi != null && im.rssi > -120;
                                     const rb = hasRssi && im.rssi != null ? rssiBadge(im.rssi) : null;
-                                    const lowBat = im.battery_pct != null && im.battery_pct <= 20;
-                                    const batTrend = analyzeBatteryTrend(batHist[im.imu], im.battery_volts ?? null, im.battery_charging).state;
-                                    const batIcon = im.battery_pct != null
+                                    const otherConn = !im.connected ? findOtherConnected(c.collector_id, im.imu) : null;
+                                    const liveIm = otherConn ? otherConn.rec : im;
+                                    const lowBat = liveIm.battery_pct != null && liveIm.battery_pct <= 20;
+                                    const batTrend = analyzeBatteryTrend(batHist[im.imu], liveIm.battery_volts ?? null, liveIm.battery_charging).state;
+                                    const batIcon = liveIm.battery_pct != null
                                       ? (lowBat ? "🪫" : batTrend === "charging" ? "⚡" : batTrend === "plugged_full" ? "🔌" : "🔋")
                                       : "";
-                                    const batTag = im.battery_pct != null ? `${im.battery_pct}%` : "";
-                                    const otherConn = !im.connected ? findOtherConnected(c.collector_id, im.imu) : null;
+                                    const batTag = liveIm.battery_pct != null ? `${liveIm.battery_pct}%` : "";
                                     const clr = !c.online
                                       ? "default"
                                       : im.connected
