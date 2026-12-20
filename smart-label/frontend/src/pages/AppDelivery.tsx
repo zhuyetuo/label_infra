@@ -1277,6 +1277,26 @@ export default function AppDelivery() {
                   label: "🧪 测试候选（独立缓存，不碰正式数据，支持对比正式版）",
                   options: [
                     {
+                      value: "srv:edge_m2m_16s_3ax_ssl_best@viterbi_strict",
+                      label: "👑 测试 · 端侧纯3轴16s流式M2M总冠军 SSL-v3-d48（39KB · 0陀螺仪 · 盲测81.5% · 12-19走路误报0!）",
+                      desc: "跨半年54002条样本零泄漏自训练+EMA：GR5515可装(39KB Flash/12KB RAM/0陀螺仪)，盲测81.5%/74.4%(thr=0.70达80.1%/75.6% FP仅57)，12-19走路误报8/8全拦！",
+                    },
+                    {
+                      value: "srv:edge_m2m_16s_3ax_ssl_d32@viterbi_strict",
+                      label: "🚀 测试 · 端侧纯3轴16s流式M2M极小版 SSL-v3-d32（20.1KB · 0陀螺仪 · 盲测80.3%）",
+                      desc: "仅20.1KB int8 / 9KB RAM / 0陀螺仪！半年自训练直接突破80.3%/73.5%，12-19走路误报8/8全拦！",
+                    },
+                    {
+                      value: "srv:srv_m2m_16s_6ax_ens@viterbi_strict",
+                      label: "👑 测试 · 服务端6轴16s M2M五模型融合总冠军 SSL-v3（盲测84.9%/79.7% · FP仅40 · 12-19全拦）",
+                      desc: "MS-TCN++(v1+SSLv3) + ActionFormer-Bdy + ASFormer-M2M + Conformer-M2M 五模型融合，盲测84.9%/79.7%(#23影小92.2% #32深大90.3%)，12-19走路误报8/8全拦！",
+                    },
+                    {
+                      value: "srv:srv_m2m_16s_6ax_mstcnpp@viterbi_strict",
+                      label: "🏆 测试 · 服务端6轴16s MS-TCN++ M2M单模冠军 SSL-v3（盲测84.5%/78.8% · 推理极快）",
+                      desc: "半年自训练单模反超旧4模型融合(83.8%)，盲测84.5%/78.8%(#23影小91.8%)，12-19走路误报8/8全拦！",
+                    },
+                    {
       value: "srv:edge_tiny_mstcn_s_50hz_3ax_kd103@viterbi_strict",
       label: "🏆 测试 · 端侧50Hz纯3轴新冠军 Tiny-MSTCN-s-50Hz（18KB · 0陀螺仪 · 盲测74.3%）",
       desc: "零泄漏 50Hz 纯3轴 2s，#103+#110双教师蒸馏：保留12.5~25Hz爪子高频冲击，盲测74.3%/63.1%(全历史新高)、FP仅34、小满/bibi误报均仅2条，0陀螺仪！",
