@@ -163,6 +163,22 @@ const ARCH_ROWS: ArchRow[] = [
     status: "ok", verdict: "🚀 端侧 16s 流式 M2M 首版突破（极具潜力）",
   },
   {
+    key: "edge_causal_m2m_16s_ssl_v2_d32", cat: "edge_dl", catLabel: "端侧轻量模型",
+    arch: "EdgeCausalMSTCN-M2M SSL-v2 d32 (50Hz 纯3轴 16s)", rep: "#125 · 20.1 KB int8 (17.1K)", io: "M2M",
+    perf: "零泄漏 4套盲测 78.4% / 71.6% (+3.7/+4.2pp) · TP=242(+6) FP=80(-21) · #23=87.3% #31=75.8% · 12-19拦8/8",
+    pros: "同体积 20.1KB！4模型M2M教师从520个无标注连续CSV自动捞2333条伪标签+FP加权，实现真抓挠不掉反升、误报暴降",
+    cons: "仅扫了 2.7% 无标注数据，继续扩量有望再涨",
+    status: "ok", verdict: "⭐ 同体积(20KB)量产强推",
+  },
+  {
+    key: "edge_causal_m2m_16s_ssl_v2_d48", cat: "edge_dl", catLabel: "端侧轻量模型",
+    arch: "EdgeCausalMSTCN-M2M SSL-v2 d48 (50Hz 纯3轴 16s) 🏆", rep: "#126 · 39.0 KB int8 (36.4K)", io: "M2M",
+    perf: "零泄漏 4套盲测 79.3% / 71.9% (+4.6/+4.5pp) · TP=237(+1) FP=66(-35!) · #23=87.8% #31=76.0% #32=84.7% · 12-19拦8/8",
+    pros: "纯3轴 0陀螺仪 39KB(仅占GR5515 15% Flash)，直接反超早期6轴服务端#110 ASFormer(77.3%/69.9%)！",
+    cons: "需在 GR5515 板端实测 SRAM 与 16s 因果流式耗时",
+    status: "best", verdict: "🏆 端侧当前总冠军（纯3轴·0陀螺仪）",
+  },
+  {
     key: "sym_m2m", cat: "edge_dl", catLabel: "端侧轻量模型",
     arch: "SymTinyMSTCN-M2M (对称逐帧输出)", rep: "edge_m2m_sym_mstcn_l (57.8 KB)", io: "M2M",
     perf: "4套盲测 IoU≥0.3 F1 55.7% / IoU≥0.5 36.3%",
