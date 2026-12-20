@@ -116,6 +116,24 @@ def _day_dir_for(date_str: str, site: str) -> Path | None:
 # 之后进页面只需每天一次 stat。用 scandir 不对每个文件单独 stat
 _IMU_SCAN_CACHE: dict[str, tuple[int, list[str]]] = {}
 _DAYS_LIST_CACHE: dict[tuple[int, str], tuple[float, list[dict[str, Any]]]] = {}
+from collections import OrderedDict as _OrderedDict
+_DELIVERY_MEM_CACHE: "_OrderedDict[str, tuple[float, dict[str, Any]]]" = _OrderedDict()
+_DELIVERY_MEM_MAX = 8
+
+def _load_json_cached(path: Path) -> dict[str, Any]:
+    key = str(path)
+    mt = path.stat().st_mtime
+    hit = _DELIVERY_MEM_CACHE.get(key)
+    if hit and hit[0] == mt:
+        _DELIVERY_MEM_CACHE.move_to_end(key)
+        return hit[1]
+    data = json.loads(path.read_text(encoding="utf-8"))
+    _DELIVERY_MEM_CACHE[key] = (mt, data)
+    _DELIVERY_MEM_CACHE.move_to_end(key)
+    while len(_DELIVERY_MEM_CACHE) > _DELIVERY_MEM_MAX:
+        _DELIVERY_MEM_CACHE.popitem(last=False)
+    return data
+
 
 
 def _imu_files_of(dpath: Path) -> list[str]:
@@ -844,14 +862,15 @@ async def generate_delivery(
     cache_file = CACHE_DIR / f"{date_str}_{site}_{cfg_suffix}.json"
     if not force and not dog_names and cache_file.exists():
         try:
-            return json.loads(cache_file.read_text(encoding="utf-8"))
+            full = await asyncio.to_thread(_load_json_cached, cache_file)
+            return {**full, "elapsed_s": 0.0}
         except Exception:
             pass
 
     # If full-day cache exists and user requested a subset of dogs, serve instantly from cache!
     if not force and dog_names and cache_file.exists():
         try:
-            full = json.loads(cache_file.read_text(encoding="utf-8"))
+            full = await asyncio.to_thread(_load_json_cached, cache_file)
             want_set = set(dog_names)
             sub_dogs = [d for d in (full.get("dogs") or []) if d.get("dog_name") in want_set]
             if len(sub_dogs) == len(want_set):
