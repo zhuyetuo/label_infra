@@ -176,7 +176,7 @@ const ARCH_ROWS: ArchRow[] = [
     perf: "零泄漏 4套盲测 79.3% / 71.9% (+4.6/+4.5pp) · TP=237(+1) FP=66(-35!) · #23=87.8% #31=76.0% #32=84.7% · 12-19拦8/8",
     pros: "纯3轴 0陀螺仪 39KB(仅占GR5515 15% Flash)，直接反超早期6轴服务端#110 ASFormer(77.3%/69.9%)！",
     cons: "需在 GR5515 板端实测 SRAM 与 16s 因果流式耗时",
-    status: "best", verdict: "🏆 端侧当前总冠军（纯3轴·0陀螺仪）",
+    status: "ok", verdict: "🏆 端侧当前总冠军（纯3轴·0陀螺仪）",
   },
   {
     key: "sym_m2m", cat: "edge_dl", catLabel: "端侧轻量模型",
