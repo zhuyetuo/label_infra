@@ -204,19 +204,35 @@ const ARCH_ROWS: ArchRow[] = [
   },
   {
     key: "srv_6cls_m2m_ssl_v4", cat: "srv_dl", catLabel: "服务端深度学习",
-    arch: "6-Class 16s M2M SSL-v4 (12套盲测零泄漏·24h全谱系) 👑", rep: "#134 单模(FP仅22!) 84.1%/80.9% | #135 四模融合 86.1%/81.0%", io: "M2M",
-    perf: "12套零泄漏: 主盲测 86.1% / 81.0% (单模FP仅22!) · #34影棚舔啃 0/80 · #35静止摘戴 0/80 · 12-19拦12/12",
-    pros: "6分类(静止/行走/舔啃/进食/甩头/抓挠)竞争抑制+局部静置门限，彻底消灭平直线/拿起项圈/舔毛啃毛误报",
-    cons: "需服务端 6 轴 50Hz GPU 推理",
-    status: "ok", verdict: "👑 服务端当前总冠军 & 6分类蒸馏总教师",
+    arch: "6-Class 16s M2M SSL-v4 (12套盲测零泄漏·24h全谱系)", rep: "#134 单模(FP仅22) 84.1%/80.9% | #135 四模融合 86.1%/81.0%", io: "M2M",
+    perf: "12套零泄漏: 主盲测 86.1% / 81.0% · #34影棚舔啃 0/80 · #35静止摘戴 0/80（#33行走尚余18条误报）",
+    pros: "6分类(静止/行走/舔啃/进食/甩头/抓挠)竞争抑制+局部静置门限，彻底消灭平直线/拿起项圈/舔毛误报",
+    cons: "3.8~4.4Hz 快步小跑与 13s 跨静音段粘连已在 SSL-v5 彻底解决",
+    status: "mid", verdict: "已升级 13套盲测 SSL-v5",
   },
   {
     key: "edge_causal_6cls_m2m_v4", cat: "edge_dl", catLabel: "端侧轻量模型",
-    arch: "EdgeCausalMSTCN-6Cls-M2M SSL-v4 (50Hz 纯3轴 16s) 👑", rep: "#133 d48(39.7KB) 79.5%/76.4% | #132 d32(20.6KB) 78.4%/74.9%", io: "M2M",
-    perf: "主盲测 IoU≥0.5 创新高 76.4% (FP 70→41!) · 8套负例集误报 164→86(-48%: 影棚舔啃13→0, 静止3→0, 啃咬26→9, 行走29→16) · 12-19拦12/12",
-    pros: "纯3轴 0陀螺仪 39.7KB/20.6KB，6分类竞争头+Self-HNM第二轮自抑制，兼顾高起止精度与24h真实验收低误报",
+    arch: "EdgeCausalMSTCN-6Cls-M2M SSL-v4 (50Hz 纯3轴 16s)", rep: "#133 d48(39.7KB) 79.5%/76.4% | #132 d32(20.6KB) 78.4%/74.9%", io: "M2M",
+    perf: "主盲测 79.5%/76.4% · 8套负例集误报 164→86(-48%)，但 lulu 4Hz 快步小跑仍有误报",
+    pros: "纯3轴 0陀螺仪 39.7KB/20.6KB，6分类竞争头+Self-HNM第二轮自抑制",
+    cons: "快步小跑频段(3.8~4.4Hz)误报已在 SSL-v5 清零(#33行走16→0/100)",
+    status: "mid", verdict: "已升级 13套盲测 SSL-v5",
+  },
+  {
+    key: "srv_6cls_m2m_ssl_v5", cat: "srv_dl", catLabel: "服务端深度学习",
+    arch: "6-Class 16s M2M SSL-v5 (13套盲测零泄漏·防快步小跑+低谷切分) 👑", rep: "#138 单模 85.2%/81.0% (FP仅26!) | #139 四模融合 84.9%/81.1%新高", io: "M2M",
+    perf: "13套(814 CSV)零泄漏: 单模 85.2%/81.0%(+1.1pp, TP=244) · 融合 IoU≥0.5 破 81.1% · #33行走 18→1/100 · #34舔啃 0/80 · #35静止 0/80 · #36快步扒笼 0/71!",
+    pros: "半年快步小跑专桶难负例+扒笼过采样+能量低谷切分(merge_gap=0.8s)，12-19 服务端 8/8 行走误报 100% 清零且长段粘连精准剥离出 3.8s 真抓挠",
+    cons: "需服务端 6 轴 50Hz GPU 推理",
+    status: "ok", verdict: "👑 服务端当前总冠军 & 13套零泄漏总教师",
+  },
+  {
+    key: "edge_causal_6cls_m2m_v5", cat: "edge_dl", catLabel: "端侧轻量模型",
+    arch: "EdgeCausalMSTCN-6Cls-M2M SSL-v5 (50Hz 纯3轴 16s·防快步小跑) 👑", rep: "#137 d48(39.7KB) 78.3%/73.7% | #136 d32(20.6KB) 76.6%/72.3%", io: "M2M",
+    perf: "13套零泄漏: #23小狗 86.3% / #24中大犬 74.4%(+2.1pp) · 9套防误报集 97→72~76 (#33行走 16→0/100! #35静止 0/80 #36快步扒笼 8→1/71) · 12-19端侧误报拦 14/15!",
+    pros: "纯3轴 0陀螺仪 39.7KB/20.6KB，彻底打穿 3.8~4.4Hz 快步小跑与甩身误报痛点，行走测试集 100 窗 0 误报，保住 30 天续航",
     cons: "下一步导出 int8 C 环形缓冲在 GR5515 开发板实测资源",
-    status: "ok", verdict: "👑 端侧量产定型总冠军（纯3轴·6分类·24h低误报）",
+    status: "ok", verdict: "👑 端侧量产定型总冠军（纯3轴·行走0误报）",
   },
   {
     key: "sym_m2m", cat: "edge_dl", catLabel: "端侧轻量模型",
@@ -315,14 +331,14 @@ export default function ModelCatalogOverview() {
     <Space direction="vertical" size={16} style={{ width: "100%" }}>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
         <Card size="small">
-          <Text type="secondary" style={{ fontSize: 12 }}>服务端主力（6 轴 50Hz）</Text>
-          <div style={{ fontSize: 20, fontWeight: 700, color: "#52c41a", marginTop: 2 }}>#110 ASFormer</div>
-          <Text type="secondary" style={{ fontSize: 12 }}>4套盲测 IoU≥0.3 F1 <b>77.3%</b> / IoU≥0.5 <b>69.9%</b></Text>
+          <Text type="secondary" style={{ fontSize: 12 }}>服务端主力（6 轴 50Hz · 16s 六分类 M2M）</Text>
+          <div style={{ fontSize: 20, fontWeight: 700, color: "#52c41a", marginTop: 2 }}>#138/#139 SSL-v5</div>
+          <Text type="secondary" style={{ fontSize: 12 }}>13套零泄漏 F1 <b>85.2%</b> / IoU≥0.5 <b>81.1%</b> · 行走误报 1/100</Text>
         </Card>
         <Card size="small">
-          <Text type="secondary" style={{ fontSize: 12 }}>端侧量产定型（GR5515 3 轴 25Hz）</Text>
-          <div style={{ fontSize: 20, fontWeight: 700, color: "#1677ff", marginTop: 2 }}>Tiny-MSTCN-s-4cls 单模</div>
-          <Text type="secondary" style={{ fontSize: 12 }}>4套盲测 F1 <b>77.0%</b> / IoU≥0.5 <b>69.2%</b> · 误差 0.36s</Text>
+          <Text type="secondary" style={{ fontSize: 12 }}>端侧量产定型（GR5515 纯 3 轴 50Hz · 0陀螺仪）</Text>
+          <div style={{ fontSize: 20, fontWeight: 700, color: "#1677ff", marginTop: 2 }}>#137 SSL-v5-d48 (39.7KB)</div>
+          <Text type="secondary" style={{ fontSize: 12 }}>盲测 <b>78.3%/73.7%</b> (#23小狗 <b>86.3%</b>) · 行走误报 <b>0/100</b></Text>
         </Card>
         <Card size="small">
           <Text type="secondary" style={{ fontSize: 12 }}>全 8-bit 纯 C 引擎实测占用</Text>
