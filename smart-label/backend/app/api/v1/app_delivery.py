@@ -805,7 +805,7 @@ class ReviewUpsertIn(BaseModel):
     pred_confidence: float = 0.0
     seq: int = 0
     model: str = ""
-    verdict: str = Field("", pattern="^(scratch|not_scratch|)$")  # 空字符串表示撤销确认
+    verdict: str = Field("", pattern="^(scratch|not_scratch|unsure|)$")  # 空字符串表示撤销确认
     tags: list[str] = []
     note: str = ""
 
@@ -971,6 +971,7 @@ def _compute_reviews_summary_sync(model: str, gap_mode: str, slice_checkpoints: 
             rev_sc = 0
             true_sc = 0
             false_sc = 0
+            unsure_sc = 0
             for e in sc_evs:
                 m = _match_event_review(e, d_revs)
                 if m and m.get("verdict"):
@@ -979,6 +980,8 @@ def _compute_reviews_summary_sync(model: str, gap_mode: str, slice_checkpoints: 
                         true_sc += 1
                     elif m["verdict"] == "not_scratch":
                         false_sc += 1
+                    elif m["verdict"] == "unsure":
+                        unsure_sc += 1
             explicit_done = bool(dogs_done_dict.get(dkey) or dogs_done_dict.get(f"{dkey}::{model}"))
             is_done = (rev_sc >= tot_sc and tot_sc > 0) or explicit_done
             per_dog_stat[dkey] = {
@@ -988,6 +991,7 @@ def _compute_reviews_summary_sync(model: str, gap_mode: str, slice_checkpoints: 
                 "reviewed_scratches": rev_sc,
                 "true_scratches": true_sc,
                 "false_scratches": false_sc,
+                "unsure_scratches": unsure_sc,
                 "explicit_done": explicit_done,
                 "done": is_done,
             }
@@ -998,6 +1002,7 @@ def _compute_reviews_summary_sync(model: str, gap_mode: str, slice_checkpoints: 
             if dkey not in per_dog_stat:
                 t_c = sum(1 for x in d_revs if x.get("verdict") == "scratch")
                 f_c = sum(1 for x in d_revs if x.get("verdict") == "not_scratch")
+                u_c = sum(1 for x in d_revs if x.get("verdict") == "unsure")
                 ed = bool(dogs_done_dict.get(dkey) or dogs_done_dict.get(f"{dkey}::{model}"))
                 per_dog_stat[dkey] = {
                     "site": site,
@@ -1006,6 +1011,7 @@ def _compute_reviews_summary_sync(model: str, gap_mode: str, slice_checkpoints: 
                     "reviewed_scratches": len(d_revs),
                     "true_scratches": t_c,
                     "false_scratches": f_c,
+                    "unsure_scratches": u_c,
                     "explicit_done": ed,
                     "done": ed,
                 }

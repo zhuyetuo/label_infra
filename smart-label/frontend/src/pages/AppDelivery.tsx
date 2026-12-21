@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Alert, Badge, Button, Card, Checkbox, Col, Collapse, Empty, Input, Modal, Progress, Row, Segmented, Select, Space, Spin, Statistic, Switch, Table, Tag, Tooltip, Typography, message, theme,
 } from "antd";
-import { CalendarOutlined, CheckCircleFilled, CheckCircleOutlined, CloseCircleFilled, CloudDownloadOutlined, CopyOutlined, PlayCircleOutlined, ReloadOutlined, StepBackwardOutlined, StepForwardOutlined, ThunderboltOutlined, VideoCameraOutlined } from "@ant-design/icons";
+import { CalendarOutlined, CheckCircleFilled, CheckCircleOutlined, CloseCircleFilled, CloudDownloadOutlined, CopyOutlined, PlayCircleOutlined, QuestionCircleFilled, ReloadOutlined, StepBackwardOutlined, StepForwardOutlined, ThunderboltOutlined, VideoCameraOutlined } from "@ant-design/icons";
 import request, { errMsg } from "@/utils/request";
 import DeliveryImuWave, { ImuTag, loadImuWindow } from "@/components/DeliveryImuWave";
 
@@ -152,7 +152,7 @@ export interface EventReviewItem {
   pred_confidence: number;
   seq: number;
   model: string;
-  verdict: "scratch" | "not_scratch";
+  verdict: "scratch" | "not_scratch" | "unsure";
   tags: string[];
   note: string;
   reviewer?: string;
@@ -183,6 +183,7 @@ interface DogReviewSummaryStat {
   reviewed_scratches: number;
   true_scratches: number;
   false_scratches: number;
+  unsure_scratches?: number;
   explicit_done: boolean;
   done: boolean;
 }
@@ -215,6 +216,16 @@ const SCRATCH_QUICK_TAGS = [
   "后面偏长",
   "抓挠偏轻/短暂",
   "蹭痒/啃痒(算抓挠)",
+];
+
+const UNSURE_QUICK_TAGS = [
+  "不在画面",
+  "被遮挡/背对镜头",
+  "距离太远/看不清",
+  "暗光/夜视模糊",
+  "两只狗混一起",
+  "无对应视频",
+  "动作模糊难判断",
 ];
 
 function matchEventReview(ev: DeliveryEvent, dogItems: EventReviewItem[]): EventReviewItem | null {
@@ -432,7 +443,7 @@ function Timeline24h({
             : (CLS_COLORS[ev.class_id] ?? "#dd8452");
           const rev = reviewOf ? reviewOf(ev) : null;
           const revTip = rev
-            ? ` · ${rev.verdict === "scratch" ? "✅ 已确认:抓挠" : "❌ 已确认:非抓挠"}${rev.tags?.length ? `[${rev.tags.join("/")}]` : ""}${rev.note ? `(${rev.note})` : ""}`
+            ? ` · ${rev.verdict === "scratch" ? "✅ 已确认:抓挠" : rev.verdict === "unsure" ? "❓ 已标记:不确定" : "❌ 已确认:非抓挠"}${rev.tags?.length ? `[${rev.tags.join("/")}]` : ""}${rev.note ? `(${rev.note})` : ""}`
             : (ev.class_id === 3 ? " · ⏳ 待确认" : "");
           return (
             <Tooltip
@@ -453,7 +464,7 @@ function Timeline24h({
                   background: bgColor,
                   opacity: isAct ? 1 : (isDim ? 0.13 : (isHit ? 1 : (ev.interpolated ? 0.45 : 0.9))),
                   borderTop: rev
-                    ? `3px solid ${rev.verdict === "scratch" ? "#52c41a" : "#faad14"}`
+                    ? `3px solid ${rev.verdict === "scratch" ? "#52c41a" : rev.verdict === "unsure" ? "#1677ff" : "#faad14"}`
                     : (isHit && !isAct ? "2px solid rgba(255,255,255,0.88)" : undefined),
                   borderRight: ev.class_id === 3 && !isDim && !isHit ? "1px solid #fff" : undefined,
                   outline: isAct ? "2px solid #faad14" : undefined,
@@ -1103,8 +1114,8 @@ export default function AppDelivery() {
   // 人工复核确认状态（当日详情 + 日历总览进度 + 弹窗右侧编辑草稿）
   const [dateReviews, setDateReviews] = useState<DateReviewsPayload>({ date: "", updated_at: "", items: {}, dogs_done: {} });
   const [reviewsSummary, setReviewsSummary] = useState<ReviewsSummaryPayload>({ by_date: {} });
-  const [revFilter, setRevFilter] = useState<"all" | "pending" | "scratch" | "not_scratch">("all");
-  const [revVerdict, setRevVerdict] = useState<"" | "scratch" | "not_scratch">("");
+  const [revFilter, setRevFilter] = useState<"all" | "pending" | "scratch" | "not_scratch" | "unsure">("all");
+  const [revVerdict, setRevVerdict] = useState<"" | "scratch" | "not_scratch" | "unsure">("");
   const [revTags, setRevTags] = useState<string[]>([]);
   const [revNote, setRevNote] = useState<string>("");
   const [revSaving, setRevSaving] = useState<boolean>(false);
@@ -1162,13 +1173,14 @@ export default function AppDelivery() {
     const dKey = `${st}::${dogObj.dog_name}`;
     const dItems = dogReviewsMap.get(dKey) ?? [];
     const scEvs = (dogObj.events || []).filter((e) => e.class_id === 3);
-    let revCnt = 0, trueCnt = 0, falseCnt = 0;
+    let revCnt = 0, trueCnt = 0, falseCnt = 0, unsureCnt = 0;
     for (const ev of scEvs) {
       const m = matchEventReview(ev, dItems);
       if (m) {
         revCnt++;
         if (m.verdict === "scratch") trueCnt++;
         else if (m.verdict === "not_scratch") falseCnt++;
+        else if (m.verdict === "unsure") unsureCnt++;
       }
     }
     const explicitDone = Boolean(dateReviews.dogs_done?.[dKey]?.done || dateReviews.dogs_done?.[`${dKey}::${edgeModel}`]?.done);
@@ -1180,6 +1192,7 @@ export default function AppDelivery() {
       reviewedScratches: revCnt,
       trueScratches: trueCnt,
       falseScratches: falseCnt,
+      unsureScratches: unsureCnt,
       explicitDone,
       done,
     };
@@ -1197,7 +1210,7 @@ export default function AppDelivery() {
   }, [vidModal.open, vidModal.dog?.dog_name, vidModal.dog?.site, vidModal.ev?.seq, vidModal.ev?.start_ts, dogReviewsMap]);
 
   const saveModalReview = async (
-    nextVerdict: "" | "scratch" | "not_scratch",
+    nextVerdict: "" | "scratch" | "not_scratch" | "unsure",
     nextTags: string[],
     nextNote: string,
     advanceNext = false,
@@ -1284,7 +1297,7 @@ export default function AppDelivery() {
     }
   };
 
-  // 视频弹窗快捷键：1 = 确认抓挠，2 = 确认非抓挠（焦点不在输入框时生效）
+  // 视频弹窗快捷键：1 = 确认抓挠，2 = 确认非抓挠，3 = 不确定（焦点不在输入框时生效）
   useEffect(() => {
     if (!vidModal.open) return;
     const onKey = (e: KeyboardEvent) => {
@@ -1302,6 +1315,12 @@ export default function AppDelivery() {
         const keepTags = revTags.filter((t) => NOT_SCRATCH_QUICK_TAGS.includes(t));
         setRevTags(keepTags);
         void saveModalReview("not_scratch", keepTags, revNote, false);
+      } else if (e.key === "3") {
+        e.preventDefault();
+        setRevVerdict("unsure");
+        const keepTags = revTags.filter((t) => UNSURE_QUICK_TAGS.includes(t));
+        setRevTags(keepTags);
+        void saveModalReview("unsure", keepTags, revNote, false);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -1871,6 +1890,7 @@ export default function AppDelivery() {
             let revScTot = 0;
             let revTrue = 0;
             let revFalse = 0;
+            let revUnsure = 0;
             let hasAnyRev = false;
             for (const dg of card.dogs) {
               const st = dayRevObj[dg.key];
@@ -1879,6 +1899,7 @@ export default function AppDelivery() {
                 revScDone += st.reviewed_scratches;
                 revTrue += st.true_scratches;
                 revFalse += st.false_scratches;
+                revUnsure += st.unsure_scratches ?? 0;
                 if (st.done) revDogsDone++;
                 if (st.reviewed_scratches > 0 || st.explicit_done) hasAnyRev = true;
               }
@@ -1925,7 +1946,7 @@ export default function AppDelivery() {
                     </div>
                     {hasAnyRev && (
                       <div style={{ color: isDayFullyConfirmed ? "#95de64" : "#ffd666", marginBottom: 2 }}>
-                        人工复核：{isDayFullyConfirmed ? "🏅 全部狗狗已完全确认" : `已确认 ${revDogsDone}/${totalN} 犬`} · 抓挠已核 {revScDone}/{revScTot} 条（真 {revTrue} · 非 {revFalse}）
+                        人工复核：{isDayFullyConfirmed ? "🏅 全部狗狗已完全确认" : `已确认 ${revDogsDone}/${totalN} 犬`} · 抓挠已核 {revScDone}/{revScTot} 条（真 {revTrue} · 非 {revFalse}{revUnsure > 0 ? ` · 不确定 ${revUnsure}` : ""}）
                       </div>
                     )}
                     {tipLines.map((ln, i) => <div key={i}>{ln}</div>)}
@@ -2273,6 +2294,7 @@ export default function AppDelivery() {
             const revSc = perDogStats.reduce((s, x) => s + x.stat.reviewedScratches, 0);
             const trueSc = perDogStats.reduce((s, x) => s + x.stat.trueScratches, 0);
             const falseSc = perDogStats.reduce((s, x) => s + x.stat.falseScratches, 0);
+            const unsureSc = perDogStats.reduce((s, x) => s + x.stat.unsureScratches, 0);
             const zeroUnconfirmed = perDogStats.filter((x) => x.stat.totalScratches === 0 && !x.stat.done);
             const allDayConfirmed = totDogs > 0 && doneDogs >= totDogs;
             return (
@@ -2289,7 +2311,7 @@ export default function AppDelivery() {
                           key={dKey}
                           title={
                             stat.done
-                              ? `✅ 已完全确认：抓挠 ${stat.reviewedScratches}/${stat.totalScratches}（真抓挠 ${stat.trueScratches} · 非抓挠 ${stat.falseScratches}）`
+                              ? `✅ 已完全确认：抓挠 ${stat.reviewedScratches}/${stat.totalScratches}（真抓挠 ${stat.trueScratches} · 非抓挠 ${stat.falseScratches}${stat.unsureScratches > 0 ? ` · 不确定 ${stat.unsureScratches}` : ""}）`
                               : `待确认 ${Math.max(0, stat.totalScratches - stat.reviewedScratches)} 条（已核 ${stat.reviewedScratches}/${stat.totalScratches}）`
                           }
                         >
@@ -2324,12 +2346,12 @@ export default function AppDelivery() {
                   <Space size={6} wrap>
                     {allDayConfirmed ? (
                       <Tag color="success" style={{ margin: 0, fontWeight: 700, fontSize: 12, padding: "2px 8px" }}>
-                        🏅 本日 {doneDogs}/{totDogs} 犬已完全确认（真抓挠 {trueSc} · 非抓挠 {falseSc}）
+                        🏅 本日 {doneDogs}/{totDogs} 犬已完全确认（真 {trueSc} · 非 {falseSc}{unsureSc > 0 ? ` · 不确定 ${unsureSc}` : ""}）
                       </Tag>
                     ) : (
                       <Tag color={revSc > 0 || doneDogs > 0 ? "gold" : "default"} style={{ margin: 0, fontSize: 12 }}>
                         复核进度：{doneDogs}/{totDogs} 犬完全确认 · 抓挠已核 {revSc}/{totSc} 条
-                        {(trueSc > 0 || falseSc > 0) ? `（真 ${trueSc} / 非 ${falseSc}）` : ""}
+                        {(trueSc > 0 || falseSc > 0 || unsureSc > 0) ? `（真 ${trueSc} / 非 ${falseSc}${unsureSc > 0 ? ` / 不确定 ${unsureSc}` : ""}）` : ""}
                       </Tag>
                     )}
                     {zeroUnconfirmed.length > 0 && (
@@ -2393,15 +2415,16 @@ export default function AppDelivery() {
               ? gapsInRange
               : dog.events.filter((ev) => (cf === -1 || (cf === SLEEP_FILTER ? !!ev.sleep : ev.class_id === cf)) && ev.duration_s >= md && inHours(ev));
             const revCounts = (() => {
-              let pending = 0, sc = 0, nsc = 0;
+              let pending = 0, sc = 0, nsc = 0, un = 0;
               for (const ev of baseFiltered) {
                 if (ev.class_id === NODATA_CLS) continue;
                 const rv = reviewOfEv(ev);
                 if (!rv) pending++;
                 else if (rv.verdict === "scratch") sc++;
                 else if (rv.verdict === "not_scratch") nsc++;
+                else if (rv.verdict === "unsure") un++;
               }
-              return { pending, sc, nsc };
+              return { pending, sc, nsc, un };
             })();
             const filtered = revFilter === "all"
               ? baseFiltered
@@ -2500,7 +2523,7 @@ export default function AppDelivery() {
                       <Space size={4}>
                         <Tag color="success" icon={<CheckCircleFilled />} style={{ margin: 0, fontWeight: 700 }}>
                           {curDogStat.totalScratches > 0
-                            ? `本犬已完全确认（抓挠 ${curDogStat.reviewedScratches}/${curDogStat.totalScratches} · 真 ${curDogStat.trueScratches} / 非 ${curDogStat.falseScratches}）`
+                            ? `本犬已完全确认（抓挠 ${curDogStat.reviewedScratches}/${curDogStat.totalScratches} · 真 ${curDogStat.trueScratches} / 非 ${curDogStat.falseScratches}${curDogStat.unsureScratches > 0 ? ` / 不确定 ${curDogStat.unsureScratches}` : ""}）`
                             : "本犬已确认（0 抓挠）"}
                         </Tag>
                         {curDogStat.explicitDone && curDogStat.reviewedScratches < curDogStat.totalScratches || (curDogStat.totalScratches === 0 && curDogStat.explicitDone) ? (
@@ -2821,7 +2844,7 @@ export default function AppDelivery() {
                         size="small"
                         value={revFilter}
                         onChange={(v) => {
-                          setRevFilter(v as "all" | "pending" | "scratch" | "not_scratch");
+                          setRevFilter(v as "all" | "pending" | "scratch" | "not_scratch" | "unsure");
                           setTablePageMap((o) => ({ ...o, [dKey]: 1 }));
                         }}
                         options={[
@@ -2829,6 +2852,7 @@ export default function AppDelivery() {
                           { label: `⏳ 待确认 (${revCounts.pending})`, value: "pending" },
                           { label: `✓ 抓挠 (${revCounts.sc})`, value: "scratch" },
                           { label: `✗ 非抓挠 (${revCounts.nsc})`, value: "not_scratch" },
+                          { label: `? 不确定 (${revCounts.un})`, value: "unsure" },
                         ]}
                       />
                       <Text type="secondary" style={{ fontSize: 12 }}>共 {filtered.length} 条</Text>
@@ -2916,15 +2940,20 @@ export default function AppDelivery() {
                             );
                           }
                           const isSc = rv.verdict === "scratch";
+                          const isUn = rv.verdict === "unsure";
                           const detailStr = [rv.tags?.join("、"), rv.note].filter(Boolean).join(" · ");
                           return (
-                            <Tooltip title={`${isSc ? "✅ 已确认：抓挠" : "❌ 已确认：非抓挠"}${detailStr ? ` — ${detailStr}` : ""}（点击修改）`}>
+                            <Tooltip title={`${isSc ? "✅ 已确认：抓挠" : isUn ? "❓ 已标记：不确定" : "❌ 已确认：非抓挠"}${detailStr ? ` — ${detailStr}` : ""}（点击修改）`}>
                               <div
                                 onClick={() => void openVideoFor(dog, r, videoList)}
                                 style={{ display: "inline-flex", alignItems: "center", gap: 6, maxWidth: 245, cursor: "pointer" }}
                               >
-                                <Tag color={isSc ? "success" : "error"} icon={isSc ? <CheckCircleFilled /> : <CloseCircleFilled />} style={{ margin: 0, fontWeight: 600 }}>
-                                  {isSc ? "抓挠" : "非抓挠"}
+                                <Tag
+                                  color={isSc ? "success" : isUn ? "processing" : "error"}
+                                  icon={isSc ? <CheckCircleFilled /> : isUn ? <QuestionCircleFilled /> : <CloseCircleFilled />}
+                                  style={{ margin: 0, fontWeight: 600 }}
+                                >
+                                  {isSc ? "抓挠" : isUn ? "不确定" : "非抓挠"}
                                 </Tag>
                                 {detailStr && (
                                   <span style={{ fontSize: 12, color: token.colorTextSecondary, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
@@ -3030,7 +3059,7 @@ export default function AppDelivery() {
           const modalSavedRev = (vidModal.dog && vidModal.ev)
             ? matchEventReview(vidModal.ev, dogReviewsMap.get(`${vidModal.dog.site || data?.site || ""}::${vidModal.dog.dog_name}`) ?? [])
             : null;
-          const quickTagPool = revVerdict === "scratch" ? SCRATCH_QUICK_TAGS : NOT_SCRATCH_QUICK_TAGS;
+          const quickTagPool = revVerdict === "scratch" ? SCRATCH_QUICK_TAGS : revVerdict === "unsure" ? UNSURE_QUICK_TAGS : NOT_SCRATCH_QUICK_TAGS;
           return (
           <div style={{ display: "flex", gap: 16, alignItems: "stretch", flexWrap: "wrap" }}>
           <div style={{ flex: "1 1 740px", minWidth: 0 }}>
@@ -3177,7 +3206,7 @@ export default function AppDelivery() {
               flex: "0 0 336px",
               width: 336,
               background: token.colorFillQuaternary,
-              border: `1px solid ${modalSavedRev ? (modalSavedRev.verdict === "scratch" ? "#52c41a" : "#ff7875") : token.colorBorderSecondary}`,
+              border: `1px solid ${modalSavedRev ? (modalSavedRev.verdict === "scratch" ? "#52c41a" : modalSavedRev.verdict === "unsure" ? "#1677ff" : "#ff7875") : token.colorBorderSecondary}`,
               borderRadius: 8,
               padding: 12,
               display: "flex",
@@ -3190,8 +3219,8 @@ export default function AppDelivery() {
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
                 <Text strong style={{ fontSize: 13.5 }}>📝 人工复核确认</Text>
                 {modalSavedRev ? (
-                  <Tag color={modalSavedRev.verdict === "scratch" ? "success" : "error"} style={{ margin: 0, fontWeight: 700 }}>
-                    {modalSavedRev.verdict === "scratch" ? "✓ 已确认：抓挠" : "✗ 已确认：非抓挠"}
+                  <Tag color={modalSavedRev.verdict === "scratch" ? "success" : modalSavedRev.verdict === "unsure" ? "processing" : "error"} style={{ margin: 0, fontWeight: 700 }}>
+                    {modalSavedRev.verdict === "scratch" ? "✓ 已确认：抓挠" : modalSavedRev.verdict === "unsure" ? "? 已标记：不确定" : "✗ 已确认：非抓挠"}
                   </Tag>
                 ) : (
                   <Tag color="warning" style={{ margin: 0 }}>⏳ 待确认</Tag>
@@ -3218,24 +3247,24 @@ export default function AppDelivery() {
                     </b>
                   </span>
                   <span style={{ fontSize: 11, color: token.colorTextSecondary }}>
-                    {modalDogStat.done ? "🏅 本犬已全确认" : `真${modalDogStat.trueScratches} · 非${modalDogStat.falseScratches}`}
+                    {modalDogStat.done ? "🏅 本犬已全确认" : `真${modalDogStat.trueScratches} · 非${modalDogStat.falseScratches}${modalDogStat.unsureScratches > 0 ? ` · 不确定${modalDogStat.unsureScratches}` : ""}`}
                   </span>
                 </div>
               )}
 
               <div>
                 <div style={{ fontSize: 12, color: token.colorTextSecondary, marginBottom: 6 }}>
-                  1. 选择结论（点击即保存，快捷键 <Tag style={{ margin: 0, fontSize: 11 }}>1</Tag> 抓挠 / <Tag style={{ margin: 0, fontSize: 11 }}>2</Tag> 非抓挠）：
+                  1. 选择结论（点击即保存，快捷键 <Tag style={{ margin: 0, fontSize: 11 }}>1</Tag> 抓挠 / <Tag style={{ margin: 0, fontSize: 11 }}>2</Tag> 非抓挠 / <Tag style={{ margin: 0, fontSize: 11 }}>3</Tag> 不确定）：
                 </div>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 6 }}>
                   <Button
                     size="middle"
                     loading={revSaving && revVerdict === "scratch"}
                     icon={<CheckCircleFilled />}
                     style={
                       revVerdict === "scratch"
-                        ? { background: "#389e0d", borderColor: "#52c41a", color: "#fff", fontWeight: 700, height: 38 }
-                        : { borderColor: "rgba(82,196,26,0.55)", color: "#73d13d", height: 38 }
+                        ? { background: "#389e0d", borderColor: "#52c41a", color: "#fff", fontWeight: 700, height: 38, padding: "0 6px" }
+                        : { borderColor: "rgba(82,196,26,0.55)", color: "#73d13d", height: 38, padding: "0 6px" }
                     }
                     onClick={() => {
                       const keep = revTags.filter((t) => SCRATCH_QUICK_TAGS.includes(t));
@@ -3244,7 +3273,7 @@ export default function AppDelivery() {
                       void saveModalReview("scratch", keep, revNote, false);
                     }}
                   >
-                    确认是抓挠
+                    抓挠
                   </Button>
                   <Button
                     size="middle"
@@ -3252,8 +3281,8 @@ export default function AppDelivery() {
                     icon={<CloseCircleFilled />}
                     style={
                       revVerdict === "not_scratch"
-                        ? { background: "#cf1322", borderColor: "#ff4d4f", color: "#fff", fontWeight: 700, height: 38 }
-                        : { borderColor: "rgba(255,77,79,0.55)", color: "#ff7875", height: 38 }
+                        ? { background: "#cf1322", borderColor: "#ff4d4f", color: "#fff", fontWeight: 700, height: 38, padding: "0 6px" }
+                        : { borderColor: "rgba(255,77,79,0.55)", color: "#ff7875", height: 38, padding: "0 6px" }
                     }
                     onClick={() => {
                       const keep = revTags.filter((t) => NOT_SCRATCH_QUICK_TAGS.includes(t));
@@ -3262,7 +3291,25 @@ export default function AppDelivery() {
                       void saveModalReview("not_scratch", keep, revNote, false);
                     }}
                   >
-                    非抓挠 (误报)
+                    非抓挠
+                  </Button>
+                  <Button
+                    size="middle"
+                    loading={revSaving && revVerdict === "unsure"}
+                    icon={<QuestionCircleFilled />}
+                    style={
+                      revVerdict === "unsure"
+                        ? { background: "#0958d9", borderColor: "#4096ff", color: "#fff", fontWeight: 700, height: 38, padding: "0 6px" }
+                        : { borderColor: "rgba(22,119,255,0.55)", color: "#69b1ff", height: 38, padding: "0 6px" }
+                    }
+                    onClick={() => {
+                      const keep = revTags.filter((t) => UNSURE_QUICK_TAGS.includes(t));
+                      setRevVerdict("unsure");
+                      setRevTags(keep);
+                      void saveModalReview("unsure", keep, revNote, false);
+                    }}
+                  >
+                    不确定
                   </Button>
                 </div>
               </div>
@@ -3274,11 +3321,11 @@ export default function AppDelivery() {
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
                   {quickTagPool.map((tg) => {
                     const on = revTags.includes(tg);
-                    const autoVerdict: "scratch" | "not_scratch" = revVerdict || (SCRATCH_QUICK_TAGS.includes(tg) ? "scratch" : "not_scratch");
+                    const autoVerdict: "scratch" | "not_scratch" | "unsure" = revVerdict || (SCRATCH_QUICK_TAGS.includes(tg) ? "scratch" : UNSURE_QUICK_TAGS.includes(tg) ? "unsure" : "not_scratch");
                     return (
                       <Tag
                         key={tg}
-                        color={on ? (autoVerdict === "scratch" ? "success" : "volcano") : undefined}
+                        color={on ? (autoVerdict === "scratch" ? "success" : autoVerdict === "unsure" ? "processing" : "volcano") : undefined}
                         style={{
                           margin: 0,
                           cursor: "pointer",
@@ -3329,7 +3376,7 @@ export default function AppDelivery() {
                 icon={<StepForwardOutlined />}
                 onClick={() => {
                   if (!revVerdict) {
-                    message.warning("请先选择「确认是抓挠」或「非抓挠 (误报)」");
+                    message.warning("请先选择「抓挠」、「非抓挠」或「不确定」");
                     return;
                   }
                   void saveModalReview(revVerdict, revTags, revNote, true);
