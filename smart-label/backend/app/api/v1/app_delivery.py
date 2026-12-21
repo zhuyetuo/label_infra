@@ -648,11 +648,12 @@ class VideoEnhanceIn(BaseModel):
     ss: float
     t: float
     mode: str = Field(..., pattern="^(phys|sr)$")
+    roi: dict | None = None
 
 
 @router.post("/video-enhance")
 async def prepare_video_enhance(body: VideoEnhanceIn):
-    """按需对当前事件短片（8~40s）执行物理低光增强或 GPU AI 超分，结果缓存在共享目录。"""
+    """按需对当前事件短片（8~40s）执行物理低光增强或 GPU AI 超分（支持局部放大 ROI），结果缓存在共享目录。"""
     import httpx
     if not body.rel.startswith("data_raw/") or ".." in body.rel:
         raise HTTPException(403, "非法路径")
@@ -662,7 +663,7 @@ async def prepare_video_enhance(body: VideoEnhanceIn):
         async with httpx.AsyncClient(timeout=180.0) as client:
             resp = await client.post(
                 f"{LABEL_SERVICE_URL}/api/v1/video/enhance",
-                json={"src_rel": body.rel, "ss": ss, "length": length, "mode": body.mode},
+                json={"src_rel": body.rel, "ss": ss, "length": length, "mode": body.mode, "roi": body.roi},
             )
     except Exception as e:
         raise HTTPException(502, f"增强服务连接失败：{e}")
@@ -683,6 +684,7 @@ async def prepare_video_enhance(body: VideoEnhanceIn):
     return ok({
         "video_url": f"/api/v1/app-delivery/video-enhance-file?{qs}",
         "mode": body.mode,
+        "roi": bool(res.get("roi")),
         "cached": bool(res.get("cached")),
         "elapsed_s": res.get("elapsed_s", 0.0),
         "width": res.get("width"),

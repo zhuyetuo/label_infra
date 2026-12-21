@@ -625,13 +625,16 @@ export default function AppDelivery() {
   // 暗部增强（SVG 伽马曲线实时提亮暗部、不爆亮高光，纯前端 GPU 渲染、零延迟）
   const [darkBoost, setDarkBoost] = useState<"off" | "mid" | "high">("off");
   const [sharpenOn, setSharpenOn] = useState<boolean>(false);
-  // 按需后端增强对比：原片 / 物理增强(零脑补) / AI 超分(Real-ESRGAN)
+  // 按需后端增强对比：原片 / 物理增强(零脑补) / AI 超分(Real-ESRGAN)，支持只增强当前局部放大视野
   type EnhMode = "orig" | "phys" | "sr";
-  type EnhEntry = { video_url: string; mode: "phys" | "sr"; cached: boolean; elapsed_s: number; width?: number; height?: number; size_kb?: number };
+  type EnhRoi = { x: number; y: number; w: number; h: number };
+  type EnhEntry = { video_url: string; mode: "phys" | "sr"; roi?: boolean; cached: boolean; elapsed_s: number; width?: number; height?: number; size_kb?: number };
   const [enhMode, setEnhMode] = useState<EnhMode>("orig");
   const [enhLoading, setEnhLoading] = useState<boolean>(false);
   const [enhInfo, setEnhInfo] = useState<EnhEntry | null>(null);
   const enhCacheRef = useRef<Map<string, EnhEntry>>(new Map());
+  const enhRoiRef = useRef<EnhRoi | null>(null);
+  const zoomStateRef = useRef<{ scale: number; tx: number; ty: number; w: number; h: number }>({ scale: 1, tx: 0, ty: 0, w: 0, h: 0 });
   const pendingSeekRelRef = useRef<number | null>(null);
   const requestEnhance = async (
     targetMode: EnhMode,
@@ -650,7 +653,29 @@ export default function AppDelivery() {
     if (targetMode === "orig") {
       setEnhMode("orig");
       setEnhInfo(null);
+      enhRoiRef.current = null;
       return;
+    }
+    // 如果当前在「原片」且已经局部放大，就只裁剪并增强当前放大视野 ROI；
+    // 如果已经在看局部增强片段，phys <-> sr 互切时沿用同一块 ROI 方便同框对比！
+    let useRoi: EnhRoi | null = enhRoiRef.current;
+    if (enhMode === "orig") {
+      const zs = zoomStateRef.current;
+      if (zs.scale > 1.08 && zs.w > 20 && zs.h > 20) {
+        const rw = Math.min(1, Math.max(0.08, 1 / zs.scale));
+        const rh = Math.min(1, Math.max(0.08, 1 / zs.scale));
+        const rx = Math.max(0, Math.min(1 - rw, 0.5 - zs.tx / (zs.w * zs.scale) - rw / 2));
+        const ry = Math.max(0, Math.min(1 - rh, 0.5 - zs.ty / (zs.h * zs.scale) - rh / 2));
+        useRoi = {
+          x: Math.round(rx * 1000) / 1000,
+          y: Math.round(ry * 1000) / 1000,
+          w: Math.round(rw * 1000) / 1000,
+          h: Math.round(rh * 1000) / 1000,
+        };
+      } else {
+        useRoi = null;
+      }
+      enhRoiRef.current = useRoi;
     }
     const qsIdx = curCam.video_url.indexOf("?");
     const rel = qsIdx >= 0 ? new URLSearchParams(curCam.video_url.slice(qsIdx + 1)).get("rel") || "" : "";
@@ -660,7 +685,8 @@ export default function AppDelivery() {
     }
     const winStart = Math.max(0, Number(((curCam.clip_base_s || 0) + segStart).toFixed(2)));
     const winLen = Math.min(40, Math.max(2, Number((segEnd - segStart).toFixed(2))));
-    const ckey = `${targetMode}|${rel}|${winStart}|${winLen}`;
+    const roiTag = useRoi ? `${useRoi.x},${useRoi.y},${useRoi.w},${useRoi.h}` : "full";
+    const ckey = `${targetMode}|${roiTag}|${rel}|${winStart}|${winLen}`;
     const hit = enhCacheRef.current.get(ckey);
     if (hit) {
       setEnhInfo(hit);
@@ -671,16 +697,17 @@ export default function AppDelivery() {
     try {
       const res = await request.post<never, EnhEntry>(
         "/app-delivery/video-enhance",
-        { rel, ss: winStart, t: winLen, mode: targetMode },
+        { rel, ss: winStart, t: winLen, mode: targetMode, roi: useRoi },
         { timeout: 180_000 },
       );
       enhCacheRef.current.set(ckey, res);
       setEnhInfo(res);
       setEnhMode(targetMode);
+      const scopeTxt = res.roi ? "局部" : "全画面";
       message.success(
         targetMode === "phys"
-          ? `物理增强完成（零脑补${res.cached ? " · 命中缓存" : ` · ${res.elapsed_s}s`}）`
-          : `AI 超分完成（${res.width ?? ""}×${res.height ?? ""}${res.cached ? " · 命中缓存" : ` · ${res.elapsed_s}s`}）`,
+          ? `${scopeTxt}物理增强完成（零脑补${res.cached ? " · 命中缓存" : ` · ${res.elapsed_s}s`}）`
+          : `${scopeTxt} AI 超分完成（${res.width ?? ""}×${res.height ?? ""}${res.cached ? " · 命中缓存" : ` · ${res.elapsed_s}s`}）`,
       );
     } catch (e) {
       message.error(`视频增强失败：${errMsg(e)}`);
@@ -691,6 +718,7 @@ export default function AppDelivery() {
   useEffect(() => {
     setEnhMode("orig");
     setEnhInfo(null);
+    enhRoiRef.current = null;
     pendingSeekRelRef.current = null;
   }, [vidModal.ev?.seq, vidModal.activeCam, vidModal.dog?.dog_name, vidModal.open]);
   useEffect(() => {
@@ -720,6 +748,13 @@ export default function AppDelivery() {
       video.style.transform = `translate(${state.tx}px, ${state.ty}px) scale(${state.scale})`;
       wrapper.style.cursor = cur;
       video.style.cursor = cur;
+      zoomStateRef.current = {
+        scale: state.scale,
+        tx: state.tx,
+        ty: state.ty,
+        w: wrapper.clientWidth,
+        h: wrapper.clientHeight,
+      };
       setVidZoom(Math.round(state.scale * 10) / 10);
     };
     apply(false);
@@ -838,9 +873,10 @@ export default function AppDelivery() {
       const v = videoRef.current, g = segRef.current;
       if (v && g && g.e > g.s && !v.seeking && v.readyState >= 1) {
         const end = Number.isFinite(v.duration) ? Math.min(g.e, v.duration) : g.e;
-        if (v.currentTime >= end || v.currentTime < g.s - 0.05) {
+        const hitEnd = v.ended || v.currentTime >= end - 0.04;
+        if (hitEnd || v.currentTime < g.s - 0.05) {
           v.currentTime = g.s;
-          if (v.paused && v.currentTime >= end) void v.play().catch(() => {});
+          if (hitEnd && v.paused) void v.play().catch(() => {});
         }
       }
       raf = requestAnimationFrame(tick);
@@ -3310,6 +3346,7 @@ export default function AppDelivery() {
                     {enhLoading && <Spin size="small" />}
                     {!enhLoading && enhActive && enhInfo && (
                       <Tag color={enhInfo.mode === "phys" ? "cyan" : "purple"} style={{ margin: 0, fontSize: 10.5, whiteSpace: "nowrap" }}>
+                        {enhInfo.roi ? "局部 · " : ""}
                         {enhInfo.mode === "phys" ? "零脑补" : `${enhInfo.width ?? ""}×${enhInfo.height ?? ""}`}
                         {enhInfo.cached ? " · 缓存" : ` · ${enhInfo.elapsed_s}s`}
                       </Tag>
@@ -3382,6 +3419,7 @@ export default function AppDelivery() {
                 src={activeVideoSrc}
                 controls
                 autoPlay
+                loop={loopSeg && enhActive}
                 style={{
                   width: "100%",
                   maxHeight: 460,
