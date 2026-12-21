@@ -1176,10 +1176,15 @@ export default function AppDelivery() {
       setNewTagInput("");
       setAddingTag(false);
       const nextTags = revTags.includes(clean) ? revTags : [...revTags, clean];
+      const trimmedNote = revNote.trim();
+      const nextNote = trimmedNote.includes(clean)
+        ? revNote
+        : (trimmedNote ? `${trimmedNote}；${clean}` : clean);
       setRevVerdict(targetVerdict);
       setRevTags(nextTags);
-      void saveModalReview(targetVerdict, nextTags, revNote, false);
-      message.success(`已添加快捷标签「${clean}」`);
+      setRevNote(nextNote);
+      void saveModalReview(targetVerdict, nextTags, nextNote, false);
+      message.success(`已添加并填入说明：「${clean}」`);
     } catch (e) {
       message.error(`添加标签失败：${errMsg(e)}`);
     }
@@ -3416,14 +3421,34 @@ export default function AppDelivery() {
                           cursor: "pointer",
                           userSelect: "none",
                           fontSize: 11.5,
-                          padding: "1px 6px",
+                          padding: "2px 6px",
                           borderStyle: on ? "solid" : "dashed",
+                          whiteSpace: isCustom ? "normal" : "nowrap",
+                          lineHeight: 1.35,
+                          maxWidth: "100%",
                         }}
                         onClick={() => {
                           const nextT = on ? revTags.filter((x) => x !== tg) : [...revTags, tg];
+                          let nextNote = revNote;
+                          if (isCustom) {
+                            const cur = revNote.trim();
+                            if (!on) {
+                              if (!cur.includes(tg)) {
+                                nextNote = cur ? `${cur}；${tg}` : tg;
+                              }
+                            } else {
+                              // 取消勾选自定义标签时，顺便从解释说明中移除该段文字
+                              const parts = cur
+                                .split(/[；;]+/)
+                                .map((s) => s.trim())
+                                .filter((s) => s && s !== tg);
+                              nextNote = parts.join("；");
+                            }
+                            setRevNote(nextNote);
+                          }
                           setRevVerdict(autoVerdict);
                           setRevTags(nextT);
-                          void saveModalReview(autoVerdict, nextT, revNote, false);
+                          void saveModalReview(autoVerdict, nextT, nextNote, false);
                         }}
                       >
                         {on ? `✓ ${tg}` : tg}
@@ -3436,9 +3461,9 @@ export default function AppDelivery() {
                         size="small"
                         autoFocus
                         value={newTagInput}
-                        maxLength={24}
-                        placeholder="输入标签名回车"
-                        style={{ width: 120, height: 22, fontSize: 11.5 }}
+                        maxLength={80}
+                        placeholder="输入自定义标签/常用说明回车"
+                        style={{ width: 190, height: 24, fontSize: 11.5 }}
                         onChange={(e) => setNewTagInput(e.target.value)}
                         onPressEnter={() => void handleAddCustomTag()}
                         onKeyDown={(e) => {

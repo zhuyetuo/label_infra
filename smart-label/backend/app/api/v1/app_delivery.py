@@ -1100,6 +1100,6 @@ async def update_custom_tags(body: CustomTagIn):
     clean = (body.tag or "").strip()
     if not clean:
         raise HTTPException(status_code=400, detail="标签名不能为空")
-    if len(clean) > 24:
-        raise HTTPException(status_code=400, detail="标签名最多 24 个字")
+    if len(clean) > 80:
+        raise HTTPException(status_code=400, detail="标签名最多 80 个字")
     return ok(await asyncio.to_thread(_mutate_custom_tags_sync, body.verdict, clean, body.action))
