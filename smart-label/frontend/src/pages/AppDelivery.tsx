@@ -628,7 +628,7 @@ export default function AppDelivery() {
 
   // 视频局部点击放大 3× / 拖拽平移 / 滚轮缩放（与标注页 SyncedVideoGroup 保持一致）
   useEffect(() => {
-    if (!vidModal.open) return;
+    if (!vidModal.open || vidModal.loading) return;
     const wrapper = videoWrapRef.current;
     const video = videoRef.current;
     if (!wrapper || !video) return;
@@ -644,9 +644,11 @@ export default function AppDelivery() {
     };
     const apply = (smooth = false) => {
       clamp();
+      const cur = state.scale > ZOOM_MIN + 0.05 ? "zoom-out" : "zoom-in";
       video.style.transition = smooth ? "transform 0.16s ease-out" : "none";
       video.style.transform = `translate(${state.tx}px, ${state.ty}px) scale(${state.scale})`;
-      wrapper.style.cursor = state.scale > ZOOM_MIN + 0.05 ? "zoom-out" : "zoom-in";
+      wrapper.style.cursor = cur;
+      video.style.cursor = cur;
       setVidZoom(Math.round(state.scale * 10) / 10);
     };
     apply(false);
@@ -693,6 +695,7 @@ export default function AppDelivery() {
       if (state.scale > ZOOM_MIN + 0.05) {
         dragging = true;
         wrapper.style.cursor = "grabbing";
+        video.style.cursor = "grabbing";
         e.preventDefault();
       }
     };
@@ -751,8 +754,9 @@ export default function AppDelivery() {
       wrapper.removeEventListener("dblclick", onDblClick, true);
       video.style.transform = "";
       video.style.transition = "";
+      video.style.cursor = "";
     };
-  }, [vidModal.open, vidModal.activeCam, vidModal.idx, vidModal.info]);
+  }, [vidModal.open, vidModal.loading, vidModal.activeCam, vidModal.idx, vidModal.ev?.seq, vidModal.info]);
   // 循环本段：逐帧检查（timeupdate 只有 ~4 次/秒，16× 时会冲出去好几秒），
   // 到事件结束就跳回事件开始；拖到事件外面也拉回来
   const segRef = useRef<{ s: number; e: number } | null>(null);
