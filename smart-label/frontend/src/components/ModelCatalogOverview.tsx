@@ -262,6 +262,18 @@ interface EdgeTierRow {
 
 const EDGE_TIER_ROWS: EdgeTierRow[] = [
   {
+    key: "ssl_v5_d48", tier: "👑 SSL-v5-d48（App端侧主力·50Hz 纯3轴）", winIo: "16s · M2M (流式)",
+    flash: "39.7~43.8 KB (17.5%)", ram: "8.8KB 缓冲 (~13–16KB)", macs: "36.0K/80ms (0.45M/s)", latency: "~4.5–9 ms / 80ms*", power: "~0.9–1.6 mAh/天*",
+    f1_03: "78.3% (#23=86.3%)", f1_05: "73.7%", boundary: "防误报76/746 · 行走0/100",
+    prosCons: "13套零泄漏总冠军！#33行走0/100、#35静止0/80、#36快步扒笼1/71，12-19端侧误报拦14/15；*功耗/耗时为理论估算，待导出int8纯C上板实测", rec: "star",
+  },
+  {
+    key: "ssl_v5_d32", tier: "🚀 SSL-v5-d32（App端侧极小·50Hz 纯3轴）", winIo: "16s · M2M (流式)",
+    flash: "20.6~22.2 KB (8.9%)", ram: "5.9KB 缓冲 (~9–12KB)", macs: "16.9K/80ms (0.21M/s)", latency: "~2.1–4.2 ms / 80ms*", power: "~0.5–0.9 mAh/天*",
+    f1_03: "76.6% (#23=84.7%)", f1_05: "72.3%", boundary: "防误报72/746 · 行走0/100",
+    prosCons: "Flash/算力仅 d48 一半，9套防误报更低(72/746)，直压 <1 mAh/天，为 BLE/OTA/飞轮留足余量；*待导出int8纯C上板实测", rec: "star",
+  },
+  {
     key: "s4cls", tier: "🏆 Tiny-MSTCN-s-4cls（4类专精单模·新冠军）", winIo: "2s · M2O",
     flash: "16.4 KB (6.6%)", ram: "6.2 KB (12.4%)", macs: "0.44M (440K)", latency: "~14 ms (7%)", power: "0.81 mAh/天",
     f1_03: "77.0% (FP仅35)", f1_05: "69.2% (s=0.50)", boundary: "IoU 0.83 · 0.38/0.34s · 0.92×",
@@ -413,7 +425,7 @@ export default function ModelCatalogOverview() {
 
       <Card
         size="small"
-        title="二、端侧 Tiny-MSTCN 同架构不同尺寸与窗口规格选型表（GR5515 预算：Flash ≤250KB / RAM ≤50KB / 耗时 ≤200ms / AI ≤1mAh/天）"
+        title="二、端侧 Tiny-MSTCN / SSL-v5 同架构不同尺寸与窗口规格选型表（GR5515 预算：Flash ≤250KB / RAM ≤50KB / 耗时 ≤200ms / AI ≤1mAh/天）"
       >
         <Table
           size="small"
