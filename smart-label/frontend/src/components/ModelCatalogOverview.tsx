@@ -262,13 +262,13 @@ interface EdgeTierRow {
 
 const EDGE_TIER_ROWS: EdgeTierRow[] = [
   {
-    key: "mlgate_v5_d48", tier: "⚡ ML哨兵(3.2KB) + SSL-v5-d48（两级级联·推荐量产）", winIo: "0.64s树 → 16s M2M",
+    key: "mlgate_v5_d48", tier: "⚡ LightGBM(15树·3.2KB) + SSL-v5-d48（两级级联·推荐量产）", winIo: "0.64s LGBM → 16s M2M",
     flash: "47.0 KB (18.8%)", ram: "8.8KB 缓冲 (~13–16KB)", macs: "常驻128点FFT+15树 / 按需d48", latency: "常驻<0.25ms / 唤醒4.5–9ms", power: "常规0.13–0.39 / 重度≤0.90 mAh/天*",
     f1_03: "77.2% (#33行走0/100)", f1_05: "73.7% (+0.3pp)", boundary: "防误报78/746 · 12-19拦14/15",
     prosCons: "按12h活动+178狗·天抓挠分布实测：常规犬(抓挠≤10m/天,唤醒0.6~1h) 0.13~0.39mAh/天；重度瘙痒极值犬(小黄27m/228次,唤醒1.8~2.5h) 0.35~0.90mAh/天(较单模2~4.1mAh省78%~90%)，已上 App 数据交付", rec: "star",
   },
   {
-    key: "mlgate_v5_d32", tier: "⚡ ML哨兵(3.2KB) + SSL-v5-d32（极小两级级联·0掉召回）", winIo: "0.64s树 → 16s M2M",
+    key: "mlgate_v5_d32", tier: "⚡ LightGBM(15树·3.2KB) + SSL-v5-d32（极小两级级联·0掉召回）", winIo: "0.64s LGBM → 16s M2M",
     flash: "25.4 KB (10.2%)", ram: "5.9KB 缓冲 (~9–12KB)", macs: "常驻128点FFT+15树 / 按需d32", latency: "常驻<0.25ms / 唤醒2.1–4.2ms", power: "常规0.08–0.21 / 重度≤0.35 mAh/天*",
     f1_03: "77.0% (+0.1pp, TP212/212)", f1_05: "73.0% (+0.1pp)", boundary: "防误报72/746 · 行走0/100",
     prosCons: "212条真抓挠 0 漏检！按12h活动实测：常规犬(唤醒0.4~1h) 0.08~0.21mAh/天；重度瘙痒极值犬(27m/228次,唤醒1.6~1.9h) 也仅 0.17~0.35mAh/天(稳压<0.4mAh)，已上 App 数据交付", rec: "star",
