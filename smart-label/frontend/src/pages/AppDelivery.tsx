@@ -624,6 +624,7 @@ export default function AppDelivery() {
   });
   // 暗部增强（SVG 伽马曲线实时提亮暗部、不爆亮高光，纯前端 GPU 渲染、零延迟）
   const [darkBoost, setDarkBoost] = useState<"off" | "mid" | "high">("off");
+  const [sharpenOn, setSharpenOn] = useState<boolean>(false);
   useEffect(() => {
     if (videoRef.current) videoRef.current.playbackRate = playRate;
   }, [playRate]);
@@ -3177,14 +3178,18 @@ export default function AppDelivery() {
                   文件：{curCam.filename}（事件在视频 {(segStart + (curCam.clip_base_s || 0)).toFixed(1)}s – {(segEnd + (curCam.clip_base_s || 0)).toFixed(1)}s）
                 </Text>
               </Space>
-              <Space size={6}>
+              <Space size={[6, 6]} wrap align="center" style={{ width: "100%" }}>
                 <Segmented
                   size="small"
                   value={playRate}
                   onChange={(v) => { const r = Number(v); setPlayRate(r); localStorage.setItem(RATE_KEY, String(r)); }}
                   options={[0.5, 1, 2, 4, 8, 16].map((r) => ({ label: `${r}×`, value: r }))}
                 />
-                <Checkbox checked={loopSeg} onChange={(e) => { setLoopSeg(e.target.checked); localStorage.setItem(LOOP_KEY, e.target.checked ? "1" : "0"); }}>
+                <Checkbox
+                  style={{ whiteSpace: "nowrap", marginInlineEnd: 2 }}
+                  checked={loopSeg}
+                  onChange={(e) => { setLoopSeg(e.target.checked); localStorage.setItem(LOOP_KEY, e.target.checked ? "1" : "0"); }}
+                >
                   循环本段
                 </Checkbox>
                 <Button size="small" onClick={() => { if (videoRef.current) { videoRef.current.currentTime = segStart; void videoRef.current.play(); } }}>
@@ -3208,8 +3213,17 @@ export default function AppDelivery() {
                     ]}
                   />
                 </Tooltip>
+                <Tooltip title="实时边缘锐化（不脑补假细节），配合 3× 放大更容易看清动作轮廓">
+                  <Checkbox
+                    style={{ whiteSpace: "nowrap" }}
+                    checked={sharpenOn}
+                    onChange={(e) => setSharpenOn(e.target.checked)}
+                  >
+                    锐化
+                  </Checkbox>
+                </Tooltip>
                 {vidModal.dog && vidModal.list.length > 1 && (
-                  <>
+                  <Space size={4} style={{ marginLeft: "auto" }}>
                     <Button
                       size="small"
                       icon={<StepBackwardOutlined />}
@@ -3226,7 +3240,7 @@ export default function AppDelivery() {
                     >
                       下一条
                     </Button>
-                  </>
+                  </Space>
                 )}
               </Space>
             </div>
@@ -3259,6 +3273,13 @@ export default function AppDelivery() {
                       <feFuncB type="gamma" amplitude="1.32" exponent="0.40" offset="0.04" />
                     </feComponentTransfer>
                   </filter>
+                  <filter id="ad-sharpen" colorInterpolationFilters="sRGB">
+                    <feConvolveMatrix
+                      order="3"
+                      preserveAlpha="true"
+                      kernelMatrix="0 -0.8 0 -0.8 4.2 -0.8 0 -0.8 0"
+                    />
+                  </filter>
                 </defs>
               </svg>
               <video
@@ -3273,12 +3294,14 @@ export default function AppDelivery() {
                   display: "block",
                   background: "#000",
                   transformOrigin: "center center",
-                  filter:
+                  filter: [
                     darkBoost === "high"
                       ? "url(#ad-gamma-high) contrast(1.16) saturate(1.1)"
                       : darkBoost === "mid"
                         ? "url(#ad-gamma-mid) contrast(1.08)"
-                        : undefined,
+                        : "",
+                    sharpenOn ? "url(#ad-sharpen)" : "",
+                  ].filter(Boolean).join(" ") || undefined,
                 }}
                 onLoadedMetadata={(e) => {
                   e.currentTarget.playbackRate = playRate;
