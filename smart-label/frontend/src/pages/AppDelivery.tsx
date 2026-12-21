@@ -869,7 +869,7 @@ export default function AppDelivery() {
   const locCacheRef = useRef(new Map<string, { at: number; pr: Promise<LocateInfo> }>());
   const blobUrlRef = useRef(new Map<string, string>());
   const locateEv = (dog: DogDelivery, ev: DeliveryEvent): Promise<LocateInfo> => {
-    const date = data?.date ?? "";
+    const date = ev.start_time?.slice(0, 10) || data?.date || "";
     const site = dog.site || data?.site || "";
     const key = `${date}|${site}|${dog.dog_name}|${ev.start_ts}|${ev.duration_s}|${ev.source_imu || ""}`;
     const hit = locCacheRef.current.get(key);
@@ -917,7 +917,7 @@ export default function AppDelivery() {
             .catch(() => blobUrlRef.current.delete(u));
         }
         void loadImuWindow({
-          date: data.date,
+          date: ev.start_time?.slice(0, 10) || data.date,
           site: dog.site || data.site,
           imu: ev.source_imu || info.imu,
           start_ts: ev.start_ts,
@@ -1307,10 +1307,11 @@ export default function AppDelivery() {
     const dogObj = vidModal.dog;
     const evObj = vidModal.ev;
     const st = dogObj.site || data.site || "";
+    const evDate = evObj.start_time?.slice(0, 10) || data.date;
     setRevSaving(true);
     try {
       const updated = await request.post<never, DateReviewsPayload>("/app-delivery/reviews", {
-        date: data.date,
+        date: evDate,
         site: st,
         dog_name: dogObj.dog_name,
         start_ts: evObj.start_ts,
@@ -1524,6 +1525,7 @@ export default function AppDelivery() {
 
   const handleSiteChange = (v: string) => {
     setSiteFilter(v);
+    setVidModal((o) => ({ ...o, open: false }));
     const nextCards = buildMergedDays(days, v);
     const match = nextCards.find((x) => x.date === selectedDate) ?? nextCards[0];
     if (match) {
@@ -1541,6 +1543,7 @@ export default function AppDelivery() {
   const pickDay = (d: MergedDayCard) => {
     setSelectedDate(d.date);
     setSelectedDogs(d.dogs.map((x) => x.key));
+    setVidModal((o) => ({ ...o, open: false }));
     if (d.cached_dogs > 0) {
       const cachedKeys = d.dogs.filter((x) => x.cached).map((x) => x.key);
       void runGenerateFor(d, cachedKeys, false, true);
@@ -3265,7 +3268,7 @@ export default function AppDelivery() {
               const we = Math.min(ws + vidModal.ev.duration_s, ws + 900);
               return (
                 <DeliveryImuWave
-                  date={data?.date ?? ""}
+                  date={vidModal.ev.start_time?.slice(0, 10) || data?.date || ""}
                   site={vidModal.dog?.site || data?.site || ""}
                   imu={vidModal.ev.source_imu || curCam.imu}
                   winStartTs={ws}
