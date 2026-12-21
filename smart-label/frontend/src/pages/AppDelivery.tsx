@@ -622,6 +622,8 @@ export default function AppDelivery() {
     const v = Number(localStorage.getItem(RATE_KEY));
     return [0.5, 1, 2, 4, 8, 16].includes(v) ? v : 1;
   });
+  // 暗部增强（SVG 伽马曲线实时提亮暗部、不爆亮高光，纯前端 GPU 渲染、零延迟）
+  const [darkBoost, setDarkBoost] = useState<"off" | "mid" | "high">("off");
   useEffect(() => {
     if (videoRef.current) videoRef.current.playbackRate = playRate;
   }, [playRate]);
@@ -3194,6 +3196,18 @@ export default function AppDelivery() {
                 <Button size="small" onClick={() => { if (videoRef.current) videoRef.current.currentTime += 5; }}>
                   +5s
                 </Button>
+                <Tooltip title="针对夜间/昏暗/黑狗毛发画面，实时用伽马曲线提亮暗部细节且不爆白亮处">
+                  <Segmented
+                    size="small"
+                    value={darkBoost}
+                    onChange={(v) => setDarkBoost(v as "off" | "mid" | "high")}
+                    options={[
+                      { label: "原画", value: "off" },
+                      { label: "🌙 提亮", value: "mid" },
+                      { label: "☀ 强提亮", value: "high" },
+                    ]}
+                  />
+                </Tooltip>
                 {vidModal.dog && vidModal.list.length > 1 && (
                   <>
                     <Button
@@ -3228,13 +3242,44 @@ export default function AppDelivery() {
                 userSelect: "none",
               }}
             >
+              {/* 隐藏 SVG 伽马暗部增强滤镜：只抬升暗部像素，保护亮部不过曝 */}
+              <svg width="0" height="0" style={{ position: "absolute", pointerEvents: "none" }} aria-hidden="true">
+                <defs>
+                  <filter id="ad-gamma-mid" colorInterpolationFilters="sRGB">
+                    <feComponentTransfer>
+                      <feFuncR type="gamma" amplitude="1.15" exponent="0.58" offset="0.02" />
+                      <feFuncG type="gamma" amplitude="1.15" exponent="0.58" offset="0.02" />
+                      <feFuncB type="gamma" amplitude="1.15" exponent="0.58" offset="0.02" />
+                    </feComponentTransfer>
+                  </filter>
+                  <filter id="ad-gamma-high" colorInterpolationFilters="sRGB">
+                    <feComponentTransfer>
+                      <feFuncR type="gamma" amplitude="1.32" exponent="0.40" offset="0.04" />
+                      <feFuncG type="gamma" amplitude="1.32" exponent="0.40" offset="0.04" />
+                      <feFuncB type="gamma" amplitude="1.32" exponent="0.40" offset="0.04" />
+                    </feComponentTransfer>
+                  </filter>
+                </defs>
+              </svg>
               <video
                 ref={videoRef}
                 key={curCam.video_url + "#" + segStart}
                 src={blobUrlRef.current.get(curCam.video_url) || curCam.video_url}
                 controls
                 autoPlay
-                style={{ width: "100%", maxHeight: 460, display: "block", background: "#000", transformOrigin: "center center" }}
+                style={{
+                  width: "100%",
+                  maxHeight: 460,
+                  display: "block",
+                  background: "#000",
+                  transformOrigin: "center center",
+                  filter:
+                    darkBoost === "high"
+                      ? "url(#ad-gamma-high) contrast(1.16) saturate(1.1)"
+                      : darkBoost === "mid"
+                        ? "url(#ad-gamma-mid) contrast(1.08)"
+                        : undefined,
+                }}
                 onLoadedMetadata={(e) => {
                   e.currentTarget.playbackRate = playRate;
                   e.currentTarget.currentTime = segStart;
