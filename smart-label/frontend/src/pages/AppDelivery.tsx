@@ -625,6 +625,74 @@ export default function AppDelivery() {
   // 暗部增强（SVG 伽马曲线实时提亮暗部、不爆亮高光，纯前端 GPU 渲染、零延迟）
   const [darkBoost, setDarkBoost] = useState<"off" | "mid" | "high">("off");
   const [sharpenOn, setSharpenOn] = useState<boolean>(false);
+  // 按需后端增强对比：原片 / 物理增强(零脑补) / AI 超分(Real-ESRGAN)
+  type EnhMode = "orig" | "phys" | "sr";
+  type EnhEntry = { video_url: string; mode: "phys" | "sr"; cached: boolean; elapsed_s: number; width?: number; height?: number; size_kb?: number };
+  const [enhMode, setEnhMode] = useState<EnhMode>("orig");
+  const [enhLoading, setEnhLoading] = useState<boolean>(false);
+  const [enhInfo, setEnhInfo] = useState<EnhEntry | null>(null);
+  const enhCacheRef = useRef<Map<string, EnhEntry>>(new Map());
+  const pendingSeekRelRef = useRef<number | null>(null);
+  const requestEnhance = async (
+    targetMode: EnhMode,
+    curCam: { video_url: string; clip_base_s?: number; event_offset_s: number; end_offset_s: number },
+    segStart: number,
+    segEnd: number,
+  ) => {
+    // 切换前记住当前事件内相对秒数，切过去保持同一帧对比
+    const v = videoRef.current;
+    if (v && Number.isFinite(v.currentTime)) {
+      const curBase = enhMode !== "orig" && enhInfo ? 0 : segStart;
+      pendingSeekRelRef.current = Math.max(0, v.currentTime - curBase);
+    } else {
+      pendingSeekRelRef.current = null;
+    }
+    if (targetMode === "orig") {
+      setEnhMode("orig");
+      setEnhInfo(null);
+      return;
+    }
+    const qsIdx = curCam.video_url.indexOf("?");
+    const rel = qsIdx >= 0 ? new URLSearchParams(curCam.video_url.slice(qsIdx + 1)).get("rel") || "" : "";
+    if (!rel) {
+      message.warning("无法解析视频路径");
+      return;
+    }
+    const winStart = Math.max(0, Number(((curCam.clip_base_s || 0) + segStart).toFixed(2)));
+    const winLen = Math.min(40, Math.max(2, Number((segEnd - segStart).toFixed(2))));
+    const ckey = `${targetMode}|${rel}|${winStart}|${winLen}`;
+    const hit = enhCacheRef.current.get(ckey);
+    if (hit) {
+      setEnhInfo(hit);
+      setEnhMode(targetMode);
+      return;
+    }
+    setEnhLoading(true);
+    try {
+      const res = await request.post<never, EnhEntry>(
+        "/app-delivery/video-enhance",
+        { rel, ss: winStart, t: winLen, mode: targetMode },
+        { timeout: 180_000 },
+      );
+      enhCacheRef.current.set(ckey, res);
+      setEnhInfo(res);
+      setEnhMode(targetMode);
+      message.success(
+        targetMode === "phys"
+          ? `物理增强完成（零脑补${res.cached ? " · 命中缓存" : ` · ${res.elapsed_s}s`}）`
+          : `AI 超分完成（${res.width ?? ""}×${res.height ?? ""}${res.cached ? " · 命中缓存" : ` · ${res.elapsed_s}s`}）`,
+      );
+    } catch (e) {
+      message.error(`视频增强失败：${errMsg(e)}`);
+    } finally {
+      setEnhLoading(false);
+    }
+  };
+  useEffect(() => {
+    setEnhMode("orig");
+    setEnhInfo(null);
+    pendingSeekRelRef.current = null;
+  }, [vidModal.ev?.seq, vidModal.activeCam, vidModal.dog?.dog_name, vidModal.open]);
   useEffect(() => {
     if (videoRef.current) videoRef.current.playbackRate = playRate;
   }, [playRate]);
@@ -759,7 +827,7 @@ export default function AppDelivery() {
       video.style.transition = "";
       video.style.cursor = "";
     };
-  }, [vidModal.open, vidModal.loading, vidModal.activeCam, vidModal.idx, vidModal.ev?.seq, vidModal.info]);
+  }, [vidModal.open, vidModal.loading, vidModal.activeCam, vidModal.idx, vidModal.ev?.seq, vidModal.info, enhMode, enhInfo?.video_url]);
   // 循环本段：逐帧检查（timeupdate 只有 ~4 次/秒，16× 时会冲出去好几秒），
   // 到事件结束就跳回事件开始；拖到事件外面也拉回来
   const segRef = useRef<{ s: number; e: number } | null>(null);
@@ -3138,7 +3206,11 @@ export default function AppDelivery() {
           // 严格按事件起止：不带前后 3 s。事件跨出这个视频文件的话截到视频内
           const segStart = Math.max(0, curCam.event_offset_s);
           const segEnd = vidModal.ev ? curCam.event_offset_s + vidModal.ev.duration_s : curCam.end_offset_s;
-          segRef.current = { s: segStart, e: segEnd };
+          const enhActive = enhMode !== "orig" && Boolean(enhInfo?.video_url) && enhInfo?.mode === enhMode;
+          const activeSegStart = enhActive ? 0 : segStart;
+          const activeSegEnd = enhActive ? Math.max(1, segEnd - segStart) : segEnd;
+          const activeVideoSrc = enhActive ? enhInfo!.video_url : (blobUrlRef.current.get(curCam.video_url) || curCam.video_url);
+          segRef.current = { s: activeSegStart, e: activeSegEnd };
           const modalDogStat = vidModal.dog ? getDogReviewStat(vidModal.dog, data?.site) : null;
           const modalSavedRev = (vidModal.dog && vidModal.ev)
             ? matchEventReview(vidModal.ev, dogReviewsMap.get(`${vidModal.dog.site || data?.site || ""}::${vidModal.dog.dog_name}`) ?? [])
@@ -3192,7 +3264,7 @@ export default function AppDelivery() {
                 >
                   循环本段
                 </Checkbox>
-                <Button size="small" onClick={() => { if (videoRef.current) { videoRef.current.currentTime = segStart; void videoRef.current.play(); } }}>
+                <Button size="small" onClick={() => { if (videoRef.current) { videoRef.current.currentTime = activeSegStart; void videoRef.current.play(); } }}>
                   重播本段
                 </Button>
                 <Button size="small" onClick={() => { if (videoRef.current) videoRef.current.currentTime = Math.max(0, videoRef.current.currentTime - 5); }}>
@@ -3221,6 +3293,28 @@ export default function AppDelivery() {
                   >
                     锐化
                   </Checkbox>
+                </Tooltip>
+                <Tooltip title="对当前事件短片做后端处理并缓存：物理增强（hqdn3d降噪+CLAHE，零脑补）vs AI 超分（Real-ESRGAN GPU，更锐利但需与原片/物理增强对照防误判）">
+                  <Space size={4} style={{ display: "inline-flex", alignItems: "center" }}>
+                    <Segmented
+                      size="small"
+                      disabled={enhLoading}
+                      value={enhMode}
+                      onChange={(v) => void requestEnhance(v as EnhMode, curCam, segStart, segEnd)}
+                      options={[
+                        { label: "原片", value: "orig" },
+                        { label: "✨ 物理增强", value: "phys" },
+                        { label: "🤖 AI 超分", value: "sr" },
+                      ]}
+                    />
+                    {enhLoading && <Spin size="small" />}
+                    {!enhLoading && enhActive && enhInfo && (
+                      <Tag color={enhInfo.mode === "phys" ? "cyan" : "purple"} style={{ margin: 0, fontSize: 10.5, whiteSpace: "nowrap" }}>
+                        {enhInfo.mode === "phys" ? "零脑补" : `${enhInfo.width ?? ""}×${enhInfo.height ?? ""}`}
+                        {enhInfo.cached ? " · 缓存" : ` · ${enhInfo.elapsed_s}s`}
+                      </Tag>
+                    )}
+                  </Space>
                 </Tooltip>
                 {vidModal.dog && vidModal.list.length > 1 && (
                   <Space size={4} style={{ marginLeft: "auto" }}>
@@ -3284,8 +3378,8 @@ export default function AppDelivery() {
               </svg>
               <video
                 ref={videoRef}
-                key={curCam.video_url + "#" + segStart}
-                src={blobUrlRef.current.get(curCam.video_url) || curCam.video_url}
+                key={`${activeVideoSrc}#${enhMode}#${activeSegStart}`}
+                src={activeVideoSrc}
                 controls
                 autoPlay
                 style={{
@@ -3305,7 +3399,12 @@ export default function AppDelivery() {
                 }}
                 onLoadedMetadata={(e) => {
                   e.currentTarget.playbackRate = playRate;
-                  e.currentTarget.currentTime = segStart;
+                  const relSeek = pendingSeekRelRef.current;
+                  pendingSeekRelRef.current = null;
+                  const targetT = relSeek !== null
+                    ? Math.max(activeSegStart, Math.min(activeSegEnd, activeSegStart + relSeek))
+                    : activeSegStart;
+                  e.currentTarget.currentTime = targetT;
                   void e.currentTarget.play().catch(() => {});
                 }}
               />
@@ -3330,7 +3429,7 @@ export default function AppDelivery() {
             </div>
             {vidModal.ev && (() => {
               // 视频时间 -> unix 秒：事件开始那一刻在视频里是 event_offset_s。波形也只画事件本身
-              const t0 = vidModal.ev.start_ts - curCam.event_offset_s;
+              const t0 = vidModal.ev.start_ts - (enhActive ? 0 : curCam.event_offset_s);
               const ws = vidModal.ev.start_ts;
               // 长片段（静止/休息动不动几十分钟）波形最多看 15 分钟
               const we = Math.min(ws + vidModal.ev.duration_s, ws + 900);

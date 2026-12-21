@@ -638,6 +638,72 @@ async def stream_delivery_clip(rel: str, ss: float, t: float, exp: int, sig: str
     return await stream_file(request, str(clip), "video/mp4")
 
 
+# ---------------------------------------------------------------- 按需视频增强（物理零脑补 / AI 超分 Real-ESRGAN）
+ENHANCE_CACHE_DIR = Path("/home/toky/ai_data/_smart_label_meta/video_enhance")
+LABEL_SERVICE_URL = "http://192.168.2.140:8383"
+
+
+class VideoEnhanceIn(BaseModel):
+    rel: str
+    ss: float
+    t: float
+    mode: str = Field(..., pattern="^(phys|sr)$")
+
+
+@router.post("/video-enhance")
+async def prepare_video_enhance(body: VideoEnhanceIn):
+    """按需对当前事件短片（8~40s）执行物理低光增强或 GPU AI 超分，结果缓存在共享目录。"""
+    import httpx
+    if not body.rel.startswith("data_raw/") or ".." in body.rel:
+        raise HTTPException(403, "非法路径")
+    ss = max(0.0, round(float(body.ss), 2))
+    length = min(40.0, max(2.0, round(float(body.t), 2)))
+    try:
+        async with httpx.AsyncClient(timeout=180.0) as client:
+            resp = await client.post(
+                f"{LABEL_SERVICE_URL}/api/v1/video/enhance",
+                json={"src_rel": body.rel, "ss": ss, "length": length, "mode": body.mode},
+            )
+    except Exception as e:
+        raise HTTPException(502, f"增强服务连接失败：{e}")
+    if resp.status_code != 200:
+        detail = ""
+        try:
+            detail = resp.json().get("detail", "")
+        except Exception:
+            detail = resp.text[:200]
+        raise HTTPException(resp.status_code, detail or "视频增强失败")
+    res = resp.json()
+    fname = str(res.get("filename") or "")
+    if not fname or "/" in fname or ".." in fname:
+        raise HTTPException(500, "增强返回文件名异常")
+    exp = int(time.time()) + 3600 * 6
+    sig = _sign_video(f"enh:{fname}", exp)
+    qs = urlencode({"name": fname, "exp": exp, "sig": sig})
+    return ok({
+        "video_url": f"/api/v1/app-delivery/video-enhance-file?{qs}",
+        "mode": body.mode,
+        "cached": bool(res.get("cached")),
+        "elapsed_s": res.get("elapsed_s", 0.0),
+        "width": res.get("width"),
+        "height": res.get("height"),
+        "size_kb": res.get("size_kb"),
+        "stats": res.get("stats"),
+    })
+
+
+@open_router.get("/video-enhance-file")
+async def stream_video_enhance_file(name: str, exp: int, sig: str, request: Request):
+    if int(time.time()) > exp or not hmac.compare_digest(_sign_video(f"enh:{name}", exp), sig):
+        raise HTTPException(403, "增强视频链接已过期或签名无效")
+    if not name or "/" in name or "\\" in name or ".." in name or not name.endswith(".mp4"):
+        raise HTTPException(403, "非法文件名")
+    fpath = ENHANCE_CACHE_DIR / name
+    if not fpath.is_file():
+        raise HTTPException(404, "增强视频缓存不存在")
+    return await stream_file(request, str(fpath), "video/mp4")
+
+
 class BatchGenerateIn(BaseModel):
     start_date: str
     end_date: str
