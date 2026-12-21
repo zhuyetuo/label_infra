@@ -1032,3 +1032,74 @@ async def get_reviews_summary(
 ):
     import asyncio
     return ok(await asyncio.to_thread(_compute_reviews_summary_sync, model, gap_mode, slice_checkpoints))
+
+
+# 自定义快捷标签（持久化到 NAS 共享目录，跨浏览器/刷新永久保留）
+_CUSTOM_TAGS_FILE = REVIEWS_DIR / "_custom_tags.json"
+
+
+def _load_custom_tags_sync() -> dict:
+    import json
+    REVIEWS_DIR.mkdir(parents=True, exist_ok=True)
+    base = {"scratch": [], "not_scratch": [], "unsure": []}
+    if not _CUSTOM_TAGS_FILE.is_file():
+        return base
+    try:
+        d = json.loads(_CUSTOM_TAGS_FILE.read_text(encoding="utf-8"))
+        if isinstance(d, dict):
+            for k in ("scratch", "not_scratch", "unsure"):
+                arr = d.get(k)
+                if isinstance(arr, list):
+                    base[k] = [str(x).strip() for x in arr if str(x).strip()]
+    except Exception:
+        pass
+    return base
+
+
+def _mutate_custom_tags_sync(verdict: str, tag: str, action: str) -> dict:
+    import fcntl
+    import json
+    import os
+    REVIEWS_DIR.mkdir(parents=True, exist_ok=True)
+    lock_fp = REVIEWS_DIR / "._custom_tags.lock"
+    with open(lock_fp, "w", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            cur = _load_custom_tags_sync()
+            lst = cur.setdefault(verdict, [])
+            clean = (tag or "").strip()
+            if clean:
+                if action == "add":
+                    if clean not in lst:
+                        lst.append(clean)
+                elif action == "remove":
+                    cur[verdict] = [x for x in lst if x != clean]
+            tmp_fp = REVIEWS_DIR / f"._custom_tags.{os.getpid()}.{int(time.time()*1000)}.tmp"
+            tmp_fp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp_fp.replace(_CUSTOM_TAGS_FILE)
+            return cur
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+class CustomTagIn(BaseModel):
+    verdict: str = Field(..., pattern="^(scratch|not_scratch|unsure)$")
+    tag: str
+    action: str = Field("add", pattern="^(add|remove)$")
+
+
+@router.get("/reviews/custom-tags")
+async def get_custom_tags():
+    import asyncio
+    return ok(await asyncio.to_thread(_load_custom_tags_sync))
+
+
+@router.post("/reviews/custom-tags")
+async def update_custom_tags(body: CustomTagIn):
+    import asyncio
+    clean = (body.tag or "").strip()
+    if not clean:
+        raise HTTPException(status_code=400, detail="标签名不能为空")
+    if len(clean) > 24:
+        raise HTTPException(status_code=400, detail="标签名最多 24 个字")
+    return ok(await asyncio.to_thread(_mutate_custom_tags_sync, body.verdict, clean, body.action))

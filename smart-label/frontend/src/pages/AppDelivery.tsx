@@ -1123,6 +1123,85 @@ export default function AppDelivery() {
   const [revTags, setRevTags] = useState<string[]>([]);
   const [revNote, setRevNote] = useState<string>("");
   const [revSaving, setRevSaving] = useState<boolean>(false);
+  const [customTags, setCustomTags] = useState<{ scratch: string[]; not_scratch: string[]; unsure: string[] }>({
+    scratch: [], not_scratch: [], unsure: [],
+  });
+  const [addingTag, setAddingTag] = useState<boolean>(false);
+  const [newTagInput, setNewTagInput] = useState<string>("");
+
+  const getTagPoolFor = (v: "" | "scratch" | "not_scratch" | "unsure") => {
+    const key: "scratch" | "not_scratch" | "unsure" = v || "not_scratch";
+    const builtIn = key === "scratch" ? SCRATCH_QUICK_TAGS : key === "unsure" ? UNSURE_QUICK_TAGS : NOT_SCRATCH_QUICK_TAGS;
+    const extra = customTags[key] ?? [];
+    return Array.from(new Set([...builtIn, ...extra]));
+  };
+
+  const loadCustomTags = async () => {
+    try {
+      const res = await request.get<never, { scratch: string[]; not_scratch: string[]; unsure: string[] }>(
+        "/app-delivery/reviews/custom-tags",
+        { silent: true } as never,
+      );
+      if (res && typeof res === "object") {
+        setCustomTags({
+          scratch: Array.isArray(res.scratch) ? res.scratch : [],
+          not_scratch: Array.isArray(res.not_scratch) ? res.not_scratch : [],
+          unsure: Array.isArray(res.unsure) ? res.unsure : [],
+        });
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleAddCustomTag = async () => {
+    const clean = newTagInput.trim();
+    if (!clean) {
+      setAddingTag(false);
+      return;
+    }
+    const targetVerdict: "scratch" | "not_scratch" | "unsure" = revVerdict || "not_scratch";
+    try {
+      const updated = await request.post<never, { scratch: string[]; not_scratch: string[]; unsure: string[] }>(
+        "/app-delivery/reviews/custom-tags",
+        { verdict: targetVerdict, tag: clean, action: "add" },
+      );
+      if (updated) {
+        setCustomTags({
+          scratch: Array.isArray(updated.scratch) ? updated.scratch : [],
+          not_scratch: Array.isArray(updated.not_scratch) ? updated.not_scratch : [],
+          unsure: Array.isArray(updated.unsure) ? updated.unsure : [],
+        });
+      }
+      setNewTagInput("");
+      setAddingTag(false);
+      const nextTags = revTags.includes(clean) ? revTags : [...revTags, clean];
+      setRevVerdict(targetVerdict);
+      setRevTags(nextTags);
+      void saveModalReview(targetVerdict, nextTags, revNote, false);
+      message.success(`已添加快捷标签「${clean}」`);
+    } catch (e) {
+      message.error(`添加标签失败：${errMsg(e)}`);
+    }
+  };
+
+  const handleRemoveCustomTag = async (verdictKey: "scratch" | "not_scratch" | "unsure", tg: string) => {
+    try {
+      const updated = await request.post<never, { scratch: string[]; not_scratch: string[]; unsure: string[] }>(
+        "/app-delivery/reviews/custom-tags",
+        { verdict: verdictKey, tag: tg, action: "remove" },
+      );
+      if (updated) {
+        setCustomTags({
+          scratch: Array.isArray(updated.scratch) ? updated.scratch : [],
+          not_scratch: Array.isArray(updated.not_scratch) ? updated.not_scratch : [],
+          unsure: Array.isArray(updated.unsure) ? updated.unsure : [],
+        });
+      }
+    } catch (e) {
+      message.error(`删除标签失败：${errMsg(e)}`);
+    }
+  };
 
   const loadDateReviews = async (dt: string) => {
     if (!dt) return;
@@ -1310,30 +1389,34 @@ export default function AppDelivery() {
       if (e.key === "1") {
         e.preventDefault();
         setRevVerdict("scratch");
-        const keepTags = revTags.filter((t) => SCRATCH_QUICK_TAGS.includes(t));
+        const pool = getTagPoolFor("scratch");
+        const keepTags = revTags.filter((t) => pool.includes(t));
         setRevTags(keepTags);
         void saveModalReview("scratch", keepTags, revNote, false);
       } else if (e.key === "2") {
         e.preventDefault();
         setRevVerdict("not_scratch");
-        const keepTags = revTags.filter((t) => NOT_SCRATCH_QUICK_TAGS.includes(t));
+        const pool = getTagPoolFor("not_scratch");
+        const keepTags = revTags.filter((t) => pool.includes(t));
         setRevTags(keepTags);
         void saveModalReview("not_scratch", keepTags, revNote, false);
       } else if (e.key === "3") {
         e.preventDefault();
         setRevVerdict("unsure");
-        const keepTags = revTags.filter((t) => UNSURE_QUICK_TAGS.includes(t));
+        const pool = getTagPoolFor("unsure");
+        const keepTags = revTags.filter((t) => pool.includes(t));
         setRevTags(keepTags);
         void saveModalReview("unsure", keepTags, revNote, false);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [vidModal.open, vidModal.dog, vidModal.ev, revTags, revNote]);
+  }, [vidModal.open, vidModal.dog, vidModal.ev, revTags, revNote, customTags]);
 
   useEffect(() => {
     void loadDays(false);
     void fetchBatchStatus();
+    void loadCustomTags();
   }, []);
 
   useEffect(() => {
@@ -3049,7 +3132,9 @@ export default function AppDelivery() {
           const modalSavedRev = (vidModal.dog && vidModal.ev)
             ? matchEventReview(vidModal.ev, dogReviewsMap.get(`${vidModal.dog.site || data?.site || ""}::${vidModal.dog.dog_name}`) ?? [])
             : null;
-          const quickTagPool = revVerdict === "scratch" ? SCRATCH_QUICK_TAGS : revVerdict === "unsure" ? UNSURE_QUICK_TAGS : NOT_SCRATCH_QUICK_TAGS;
+          const quickTagPool = getTagPoolFor(revVerdict);
+          const curVerdictKey: "scratch" | "not_scratch" | "unsure" = revVerdict || "not_scratch";
+          const curCustomSet = new Set(customTags[curVerdictKey] ?? []);
           return (
           <div style={{ display: "flex", gap: 16, alignItems: "stretch", flexWrap: "wrap" }}>
           <div style={{ flex: "1 1 740px", minWidth: 0 }}>
@@ -3257,7 +3342,8 @@ export default function AppDelivery() {
                         : { borderColor: "rgba(82,196,26,0.55)", color: "#73d13d", height: 38, padding: "0 6px" }
                     }
                     onClick={() => {
-                      const keep = revTags.filter((t) => SCRATCH_QUICK_TAGS.includes(t));
+                      const pool = getTagPoolFor("scratch");
+                      const keep = revTags.filter((t) => pool.includes(t));
                       setRevVerdict("scratch");
                       setRevTags(keep);
                       void saveModalReview("scratch", keep, revNote, false);
@@ -3275,7 +3361,8 @@ export default function AppDelivery() {
                         : { borderColor: "rgba(255,77,79,0.55)", color: "#ff7875", height: 38, padding: "0 6px" }
                     }
                     onClick={() => {
-                      const keep = revTags.filter((t) => NOT_SCRATCH_QUICK_TAGS.includes(t));
+                      const pool = getTagPoolFor("not_scratch");
+                      const keep = revTags.filter((t) => pool.includes(t));
                       setRevVerdict("not_scratch");
                       setRevTags(keep);
                       void saveModalReview("not_scratch", keep, revNote, false);
@@ -3293,7 +3380,8 @@ export default function AppDelivery() {
                         : { borderColor: "rgba(22,119,255,0.55)", color: "#69b1ff", height: 38, padding: "0 6px" }
                     }
                     onClick={() => {
-                      const keep = revTags.filter((t) => UNSURE_QUICK_TAGS.includes(t));
+                      const pool = getTagPoolFor("unsure");
+                      const keep = revTags.filter((t) => pool.includes(t));
                       setRevVerdict("unsure");
                       setRevTags(keep);
                       void saveModalReview("unsure", keep, revNote, false);
@@ -3311,10 +3399,17 @@ export default function AppDelivery() {
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
                   {quickTagPool.map((tg) => {
                     const on = revTags.includes(tg);
+                    const isCustom = curCustomSet.has(tg);
                     const autoVerdict: "scratch" | "not_scratch" | "unsure" = revVerdict || (SCRATCH_QUICK_TAGS.includes(tg) ? "scratch" : UNSURE_QUICK_TAGS.includes(tg) ? "unsure" : "not_scratch");
                     return (
                       <Tag
                         key={tg}
+                        closable={isCustom}
+                        onClose={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          void handleRemoveCustomTag(curVerdictKey, tg);
+                        }}
                         color={on ? (autoVerdict === "scratch" ? "success" : autoVerdict === "unsure" ? "processing" : "volcano") : undefined}
                         style={{
                           margin: 0,
@@ -3335,6 +3430,49 @@ export default function AppDelivery() {
                       </Tag>
                     );
                   })}
+                  {addingTag ? (
+                    <Space size={4} style={{ display: "inline-flex", alignItems: "center" }}>
+                      <Input
+                        size="small"
+                        autoFocus
+                        value={newTagInput}
+                        maxLength={24}
+                        placeholder="输入标签名回车"
+                        style={{ width: 120, height: 22, fontSize: 11.5 }}
+                        onChange={(e) => setNewTagInput(e.target.value)}
+                        onPressEnter={() => void handleAddCustomTag()}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape") {
+                            setAddingTag(false);
+                            setNewTagInput("");
+                          }
+                        }}
+                      />
+                      <Button size="small" type="primary" style={{ height: 22, padding: "0 6px", fontSize: 11 }} onClick={() => void handleAddCustomTag()}>
+                        确定
+                      </Button>
+                      <Button size="small" style={{ height: 22, padding: "0 6px", fontSize: 11 }} onClick={() => { setAddingTag(false); setNewTagInput(""); }}>
+                        取消
+                      </Button>
+                    </Space>
+                  ) : (
+                    <Tag
+                      style={{
+                        margin: 0,
+                        cursor: "pointer",
+                        userSelect: "none",
+                        fontSize: 11.5,
+                        padding: "1px 7px",
+                        borderStyle: "dashed",
+                        color: "#69b1ff",
+                        borderColor: "rgba(105,177,255,0.55)",
+                        background: "rgba(22,119,255,0.08)",
+                      }}
+                      onClick={() => { setAddingTag(true); setNewTagInput(""); }}
+                    >
+                      + 添加标签
+                    </Tag>
+                  )}
                 </div>
               </div>
 
