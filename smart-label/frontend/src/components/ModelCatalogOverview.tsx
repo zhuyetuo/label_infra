@@ -347,6 +347,55 @@ const EDGE_TIER_ROWS: EdgeTierRow[] = [
   },
 ];
 
+
+interface PowerTierRow {
+  key: string;
+  dogType: string;
+  scratchDur: string;
+  wakeHours: string;
+  d32Power: string;
+  d48Power: string;
+  highlight?: "ok" | "warn";
+}
+
+const POWER_TIER_ROWS: PowerTierRow[] = [
+  {
+    key: "p1",
+    dogType: "① 健康 / 常规中大型犬（占大多数，如巴利 / lulu / 平安 / 小白1 / 旺财1）",
+    scratchDur: "0.3 ~ 4 min（3~50 次）",
+    wakeHours: "0.4 ~ 1.0 h",
+    d32Power: "0.08 ~ 0.21 mAh/天",
+    d48Power: "0.13 ~ 0.39 mAh/天",
+    highlight: "ok",
+  },
+  {
+    key: "p2",
+    dogType: "② 中度抓挠犬（如大黑，实测 12.0h 活动）",
+    scratchDur: "~8 ~ 10 min（~80 次）",
+    wakeHours: "0.7 ~ 1.0 h",
+    d32Power: "0.10 ~ 0.21 mAh/天",
+    d48Power: "0.17 ~ 0.39 mAh/天",
+    highlight: "ok",
+  },
+  {
+    key: "p3",
+    dogType: "③ 重度瘙痒极值犬 / 高步频小型犬（如小黄 27.2m / 小七 23.8m / 小满）",
+    scratchDur: "24 ~ 27 min（~230 次）",
+    wakeHours: "1.6 ~ 2.5 h",
+    d32Power: "0.17 ~ 0.35 mAh/天（✅ 仍稳压 <0.4 mAh）",
+    d48Power: "0.35 ~ 0.90 mAh/天（⚠️ 超出 0.4，最高近 0.9 mAh，仍在 ≤1 mAh 预算内，比单模省 78%）",
+    highlight: "warn",
+  },
+  {
+    key: "p4",
+    dogType: "④ 理论极端上限（假设重度皮肤病狂挠 1 小时）",
+    scratchDur: "60 min（~500 次）",
+    wakeHours: "~4.0 h",
+    d32Power: "0.36 ~ 0.69 mAh/天",
+    d48Power: "0.72 ~ 1.41 mAh/天",
+  },
+];
+
 export default function ModelCatalogOverview() {
   const [cat, setCat] = useState<string>("all");
   const filteredArch = cat === "all" ? ARCH_ROWS : ARCH_ROWS.filter((r) => r.cat === cat);
@@ -464,6 +513,48 @@ export default function ModelCatalogOverview() {
             { title: "IoU≥0.5 F1", dataIndex: "f1_05", width: 85 },
             { title: "中位 IoU / 误差", dataIndex: "boundary", width: 145 },
             { title: "优缺点 & 推荐定位", dataIndex: "prosCons", width: 240 },
+          ]}
+        />
+      </Card>
+
+      <Card
+        size="small"
+        title="三、按「12 小时活动 + 不同抓挠强度」分级耗电账本（GR5515 ~3.0mA 推理增量 · 178 狗·天实测分布）"
+      >
+        <div style={{ fontSize: 12.5, lineHeight: 1.75, marginBottom: 10, color: "rgba(255,255,255,0.78)" }}>
+          <div>• <b>常驻哨兵（固定项，按 12h 活动计）</b>：<code>LightGBM(15棵树×深度4 · 345节点 · 3.2KB Flash · 44维时频特征 · 0.64s步长)</code> ≈ <b>0.04 ~ 0.05 mAh/天</b></div>
+          <div>• <b>第二级 <code>SSL-v5</code> 唤醒单价</b>：<code>d32</code> 每唤醒 1 小时 <b>0.08 ~ 0.16 mAh</b>；<code>d48</code> 每唤醒 1 小时 <b>0.17 ~ 0.34 mAh</b>（理论估算，不含 BLE 常规广播基线，待导出 int8 纯 C 上板实测）</div>
+        </div>
+        <Table
+          size="small"
+          pagination={false}
+          dataSource={POWER_TIER_ROWS}
+          scroll={{ x: 960 }}
+          columns={[
+            {
+              title: "12 小时活动下的狗类型",
+              dataIndex: "dogType",
+              width: 280,
+              render: (v: string) => <span style={{ fontWeight: 600 }}>{v}</span>,
+            },
+            { title: "每天抓挠时长 / 次数", dataIndex: "scratchDur", width: 155 },
+            { title: "每天唤醒时长", dataIndex: "wakeHours", width: 115 },
+            {
+              title: "LightGBM(3.2KB) + SSL-v5-d32（对比单模 0.9~1.9 mAh）",
+              dataIndex: "d32Power",
+              width: 215,
+              render: (v: string) => <span style={{ fontWeight: 600, color: "#52c41a" }}>{v}</span>,
+            },
+            {
+              title: "LightGBM(3.2KB) + SSL-v5-d48（对比单模 2.0~4.1 mAh）",
+              dataIndex: "d48Power",
+              width: 280,
+              render: (v: string, r: PowerTierRow) => (
+                <span style={{ fontWeight: 600, color: r.highlight === "warn" ? "#faad14" : r.highlight === "ok" ? "#69b1ff" : undefined }}>
+                  {v}
+                </span>
+              ),
+            },
           ]}
         />
       </Card>
