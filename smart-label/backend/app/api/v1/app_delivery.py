@@ -695,3 +695,334 @@ async def batch_export(body: BatchGenerateIn, fmt: str = Query("json", pattern="
     if fmt == "csv":
         return ok({"filename": f"app_events_{body.start_date}_to_{body.end_date}_{body.site}.csv", "content": svc.batch_delivery_to_csv(payload), "missing_days": payload.get("missing_days", []), "included_days": payload.get("included_days", 0)})
     return ok({"filename": f"app_events_{body.start_date}_to_{body.end_date}_{body.site}.json", "payload": payload, "missing_days": payload.get("missing_days", []), "included_days": payload.get("included_days", 0)})
+
+
+# ---------------------------------------------------------------- 人工复核确认（抓挠 / 非抓挠 + 标签 + 解释说明 + 全犬/全日完全确认）
+REVIEWS_DIR = svc.CACHE_DIR / "reviews"
+_DATE_STR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _review_file_for(date_str: str) -> Path:
+    if not _DATE_STR_RE.match(date_str or ""):
+        raise HTTPException(status_code=400, detail="非法日期格式")
+    REVIEWS_DIR.mkdir(parents=True, exist_ok=True)
+    return REVIEWS_DIR / f"{date_str}.json"
+
+
+def _load_date_reviews_sync(date_str: str) -> dict:
+    import json
+    fp = _review_file_for(date_str)
+    if not fp.is_file():
+        return {"date": date_str, "updated_at": "", "items": {}, "dogs_done": {}}
+    try:
+        data = json.loads(fp.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {"date": date_str, "updated_at": "", "items": {}, "dogs_done": {}}
+        data.setdefault("date", date_str)
+        data.setdefault("items", {})
+        data.setdefault("dogs_done", {})
+        return data
+    except Exception:
+        return {"date": date_str, "updated_at": "", "items": {}, "dogs_done": {}}
+
+
+def _mutate_date_reviews_sync(date_str: str, mutator) -> dict:
+    import fcntl
+    import json
+    import os
+    fp = _review_file_for(date_str)
+    lock_fp = REVIEWS_DIR / f".{date_str}.lock"
+    with open(lock_fp, "w", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            cur = _load_date_reviews_sync(date_str)
+            mutator(cur)
+            cur["updated_at"] = datetime.now(_TZ_CN).strftime("%Y-%m-%d %H:%M:%S")
+            tmp_fp = REVIEWS_DIR / f".{date_str}.{os.getpid()}.{int(time.time()*1000)}.tmp"
+            tmp_fp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp_fp.replace(fp)
+            return cur
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _match_event_review(ev: dict, dog_items: list[dict]) -> dict | None:
+    """将某条交付事件与该狗当日已保存的人工复核记录匹配（跨模型重算只要时间戳重合即可自动继承复核结论）。"""
+    if not dog_items:
+        return None
+    ev_s = float(ev.get("start_ts") or 0)
+    ev_d = max(1.0, float(ev.get("duration_s") or 1.0))
+    ev_e = ev_s + ev_d
+    ev_cls = int(ev.get("class_id") if ev.get("class_id") is not None else 3)
+
+    # 1) 同类且起始秒完全一致
+    for it in dog_items:
+        it_cls = int(it.get("pred_class_id") if it.get("pred_class_id") is not None else 3)
+        if it_cls == ev_cls and abs(float(it.get("start_ts") or 0) - ev_s) <= 0.6:
+            return it
+
+    # 2) 抓挠事件（class_id=3）：按时间重叠 >= 0.8s 或起点差 <= 1.5s 匹配，重训/换模型后无需重复确认同一段
+    if ev_cls == 3:
+        best_it = None
+        best_ov = 0.0
+        for it in dog_items:
+            it_cls = int(it.get("pred_class_id") if it.get("pred_class_id") is not None else 3)
+            if it_cls != 3:
+                continue
+            rs = float(it.get("start_ts") or 0)
+            rd = max(1.0, float(it.get("duration_s") or 1.0))
+            re_ = rs + rd
+            ov = min(ev_e, re_) - max(ev_s, rs)
+            if ov >= 0.8 or abs(rs - ev_s) <= 1.5:
+                score = ov - 0.1 * abs(rs - ev_s)
+                if best_it is None or score > best_ov:
+                    best_ov = score
+                    best_it = it
+        return best_it
+
+    # 3) 非抓挠事件（活动/静止等）：严格匹配起点与时长，避免误挂到隔壁抓挠记录
+    for it in dog_items:
+        it_cls = int(it.get("pred_class_id") if it.get("pred_class_id") is not None else 3)
+        if it_cls != ev_cls:
+            continue
+        rs = float(it.get("start_ts") or 0)
+        rd = max(1.0, float(it.get("duration_s") or 1.0))
+        if abs(rs - ev_s) <= 1.0 and abs(rd - ev_d) <= max(2.0, 0.25 * ev_d):
+            return it
+    return None
+
+
+class ReviewUpsertIn(BaseModel):
+    date: str
+    site: str
+    dog_name: str
+    start_ts: float
+    start_time: str = ""
+    duration_s: float = 2.0
+    source_imu: str = ""
+    pred_class_id: int = 3
+    pred_class_name: str = "抓挠"
+    pred_confidence: float = 0.0
+    seq: int = 0
+    model: str = ""
+    verdict: str = Field("", pattern="^(scratch|not_scratch|)$")  # 空字符串表示撤销确认
+    tags: list[str] = []
+    note: str = ""
+
+
+class DogDoneIn(BaseModel):
+    date: str
+    site: str
+    dog_name: str
+    model: str = ""
+    done: bool = True
+    note: str = ""
+
+
+@router.get("/reviews")
+async def get_date_reviews(date: str = Query(...)):
+    import asyncio
+    return ok(await asyncio.to_thread(_load_date_reviews_sync, date))
+
+
+@router.post("/reviews")
+async def upsert_event_review(body: ReviewUpsertIn, user=Depends(get_current_user)):
+    import asyncio
+    reviewer = getattr(user, "username", None) or getattr(user, "name", None) or "user"
+    ts_int = int(round(body.start_ts))
+    exact_key = f"{body.site}::{body.dog_name}::{body.pred_class_id}::{ts_int}"
+    legacy_key = f"{body.site}::{body.dog_name}::{ts_int}"
+
+    def _mut(cur: dict):
+        items: dict = cur.setdefault("items", {})
+        # 查找同一狗是否已有重叠复核记录（更新或删除时覆盖旧 key，不留幽灵重复项）
+        dog_existing = [
+            (k, v) for k, v in list(items.items())
+            if isinstance(v, dict) and v.get("site") == body.site and v.get("dog_name") == body.dog_name
+        ]
+        matched = _match_event_review(
+            {"start_ts": body.start_ts, "duration_s": body.duration_s, "class_id": body.pred_class_id},
+            [v for _, v in dog_existing],
+        )
+        if not body.verdict:
+            for k in (exact_key, legacy_key):
+                items.pop(k, None)
+            if matched and matched.get("key"):
+                items.pop(matched["key"], None)
+            return
+        use_key = matched.get("key") if (matched and matched.get("key") in items) else exact_key
+        now_s = datetime.now(_TZ_CN).strftime("%Y-%m-%d %H:%M:%S")
+        items[use_key] = {
+            "key": use_key,
+            "date": body.date,
+            "site": body.site,
+            "dog_name": body.dog_name,
+            "start_ts": ts_int,
+            "start_time": body.start_time or datetime.fromtimestamp(ts_int, _TZ_CN).strftime("%Y-%m-%d %H:%M:%S"),
+            "duration_s": round(float(body.duration_s), 1),
+            "source_imu": body.source_imu,
+            "pred_class_id": int(body.pred_class_id),
+            "pred_class_name": body.pred_class_name,
+            "pred_confidence": round(float(body.pred_confidence), 1),
+            "seq": int(body.seq),
+            "model": body.model,
+            "verdict": body.verdict,
+            "tags": [str(t).strip() for t in (body.tags or []) if str(t).strip()],
+            "note": (body.note or "").strip(),
+            "reviewer": str(reviewer),
+            "updated_at": now_s,
+        }
+
+    updated = await asyncio.to_thread(_mutate_date_reviews_sync, body.date, _mut)
+    return ok(updated)
+
+
+@router.post("/reviews/dog-done")
+async def set_dog_review_done(body: DogDoneIn, user=Depends(get_current_user)):
+    import asyncio
+    reviewer = getattr(user, "username", None) or getattr(user, "name", None) or "user"
+    dkey = f"{body.site}::{body.dog_name}"
+
+    def _mut(cur: dict):
+        dd: dict = cur.setdefault("dogs_done", {})
+        if not body.done:
+            dd.pop(dkey, None)
+            if body.model:
+                dd.pop(f"{dkey}::{body.model}", None)
+        else:
+            dd[dkey] = {
+                "site": body.site,
+                "dog_name": body.dog_name,
+                "model": body.model,
+                "done": True,
+                "note": (body.note or "").strip(),
+                "reviewer": str(reviewer),
+                "updated_at": datetime.now(_TZ_CN).strftime("%Y-%m-%d %H:%M:%S"),
+            }
+
+    updated = await asyncio.to_thread(_mutate_date_reviews_sync, body.date, _mut)
+    return ok(updated)
+
+
+def _compute_reviews_summary_sync(model: str, gap_mode: str, slice_checkpoints: bool) -> dict:
+    """扫描已有人工复核文件的日期，结合当前模型缓存计算每日/每犬复核进度与完全确认标志。"""
+    import json
+    import os
+    if not REVIEWS_DIR.is_dir():
+        return {"by_date": {}}
+
+    cfg_suffix = f"{model}_{gap_mode}_{'ckpt' if slice_checkpoints else 'raw'}_{svc.POST_VER}"
+    dog_cache_dir = svc.CACHE_DIR / "dogs"
+    try:
+        dog_files = {e.name for e in os.scandir(dog_cache_dir) if e.is_file()} if dog_cache_dir.is_dir() else set()
+    except OSError:
+        dog_files = set()
+
+    by_date: dict[str, dict] = {}
+    for entry in sorted(REVIEWS_DIR.glob("*.json")):
+        date_str = entry.stem
+        if not _DATE_STR_RE.match(date_str):
+            continue
+        rev = _load_date_reviews_sync(date_str)
+        items_dict: dict = rev.get("items") or {}
+        dogs_done_dict: dict = rev.get("dogs_done") or {}
+        if not items_dict and not dogs_done_dict:
+            continue
+
+        # 按 (site, dog_name) 聚合复核条目
+        by_dog_items: dict[tuple[str, str], list[dict]] = {}
+        for v in items_dict.values():
+            if isinstance(v, dict) and v.get("verdict"):
+                by_dog_items.setdefault((str(v.get("site") or ""), str(v.get("dog_name") or "")), []).append(v)
+
+        # 读取该日期当前模型下已缓存的每只狗事件流
+        dogs_map: dict[str, dict] = {}  # f"{site}::{dog_name}" -> dog payload
+        for site in ("bolangwang", "yingpeng"):
+            day_fp = svc.CACHE_DIR / f"{date_str}_{site}_{cfg_suffix}.json"
+            loaded_site_all = False
+            if day_fp.is_file():
+                try:
+                    dp = svc._load_json_cached(day_fp)
+                    for d in dp.get("dogs") or []:
+                        dn = str(d.get("dog_name") or "")
+                        if dn:
+                            dogs_map[f"{site}::{dn}"] = d
+                    loaded_site_all = True
+                except Exception:
+                    pass
+            if not loaded_site_all:
+                prefix = f"{date_str}_{site}_"
+                suffix = f"_{cfg_suffix}.json"
+                for fname in dog_files:
+                    if fname.startswith(prefix) and fname.endswith(suffix):
+                        dn = fname[len(prefix):-len(suffix)]
+                        try:
+                            d = svc._load_json_cached(dog_cache_dir / fname)
+                            dogs_map[f"{site}::{dn}"] = d
+                        except Exception:
+                            pass
+
+        per_dog_stat: dict[str, dict] = {}
+        for dkey, d_payload in dogs_map.items():
+            site, dn = dkey.split("::", 1)
+            d_revs = by_dog_items.get((site, dn), [])
+            sc_evs = [e for e in (d_payload.get("events") or []) if e.get("class_id") == 3]
+            tot_sc = len(sc_evs)
+            rev_sc = 0
+            true_sc = 0
+            false_sc = 0
+            for e in sc_evs:
+                m = _match_event_review(e, d_revs)
+                if m and m.get("verdict"):
+                    rev_sc += 1
+                    if m["verdict"] == "scratch":
+                        true_sc += 1
+                    elif m["verdict"] == "not_scratch":
+                        false_sc += 1
+            explicit_done = bool(dogs_done_dict.get(dkey) or dogs_done_dict.get(f"{dkey}::{model}"))
+            is_done = (rev_sc >= tot_sc and tot_sc > 0) or explicit_done
+            per_dog_stat[dkey] = {
+                "site": site,
+                "dog_name": dn,
+                "total_scratches": tot_sc,
+                "reviewed_scratches": rev_sc,
+                "true_scratches": true_sc,
+                "false_scratches": false_sc,
+                "explicit_done": explicit_done,
+                "done": is_done,
+            }
+
+        # 即便某只狗在当前模型尚未缓存，只要有复核记录或手动完成记录也一并带上计数
+        for (site, dn), d_revs in by_dog_items.items():
+            dkey = f"{site}::{dn}"
+            if dkey not in per_dog_stat:
+                t_c = sum(1 for x in d_revs if x.get("verdict") == "scratch")
+                f_c = sum(1 for x in d_revs if x.get("verdict") == "not_scratch")
+                ed = bool(dogs_done_dict.get(dkey) or dogs_done_dict.get(f"{dkey}::{model}"))
+                per_dog_stat[dkey] = {
+                    "site": site,
+                    "dog_name": dn,
+                    "total_scratches": len(d_revs),
+                    "reviewed_scratches": len(d_revs),
+                    "true_scratches": t_c,
+                    "false_scratches": f_c,
+                    "explicit_done": ed,
+                    "done": ed,
+                }
+
+        by_date[date_str] = {
+            "date": date_str,
+            "total_items_saved": len(items_dict),
+            "dogs": per_dog_stat,
+        }
+    return {"by_date": by_date}
+
+
+@router.get("/reviews/summary")
+async def get_reviews_summary(
+    model: str = Query("v11_micro_kd61_b045"),
+    gap_mode: str = Query("bridge_short"),
+    slice_checkpoints: bool = Query(True),
+):
+    import asyncio
+    return ok(await asyncio.to_thread(_compute_reviews_summary_sync, model, gap_mode, slice_checkpoints))
