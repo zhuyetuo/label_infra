@@ -30,6 +30,27 @@ export interface SerialLogEntry {
 
 const MAX_SAMPLES = 3600; // 1Hz 下保留最近 1 小时
 const MAX_LOGS = 300;
+const AUTO_KEY = "oral_serial_auto_connect";
+const BAUD_KEY = "oral_serial_baud";
+const INTERVAL_KEY = "oral_serial_interval_ms";
+
+function _savePref(key: string, val: string | null) {
+  try {
+    if (val === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, val);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function _loadNum(key: string, fallback: number): number {
+  try {
+    const v = Number(localStorage.getItem(key));
+    return Number.isFinite(v) && v > 0 ? v : fallback;
+  } catch {
+    return fallback;
+  }
+}
 
 const CMD_READ = new Uint8Array([0x11, 0x01, 0x01, 0xed]);
 const CMD_SW_VER = new Uint8Array([0x11, 0x01, 0x1e, 0xd0]);
@@ -92,7 +113,8 @@ interface OralSerialState {
   setIntervalMs: (ms: number) => void;
   setBridgeUrl: (url: string) => void;
   connect: () => Promise<void>;
-  disconnect: () => Promise<void>;
+  tryAutoReconnect: () => Promise<void>;
+  disconnect: (manual?: boolean) => Promise<void>;
   startPolling: () => void;
   stopPolling: () => void;
   readOnce: () => Promise<void>;
@@ -158,8 +180,8 @@ function _stopPollTimer() {
 
 export const useOralSerialStore = create<OralSerialState>((set, get) => ({
   mode: "webserial",
-  baudRate: 9600,
-  intervalMs: 1000,
+  baudRate: _loadNum(BAUD_KEY, 9600),
+  intervalMs: _loadNum(INTERVAL_KEY, 1000),
   bridgeUrl: "ws://127.0.0.1:18765",
   connected: false,
   connecting: false,
@@ -177,8 +199,12 @@ export const useOralSerialStore = create<OralSerialState>((set, get) => ({
   badChecksumCount: 0,
 
   setMode: (mode) => set({ mode, error: null }),
-  setBaudRate: (baudRate) => set({ baudRate }),
+  setBaudRate: (baudRate) => {
+    _savePref(BAUD_KEY, String(baudRate));
+    set({ baudRate });
+  },
   setIntervalMs: (intervalMs) => {
+    _savePref(INTERVAL_KEY, String(intervalMs));
     set({ intervalMs });
     if (get().polling) {
       get().stopPolling();
@@ -354,6 +380,7 @@ export const useOralSerialStore = create<OralSerialState>((set, get) => ({
       _readLoopActive = true;
 
       set({ connected: true, connecting: false, portLabel: label, error: null });
+      _savePref(AUTO_KEY, "1");
       get()._appendLog({ dir: "SYS", hex: "", note: `已连接串口 ${label} (${st.baudRate} 8N1)` });
 
       // 持续后台读取循环（组件卸载不受影响）
@@ -393,7 +420,68 @@ export const useOralSerialStore = create<OralSerialState>((set, get) => ({
     }
   },
 
-  disconnect: async () => {
+  tryAutoReconnect: async () => {
+    const st = get();
+    if (st.connected || st.connecting || st.mode !== "webserial") return;
+    try {
+      if (localStorage.getItem(AUTO_KEY) !== "1") return;
+    } catch {
+      return;
+    }
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const nav = navigator as any;
+    if (!nav.serial?.getPorts) return;
+    try {
+      const ports = await nav.serial.getPorts();
+      if (!ports || ports.length === 0) return;
+      const port = ports[0];
+      set({ connecting: true, error: null });
+      await port.open({ baudRate: st.baudRate, dataBits: 8, stopBits: 1, parity: "none" });
+      _port = port;
+      _rxBuffer = [];
+      const info = port.getInfo?.() ?? {};
+      const vid = info.usbVendorId ? `VID:${info.usbVendorId.toString(16).toUpperCase().padStart(4, "0")}` : "";
+      const pid = info.usbProductId ? `PID:${info.usbProductId.toString(16).toUpperCase().padStart(4, "0")}` : "";
+      const label = [vid, pid].filter(Boolean).join(" ") || `WebSerial @ ${st.baudRate}`;
+      _writer = port.writable?.getWriter() ?? null;
+      _reader = port.readable?.getReader() ?? null;
+      _readLoopActive = true;
+      set({ connected: true, connecting: false, portLabel: label, error: null });
+      get()._appendLog({ dir: "SYS", hex: "", note: `刷新后已自动重连 ${label} (${st.baudRate} 8N1)` });
+      (async () => {
+        try {
+          while (_readLoopActive && _reader) {
+            const { value, done } = await _reader.read();
+            if (done) break;
+            if (value && value.length > 0) {
+              set((s) => ({ rxBytes: s.rxBytes + value.length }));
+              for (let i = 0; i < value.length; i++) _rxBuffer.push(value[i]);
+              _parseAndExtractFrames(get);
+            }
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (_readLoopActive) {
+            get()._appendLog({ dir: "SYS", hex: "", note: `读取中断: ${msg}` });
+            set({ error: `串口断开: ${msg}` });
+          }
+        } finally {
+          if (_readLoopActive) {
+            void get().disconnect(false);
+          }
+        }
+      })();
+      await get().queryVersion();
+      window.setTimeout(() => {
+        if (get().connected && !get().polling) get().startPolling();
+      }, 180);
+    } catch {
+      set({ connecting: false });
+    }
+  },
+
+  disconnect: async (manual = true) => {
+    if (manual) _savePref(AUTO_KEY, null);
     _stopPollTimer();
     _readLoopActive = false;
     set({ polling: false });
