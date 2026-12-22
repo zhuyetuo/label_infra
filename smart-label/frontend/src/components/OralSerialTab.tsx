@@ -35,55 +35,59 @@ const INTERVAL_OPTIONS = [
   { value: 5000, label: "5s" },
 ];
 
-function LiveOralChart({ samples }: { samples: OralSample[] }) {
+function SingleSeriesChart({
+  title,
+  unit,
+  color,
+  dash,
+  samples,
+  getValue,
+  height = 200,
+}: {
+  title: string;
+  unit: string;
+  color: string;
+  dash?: number[];
+  samples: OralSample[];
+  getValue: (s: OralSample) => number;
+  height?: number;
+}) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const plotRef = useRef<uPlot | null>(null);
 
   useEffect(() => {
     if (!wrapRef.current) return;
-    const width = wrapRef.current.clientWidth || 720;
+    const width = wrapRef.current.clientWidth || 480;
     const opts: uPlot.Options = {
       width,
-      height: 260,
+      height,
       scales: {
         x: { time: true },
-        gas: { auto: true },
-        env: { auto: true },
+        y: { auto: true },
       },
       axes: [
         { stroke: "#8c8c8c", grid: { stroke: "rgba(140,140,140,0.15)" } },
         {
-          scale: "gas",
-          label: "浓度值 (DF1/DF3)",
-          stroke: "#1677ff",
+          scale: "y",
+          label: unit,
+          stroke: color,
           grid: { stroke: "rgba(140,140,140,0.15)" },
-          size: 56,
-        },
-        {
-          scale: "env",
-          side: 1,
-          label: "温湿度 (°C / %RH)",
-          stroke: "#fa8c16",
-          grid: { show: false },
           size: 56,
         },
       ],
       series: [
         {},
-        { label: "DF1–DF2 (主)", scale: "gas", stroke: "#1677ff", width: 2 },
-        { label: "DF3–DF4 (备)", scale: "gas", stroke: "#722ed1", width: 1.5, dash: [4, 4] },
-        { label: "温度 °C", scale: "env", stroke: "#fa8c16", width: 1.5 },
-        { label: "湿度 %RH", scale: "env", stroke: "#13c2c2", width: 1.5 },
+        { label: title, scale: "y", stroke: color, width: 2, ...(dash ? { dash } : {}) },
       ],
-      legend: { show: true },
+      legend: { show: false },
     };
 
-    const u = new uPlot(opts, [[], [], [], [], []], wrapRef.current);
+    const u = new uPlot(opts, [[], []], wrapRef.current);
     plotRef.current = u;
 
     const ro = new ResizeObserver(() => {
       if (wrapRef.current && plotRef.current) {
-        plotRef.current.setSize({ width: wrapRef.current.clientWidth || 720, height: 260 });
+        plotRef.current.setSize({ width: wrapRef.current.clientWidth || 480, height });
       }
     });
     ro.observe(wrapRef.current);
@@ -93,24 +97,19 @@ function LiveOralChart({ samples }: { samples: OralSample[] }) {
       u.destroy();
       plotRef.current = null;
     };
-  }, []);
+  }, [color, height, title, unit, dash]);
 
   useEffect(() => {
     const u = plotRef.current;
     if (!u) return;
     if (!samples.length) {
-      u.setData([[], [], [], [], []]);
+      u.setData([[], []]);
       return;
     }
-    const xs = samples.map((s) => s.ts / 1000);
-    const df12 = samples.map((s) => s.df12);
-    const df34 = samples.map((s) => s.df34);
-    const temp = samples.map((s) => s.tempC);
-    const rh = samples.map((s) => s.rhPct);
-    u.setData([xs, df12, df34, temp, rh]);
-  }, [samples]);
+    u.setData([samples.map((s) => s.ts / 1000), samples.map(getValue)]);
+  }, [samples, getValue]);
 
-  return <div ref={wrapRef} style={{ width: "100%", minHeight: 260 }} />;
+  return <div ref={wrapRef} style={{ width: "100%", minHeight: height }} />;
 }
 
 export default function OralSerialTab() {
@@ -376,9 +375,68 @@ export default function OralSerialTab() {
         </Col>
       </Row>
 
-      <Card size="small" title="实时变化曲线（切换 Tab 或其他页面继续后台采集）">
-        <LiveOralChart samples={samples} />
-      </Card>
+      <Row gutter={[12, 12]}>
+        <Col xs={24} lg={12}>
+          <Card
+            size="small"
+            title="DF1–DF2 主气体浓度 · 实时曲线"
+            extra={<Typography.Text type="secondary" style={{ fontSize: 12 }}>当前 {lastSample?.df12 ?? "--"} ｜ 峰值 {stats.df12Max}</Typography.Text>}
+          >
+            <SingleSeriesChart
+              title="DF1–DF2"
+              unit="raw"
+              color="#1677ff"
+              samples={samples}
+              getValue={(s) => s.df12}
+            />
+          </Card>
+        </Col>
+        <Col xs={24} lg={12}>
+          <Card
+            size="small"
+            title="DF3–DF4 备用字段 · 实时曲线"
+            extra={<Typography.Text type="secondary" style={{ fontSize: 12 }}>当前 {lastSample?.df34 ?? "--"} ｜ 峰值 {stats.df34Max}</Typography.Text>}
+          >
+            <SingleSeriesChart
+              title="DF3–DF4"
+              unit="raw"
+              color="#722ed1"
+              samples={samples}
+              getValue={(s) => s.df34}
+            />
+          </Card>
+        </Col>
+        <Col xs={24} lg={12}>
+          <Card
+            size="small"
+            title="DF5–DF6 温度 · 实时曲线"
+            extra={<Typography.Text type="secondary" style={{ fontSize: 12 }}>当前 {lastSample ? `${lastSample.tempC.toFixed(1)} °C` : "--"} ｜ 均值 {samples.length ? `${stats.tempAvg.toFixed(1)} °C` : "--"}</Typography.Text>}
+          >
+            <SingleSeriesChart
+              title="温度"
+              unit="°C"
+              color="#fa8c16"
+              samples={samples}
+              getValue={(s) => s.tempC}
+            />
+          </Card>
+        </Col>
+        <Col xs={24} lg={12}>
+          <Card
+            size="small"
+            title="DF7–DF8 湿度 · 实时曲线"
+            extra={<Typography.Text type="secondary" style={{ fontSize: 12 }}>当前 {lastSample ? `${lastSample.rhPct.toFixed(1)} %RH` : "--"} ｜ 均值 {samples.length ? `${stats.rhAvg.toFixed(1)} %RH` : "--"}</Typography.Text>}
+          >
+            <SingleSeriesChart
+              title="湿度"
+              unit="%RH"
+              color="#13c2c2"
+              samples={samples}
+              getValue={(s) => s.rhPct}
+            />
+          </Card>
+        </Col>
+      </Row>
 
       <Card
         size="small"
