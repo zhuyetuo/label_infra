@@ -5,6 +5,7 @@ import {
   Button,
   Card,
   Col,
+  Collapse,
   Input,
   Row,
   Segmented,
@@ -438,48 +439,60 @@ export default function OralSerialTab() {
         </Col>
       </Row>
 
-      <Card
+      <Collapse
         size="small"
-        title="串口收发 HEX 日志（最近 300 条）"
-        extra={
-          <Space size={8}>
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              读取帧: <code>11 01 01 ED</code> ｜ 固件帧: <code>11 01 1E D0</code>
-            </Typography.Text>
-            <Button size="small" onClick={clearLogs}>
-              清空日志
-            </Button>
-          </Space>
-        }
-      >
-        <div
-          style={{
-            maxHeight: 260,
-            overflowY: "auto",
-            fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-            fontSize: 12,
-            lineHeight: 1.7,
-          }}
-        >
-          {logs.length === 0 ? (
-            <Typography.Text type="secondary">暂无收发记录。连接串口后会自动查询固件版本并开始 1s 轮询。</Typography.Text>
-          ) : (
-            logs.map((l, idx) => (
-              <div key={`${l.ts}-${idx}`} style={{ display: "flex", gap: 8, borderBottom: "1px solid rgba(140,140,140,0.12)" }}>
-                <span style={{ color: "#8c8c8c", flexShrink: 0 }}>{l.timeStr}</span>
-                <Tag
-                  color={l.dir === "TX" ? "blue" : l.dir === "RX" ? (l.checksumOk === false ? "red" : "green") : "default"}
-                  style={{ marginInlineEnd: 0, lineHeight: "18px", height: 20 }}
-                >
-                  {l.dir}
-                </Tag>
-                {l.hex && <span style={{ flexShrink: 0 }}>{l.hex}</span>}
-                {l.note && <span style={{ color: "#8c8c8c" }}>{l.note}</span>}
+        items={[
+          {
+            key: "hex-log",
+            label: (
+              <Space size={8}>
+                <span>串口收发 HEX 日志</span>
+                <Tag style={{ marginInlineEnd: 0 }}>{logs.length} / 300 条</Tag>
+                {badChecksumCount > 0 && <Tag color="red">校验失败 {badChecksumCount}</Tag>}
+              </Space>
+            ),
+            extra: (
+              <Space size={8} onClick={(e) => e.stopPropagation()}>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  读取帧: <code>11 01 01 ED</code> ｜ 固件帧: <code>11 01 1E D0</code>
+                </Typography.Text>
+                <Button size="small" onClick={clearLogs}>
+                  清空日志
+                </Button>
+              </Space>
+            ),
+            children: (
+              <div
+                style={{
+                  maxHeight: 240,
+                  overflowY: "auto",
+                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  fontSize: 12,
+                  lineHeight: 1.7,
+                }}
+              >
+                {logs.length === 0 ? (
+                  <Typography.Text type="secondary">暂无收发记录。连接串口后会自动查询固件版本并开始 1s 轮询。</Typography.Text>
+                ) : (
+                  logs.map((l, idx) => (
+                    <div key={`${l.ts}-${idx}`} style={{ display: "flex", gap: 8, borderBottom: "1px solid rgba(140,140,140,0.12)" }}>
+                      <span style={{ color: "#8c8c8c", flexShrink: 0 }}>{l.timeStr}</span>
+                      <Tag
+                        color={l.dir === "TX" ? "blue" : l.dir === "RX" ? (l.checksumOk === false ? "red" : "green") : "default"}
+                        style={{ marginInlineEnd: 0, lineHeight: "18px", height: 20 }}
+                      >
+                        {l.dir}
+                      </Tag>
+                      {l.hex && <span style={{ flexShrink: 0 }}>{l.hex}</span>}
+                      {l.note && <span style={{ color: "#8c8c8c" }}>{l.note}</span>}
+                    </div>
+                  ))
+                )}
               </div>
-            ))
-          )}
-        </div>
-      </Card>
+            ),
+          },
+        ]}
+      />
     </Space>
   );
 }
