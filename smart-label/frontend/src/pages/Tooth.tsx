@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Alert, Button, Checkbox, Collapse, Empty, Image, Modal, Progress, Radio, Slider, Space, Spin, Table, Tabs, Tag, Tooltip, Typography, message } from "antd";
 import { useSearchParams } from "react-router-dom";
 import Vision from "@/pages/Vision";
+import OralSerialTab from "@/components/OralSerialTab";
 import { hasFeature, useAuthStore } from "@/stores/authStore";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -31,15 +32,24 @@ export default function Tooth() {
   const userInfo = useAuthStore((st) => st.userInfo);
   const canDetect = hasFeature(userInfo, "tooth");
   const [params, setParams] = useSearchParams();
-  const tab = !canDetect ? "seg" : params.get("tab") === "seg" ? "seg" : "detect";
+  const reqTab = params.get("tab");
+  const tab =
+    reqTab === "oral"
+      ? "oral"
+      : !canDetect
+      ? "seg"
+      : reqTab === "seg"
+      ? "seg"
+      : "detect";
   const items = [
     ...(canDetect ? [{ key: "detect", label: "牙齿检测", children: <ToothDetect /> }] : []),
     { key: "seg", label: "口腔实例分割", children: <Vision fixedAlbum="oral" embedded /> },
+    { key: "oral", label: "口腔口气串口", children: <OralSerialTab /> },
   ];
   return (
     <Tabs
       activeKey={tab}
-      onChange={(k) => setParams(k === "seg" ? { tab: "seg" } : {}, { replace: true })}
+      onChange={(k) => setParams(k === "detect" ? {} : { tab: k }, { replace: true })}
       items={items}
       destroyInactiveTabPane
       tabBarStyle={{ marginBottom: 8 }}

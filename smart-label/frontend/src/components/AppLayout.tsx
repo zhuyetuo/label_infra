@@ -3,6 +3,7 @@ import { SkinStandardDrawer, useStandardInset } from "@/components/SkinStandard"
 import { useEffect, useState } from "react";
 import { Badge, Layout, Menu, Space, Tag, Tooltip, Typography } from "antd";
 import { useThemeStore } from "@/stores/themeStore";
+import { useOralSerialStore } from "@/stores/oralSerialStore";
 import { useQuery } from "@tanstack/react-query";
 import { Navigate, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { getMe } from "@/api/auth";
@@ -184,6 +185,9 @@ export default function AppLayout() {
 
   const returned = useReturnedSegments();
   const standardInset = useStandardInset();
+  const oralConnected = useOralSerialStore((st) => st.connected);
+  const oralLast = useOralSerialStore((st) => st.lastSample);
+  const oralRecording = useOralSerialStore((st) => st.recording);
   // 左边「项目」上标抓挠还有多少没通过 / 没审（管理员、审核员看）
   const reviewer = userInfo?.role === "admin" || userInfo?.role === "super_admin" || userInfo?.role === "reviewer";
   // 我现在重点补什么（每人一个，项目页顶部切，只影响自己）：角标按它统计。默认抓挠
@@ -245,6 +249,17 @@ export default function AppLayout() {
           )}
         </Space>
         <Space>
+          {oralConnected && !(location.pathname === "/tooth" && new URLSearchParams(location.search).get("tab") === "oral") && (
+            <Tooltip title="口腔口气串口正在后台持续接收数据，点击返回实时曲线">
+              <Tag
+                color={oralRecording ? "red" : "green"}
+                style={{ cursor: "pointer", marginInlineEnd: 0 }}
+                onClick={() => navigate("/tooth?tab=oral")}
+              >
+                ● 口腔串口后台{oralRecording ? "录制" : "在线"}{oralLast ? ` · DF1=${oralLast.df12}` : ""}
+              </Tag>
+            </Tooltip>
+          )}
           <ThemeSwitch />
           {userInfo && <RoleTag role={userInfo.readOnly ? "viewer" : userInfo.role} />}
           <Typography.Text style={{ color: "#fff" }}>{userInfo?.display_name}</Typography.Text>
