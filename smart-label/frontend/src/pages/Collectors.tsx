@@ -467,6 +467,25 @@ function SmoothSnapshotImg({
   );
 }
 
+function fmtDownDur(sec?: number | null): string {
+  const s = Math.max(0, Math.round(sec || 0));
+  if (s < 60) return `${s}s`;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  const p2 = (n: number) => String(n).padStart(2, "0");
+  return h > 0 ? `${p2(h)}:${p2(m)}:${p2(r)}` : `00:${p2(m)}:${p2(r)}`;
+}
+
+function fmtDownSince(downSec?: number | null, refEpochSec?: number | null): string {
+  const s = Math.max(0, Math.round(downSec || 0));
+  if (s <= 0) return "";
+  const baseMs = refEpochSec && refEpochSec > 1e9 ? refEpochSec * 1000 : Date.now();
+  const d = new Date(baseMs - s * 1000);
+  const p2 = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`;
+}
+
 export default function Collectors() {
   const [data, setData] = useState<HubStatusResp | null>(null);
   const [batHist, setBatHist] = useState<Record<string, BatHistEntry>>({});
@@ -1666,14 +1685,22 @@ export default function Collectors() {
                                         inset: 0,
                                         background: "rgba(168,7,26,0.72)",
                                         display: "flex",
+                                        flexDirection: "column",
                                         alignItems: "center",
                                         justifyContent: "center",
+                                        gap: 2,
                                         fontSize: 10,
+                                        lineHeight: 1.25,
                                         fontWeight: 600,
                                         color: "#fff",
+                                        textAlign: "center",
+                                        padding: "0 4px",
                                       }}
                                     >
-                                      断联 {Math.round(cam.down_sec || 0)}s
+                                      <div>断联 {fmtDownDur(cam.down_sec)}</div>
+                                      <div style={{ fontSize: 9, fontWeight: 500, opacity: 0.92, whiteSpace: "nowrap" }}>
+                                        {fmtDownSince(cam.down_sec, c.last_seen)}
+                                      </div>
                                     </div>
                                   )}
                                 </div>
@@ -1859,16 +1886,22 @@ export default function Collectors() {
                                     inset: 0,
                                     background: "rgba(168,7,26,0.72)",
                                     display: "flex",
+                                    flexDirection: "column",
                                     alignItems: "center",
                                     justifyContent: "center",
+                                    gap: 2,
                                     fontSize: 10,
+                                    lineHeight: 1.25,
                                     fontWeight: 600,
                                     color: "#fff",
                                     textAlign: "center",
-                                    padding: 2,
+                                    padding: "0 4px",
                                   }}
                                 >
-                                  断联 {Math.round(cam.down_sec || 0)}s
+                                  <div>断联 {fmtDownDur(cam.down_sec)}</div>
+                                  <div style={{ fontSize: 9, fontWeight: 500, opacity: 0.92, whiteSpace: "nowrap" }}>
+                                    {fmtDownSince(cam.down_sec, c.last_seen)}
+                                  </div>
                                 </div>
                               )}
                             </div>
@@ -2671,7 +2704,7 @@ export default function Collectors() {
               <CameraOutlined />
               <span>{collectorLabel(previewCam.cid)} · {previewCam.label} 实时画面预览</span>
               <Tag color={previewCam.connected ? "green" : "red"} style={{ margin: 0 }}>
-                {previewCam.connected ? `正常 ${previewCam.fps.toFixed(0)}fps` : `断联 ${Math.round(previewCam.down_sec || 0)}s（请检查 USB）`}
+                {previewCam.connected ? `正常 ${previewCam.fps.toFixed(0)}fps` : `断联 ${fmtDownDur(previewCam.down_sec)} · ${fmtDownSince(previewCam.down_sec)} 起（请检查 USB）`}
               </Tag>
             </Space>
           ) : ""
