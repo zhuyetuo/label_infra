@@ -183,11 +183,11 @@ async def list_available_days(db: AsyncSession, limit: int = 30, model: str = "v
     return res
 
 
-async def _list_available_days_uncached(db: AsyncSession, limit: int = 30, model: str = "v11_micro_kd61_b045") -> list[dict[str, Any]]:
+def _scan_raw_days_sync(limit: int) -> tuple[list[tuple[str, str, list[str]]], set[str], set[str]] | None:
+    """在独立线程中扫描 NAS raw 目录和缓存目录，避免 SMB I/O 堵塞时卡死 FastAPI 主事件循环。"""
     raw_root = Path(settings.nas_root) / "data_raw"
     if not raw_root.is_dir():
-        return []
-    idx = await dog_index(db)
+        return None
     found: list[tuple[str, str, Path]] = []
     for entry in raw_root.iterdir():
         if not entry.is_dir():
@@ -203,22 +203,32 @@ async def _list_available_days_uncached(db: AsyncSession, limit: int = 30, model
         found.append((date_iso, site, entry))
     found.sort(key=lambda x: (x[0], x[1]), reverse=True)
 
-    # 缓存文件是否存在：各列一次目录，不对每天每只狗单独 stat
     def _names(p: Path) -> set[str]:
         try:
             with os.scandir(p) as it:
                 return {e.name for e in it}
         except OSError:
             return set()
+
     day_cache_names = _names(CACHE_DIR)
     dog_cache_names = _names(CACHE_DIR / "dogs")
+    scanned = [(date_iso, site, _imu_files_of(dpath)) for date_iso, site, dpath in found[:limit]]
+    return scanned, day_cache_names, dog_cache_names
+
+
+async def _list_available_days_uncached(db: AsyncSession, limit: int = 30, model: str = "v11_micro_kd61_b045") -> list[dict[str, Any]]:
+    idx = await dog_index(db)
+    scan_res = await asyncio.to_thread(_scan_raw_days_sync, limit)
+    if scan_res is None:
+        return []
+    scanned, day_cache_names, dog_cache_names = scan_res
 
     out: list[dict[str, Any]] = []
-    for date_iso, site, dpath in found[:limit]:
+    for date_iso, site, imu_nums in scanned:
         dog_imus: dict[str, set[str]] = {}
         dog_csvs: dict[str, int] = {}
         csv_count = 0
-        for imu_num in _imu_files_of(dpath):
+        for imu_num in imu_nums:
             csv_count += 1
             imu_id = f"IMU{imu_num}"
             dog_name = idx.name(imu_id, site=site, date_str=date_iso) or imu_id

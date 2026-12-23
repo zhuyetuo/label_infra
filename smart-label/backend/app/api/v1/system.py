@@ -66,15 +66,39 @@ def _read(path: str) -> str:
         return ""
 
 
-def _cpu_times() -> tuple[int, int] | None:
-    """(总 jiffies, 空闲 jiffies)"""
+def _cpu_times() -> tuple[int, int, int] | None:
+    """(总 jiffies, 空闲 jiffies, iowait jiffies)"""
     line = _read("/proc/stat").split("\n", 1)[0]
     parts = line.split()
     if not parts or parts[0] != "cpu":
         return None
     vals = [int(x) for x in parts[1:]]
-    idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
-    return sum(vals), idle
+    iowait = vals[4] if len(vals) > 4 else 0
+    idle = vals[3] + iowait
+    return sum(vals), idle, iowait
+
+
+def _procs_blocked() -> int | None:
+    """/proc/stat 里的 procs_blocked：当前卡在等磁盘/NAS I/O 的进程数（D 状态）"""
+    for line in _read("/proc/stat").splitlines():
+        if line.startswith("procs_blocked "):
+            try:
+                return int(line.split()[1])
+            except (IndexError, ValueError):
+                return None
+    return None
+
+
+def _nas_probe_sync(path: str) -> tuple[bool, int | None, str | None]:
+    """测一下 NAS 根目录 stat 响应耗时（放在线程池执行，绝不堵事件循环）"""
+    if not path:
+        return False, None, "未配置"
+    t0 = time.perf_counter()
+    try:
+        os.stat(path)
+        return True, round((time.perf_counter() - t0) * 1000), None
+    except OSError as e:
+        return False, None, str(e)[:120]
 
 
 def _meminfo() -> dict[str, int]:
@@ -133,25 +157,50 @@ async def get_status():
     await asyncio.sleep(0.3)
     b = _cpu_times()
     cpu_pct = None
+    iowait_pct = None
     if a and b and b[0] > a[0]:
-        cpu_pct = round(100 * (1 - (b[1] - a[1]) / (b[0] - a[0])), 1)
+        total_d = b[0] - a[0]
+        cpu_pct = round(100 * (1 - (b[1] - a[1]) / total_d), 1)
+        iowait_pct = round(100 * (b[2] - a[2]) / total_d, 1)
     load = _read("/proc/loadavg").split()[:3]
     mem = _meminfo()
     up = _read("/proc/uptime").split()
+    blocked_n = _procs_blocked()
 
-    # 磁盘：同一块盘只报一次
-    disks, seen = [], set()
-    for p in (settings.nas_root, settings.log_dir, "/"):
-        try:
-            dev = os.stat(p).st_dev
-        except OSError:
-            continue
-        if dev in seen:
-            continue
-        seen.add(dev)
-        d = _disk(p)
-        if d:
-            disks.append(d)
+    # 磁盘容量 + NAS 元数据响应耗时：全部丢到线程池并加超时，避免 NAS 堵塞时拖死监控接口本身
+    def _collect_disks() -> list[dict]:
+        out, seen_dev, seen_cap = [], set(), set()
+        for p in (settings.nas_root, "/", settings.log_dir):
+            try:
+                dev = os.stat(p).st_dev
+            except OSError:
+                continue
+            if dev in seen_dev:
+                continue
+            d = _disk(p)
+            if not d:
+                continue
+            # Docker 里 overlayfs(/) 和 bind mount(logs) 的 st_dev 不同，
+            # 但底层其实是同一块物理盘，按 (总容量, 可用GB) 去重，只留一个 NAS + 一个服务器盘
+            cap_key = (d["total"], d["free"] // (1024 ** 3))
+            if cap_key in seen_cap:
+                continue
+            seen_dev.add(dev)
+            seen_cap.add(cap_key)
+            out.append(d)
+        return out
+
+    try:
+        nas_ok, nas_ms, nas_err = await asyncio.wait_for(
+            asyncio.to_thread(_nas_probe_sync, settings.nas_root), timeout=2.5
+        )
+    except asyncio.TimeoutError:
+        nas_ok, nas_ms, nas_err = False, 2500, "NAS stat 超过 2.5s 未响应"
+
+    try:
+        disks = await asyncio.wait_for(asyncio.to_thread(_collect_disks), timeout=2.5)
+    except asyncio.TimeoutError:
+        disks = []
 
     # 后端进程自己占多少内存
     rss = None
@@ -186,6 +235,13 @@ async def get_status():
         "mem": {"total": mem.get("MemTotal"), "available": mem.get("MemAvailable"),
                 "swap_total": mem.get("SwapTotal"), "swap_free": mem.get("SwapFree")},
         "disks": disks,
+        "io": {
+            "iowait_pct": iowait_pct,
+            "procs_blocked": blocked_n,
+            "nas_ok": nas_ok,
+            "nas_stat_ms": nas_ms,
+            "nas_error": nas_err,
+        },
         "uptime_sec": float(up[0]) if up else None,
         "api_rss": rss,
         "db": dbinfo,

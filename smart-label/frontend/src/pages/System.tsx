@@ -136,18 +136,48 @@ export default function System() {
         </Col>
         <Col xs={24} md={12}>
           <Card size="small" title="磁盘">
-            {(st?.disks ?? []).map((d) => {
-              const p = Math.round((d.used / d.total) * 100);
-              return (
-                <div key={d.path} style={{ marginBottom: 6 }}>
-                  <div style={{ fontSize: 12 }}>
-                    <Typography.Text code>{d.path}</Typography.Text> 剩 {gb(d.free)} / 共 {gb(d.total)}
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 24, alignItems: "flex-start" }}>
+              {(st?.disks ?? []).map((d) => {
+                const p = Math.round((d.used / d.total) * 100);
+                const label = d.path === "/" ? "服务器磁盘" : d.path.includes("ai_data") ? "NAS" : d.path;
+                return (
+                  <div key={d.path} style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 210 }}>
+                    <Progress type="dashboard" size={90} percent={p} strokeColor={pctColor(p)} />
+                    <div style={{ fontSize: 12 }}>
+                      <div style={{ fontWeight: 600 }}>{label}</div>
+                      <Typography.Text type="secondary" style={{ fontSize: 11 }}>{d.path}</Typography.Text>
+                      <div style={{ marginTop: 4 }}>剩 {gb(d.free)} / 共 {gb(d.total)}</div>
+                    </div>
                   </div>
-                  <Progress percent={p} strokeColor={pctColor(p)} size="small" />
+                );
+              })}
+            </div>
+            {st?.io && (() => {
+              const iow = st.io.iowait_pct ?? 0;
+              const blk = st.io.procs_blocked ?? 0;
+              const ms = st.io.nas_stat_ms;
+              const isBad = st.io.nas_ok === false || blk >= 4 || iow >= 15 || (ms != null && ms >= 500);
+              const isWarn = !isBad && (blk >= 2 || iow >= 5 || (ms != null && ms >= 100));
+              const tagColor = isBad ? "red" : isWarn ? "orange" : "green";
+              const tagText = isBad ? "I/O 堵塞" : isWarn ? "I/O 偏忙" : "I/O 顺畅";
+              return (
+                <div style={{ marginTop: 8, paddingTop: 6, borderTop: `1px solid ${token.colorBorderSecondary}`, fontSize: 12, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                  <Tag color={tagColor} style={{ margin: 0 }}>{tagText}</Tag>
+                  <span>
+                    I/O 等待 <b style={{ color: iow >= 15 ? "#ff4d4f" : iow >= 5 ? "#faad14" : undefined }}>{st.io.iowait_pct ?? "-"}%</b>
+                  </span>
+                  <span>
+                    D 态阻塞 <b style={{ color: blk >= 4 ? "#ff4d4f" : blk >= 2 ? "#faad14" : undefined }}>{st.io.procs_blocked ?? "-"}</b> 个
+                  </span>
+                  <span>
+                    NAS 响应 {st.io.nas_ok === false
+                      ? <b style={{ color: "#ff4d4f" }}>{st.io.nas_error || "超时"}</b>
+                      : <b style={{ color: (ms ?? 0) >= 500 ? "#ff4d4f" : (ms ?? 0) >= 100 ? "#faad14" : undefined }}>{ms ?? "-"} ms</b>}
+                  </span>
                 </div>
               );
-            })}
-            <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+            })()}
+            <Typography.Text type="secondary" style={{ fontSize: 11, display: "block", marginTop: 4 }}>
               服务器已运行 {st?.uptime_sec ? `${(st.uptime_sec / 86400).toFixed(1)} 天` : "-"}
             </Typography.Text>
           </Card>

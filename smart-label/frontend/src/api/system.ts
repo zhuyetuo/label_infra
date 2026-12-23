@@ -4,6 +4,14 @@ export interface SysStatus {
   cpu: { percent: number | null; count: number | null; load: number[] | null };
   mem: { total?: number; available?: number; swap_total?: number; swap_free?: number };
   disks: { path: string; total: number; used: number; free: number }[];
+  /** 磁盘 / NAS I/O 堵塞指标 */
+  io?: {
+    iowait_pct: number | null;
+    procs_blocked: number | null;
+    nas_ok: boolean | null;
+    nas_stat_ms: number | null;
+    nas_error: string | null;
+  };
   uptime_sec: number | null;
   api_rss: number | null;
   db: {
