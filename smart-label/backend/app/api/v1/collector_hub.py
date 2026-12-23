@@ -104,7 +104,7 @@ async def collector_heartbeat(body: HeartbeatIn, request: Request):
     for _im in body.imus:
         if _im.battery_volts is not None:
             _im.battery_pct = volts_to_calibrated_pct(_im.battery_volts, _im.imu)
-    res = hub.process_heartbeat(body.model_dump(), client_ip=ip)
+    res = await asyncio.to_thread(hub.process_heartbeat, body.model_dump(), client_ip=ip)
     if body.collector_id in ("yingpeng", "bolangwang1", "bolangwang2", "bolangwang3"):
         _now_yp = _time.time()
         try:
@@ -172,7 +172,7 @@ async def get_camera_snapshot(collector_id: str, cam_label: str):
 
 @router.get("/status")
 async def collector_status(db: AsyncSession = Depends(get_db)):
-    data = hub.get_hub_status()
+    data = await asyncio.to_thread(hub.get_hub_status)
     # 自动按平台狗档案实时补全每个 IMU 对应的真实狗名与品种（直读 dogs 表，改名即刻生效）
     try:
         from app.services.dog_name_service import dog_index
@@ -207,14 +207,14 @@ class HandoverIn(BaseModel):
 @router.post("/handover")
 async def collector_handover(body: HandoverIn):
     try:
-        return ok(hub.force_handover_imu(body.imu, body.from_collector, body.to_collector, body.hold_sec))
+        return ok(await asyncio.to_thread(hub.force_handover_imu, body.imu, body.from_collector, body.to_collector, body.hold_sec))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.post("/pin")
 async def collector_pin(body: PinIn):
-    return ok(hub.set_imu_pin(body.imu, body.collector_id))
+    return ok(await asyncio.to_thread(hub.set_imu_pin, body.imu, body.collector_id))
 
 
 class RestartIn(BaseModel):
@@ -230,13 +230,13 @@ class SyncActionIn(BaseModel):
 
 @router.post("/config")
 async def collector_config(body: ConfigIn):
-    return ok(hub.set_roam_config(roam_enabled=body.roam_enabled, outdoor_min_rssi=body.outdoor_min_rssi, auto_sync_nas=body.auto_sync_nas))
+    return ok(await asyncio.to_thread(hub.set_roam_config, roam_enabled=body.roam_enabled, outdoor_min_rssi=body.outdoor_min_rssi, auto_sync_nas=body.auto_sync_nas))
 
 
 @router.post("/restart", dependencies=[Depends(require_role(UserRole.admin, UserRole.super_admin))])
 async def collector_restart(body: RestartIn, user: User = Depends(get_current_user)):
     try:
-        res = hub.request_collector_restart(body.collector_id, requested_by=user.username, action=body.action)
+        res = await asyncio.to_thread(hub.request_collector_restart, body.collector_id, requested_by=user.username, action=body.action)
         return ok(res)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -244,13 +244,13 @@ async def collector_restart(body: RestartIn, user: User = Depends(get_current_us
 
 @router.get("/sync-status")
 async def collector_sync_status():
-    return ok(hub.get_sync_status())
+    return ok(await asyncio.to_thread(hub.get_sync_status))
 
 
 @router.post("/sync-action", dependencies=[Depends(require_role(UserRole.admin, UserRole.super_admin))])
 async def collector_sync_action(body: SyncActionIn, user: User = Depends(get_current_user)):
     try:
-        res = hub.request_sync_action(
+        res = await asyncio.to_thread(hub.request_sync_action,
             action=body.action,
             collector_id=body.collector_id,
             day_dir=body.day_dir,

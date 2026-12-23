@@ -1046,7 +1046,7 @@ async def generate_delivery(
         "dogs": dogs_out,
     }
 
-    if not want_dogs:
+    if not want_dogs and not (len(items) > 0 and ok_files == 0 and err_files > 0):
         tmp = cache_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, cache_file)
