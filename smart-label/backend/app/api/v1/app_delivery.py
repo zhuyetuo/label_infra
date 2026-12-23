@@ -14,7 +14,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.deps import get_current_user
+from app.core.deps import get_current_user, require_role
+from app.models.user import UserRole
 from app.db.session import get_db
 from app.schemas.envelope import ok
 from app.services import app_delivery_service as svc
@@ -122,12 +123,17 @@ async def locate_video(
     imu: str = "",
     fallback_imus: str = "",
     db: AsyncSession = Depends(get_db),
+    user=Depends(get_current_user),
 ):
     """定位某条 0x09 事件对应的原始小时 MP4 视频和精确播放偏移秒数（提前 3 秒起播）。
 
     有单间的场地按「这只狗住几号间 + 机位核对页存下的纠正」找画面，**不按文件名里的 camN / imuN**：
     采集机摄像头重插后文件名的 cam 号会错位（博朗旺 12-01 文件名 cam2 实际拍的是 3 号间），
     按文件名找，小七的事件会配上隔壁平安的画面。"""
+    import asyncio as _aio_hc
+    _hidden_hit = await _aio_hc.to_thread(_find_hidden_overlap, date, site, start_ts, duration_s)
+    if _hidden_hit and getattr(user, "role", None) != UserRole.super_admin:
+        raise HTTPException(403, f"该片段已被超级管理员屏蔽（{_hidden_hit.get('reason') or '敏感画面'}），不可播放")
     dpath = svc._day_dir_for(date, site)
     if not dpath:
         raise HTTPException(404, f"找不到目录：{date} / {site}")
@@ -1092,14 +1098,27 @@ def _compute_reviews_summary_sync(model: str, gap_mode: str, slice_checkpoints: 
     return {"by_date": by_date}
 
 
+_REVIEWS_SUMMARY_CACHE: dict[tuple[str, str, bool], tuple[float, dict]] = {}
+_REVIEWS_SUMMARY_TTL_S = 15.0
+
+
 @router.get("/reviews/summary")
 async def get_reviews_summary(
     model: str = Query("v11_micro_kd61_b045"),
     gap_mode: str = Query("bridge_short"),
     slice_checkpoints: bool = Query(True),
 ):
-    import asyncio
-    return ok(await asyncio.to_thread(_compute_reviews_summary_sync, model, gap_mode, slice_checkpoints))
+    import asyncio, time as _t
+    ck = (model, gap_mode, bool(slice_checkpoints))
+    now_m = _t.monotonic()
+    hit = _REVIEWS_SUMMARY_CACHE.get(ck)
+    if hit and (now_m - hit[0]) < _REVIEWS_SUMMARY_TTL_S:
+        return ok(hit[1])
+    res = await asyncio.to_thread(_compute_reviews_summary_sync, model, gap_mode, slice_checkpoints)
+    if len(_REVIEWS_SUMMARY_CACHE) > 64:
+        _REVIEWS_SUMMARY_CACHE.clear()
+    _REVIEWS_SUMMARY_CACHE[ck] = (now_m, res)
+    return ok(res)
 
 
 # 自定义快捷标签（持久化到 NAS 共享目录，跨浏览器/刷新永久保留）
@@ -1171,3 +1190,94 @@ async def update_custom_tags(body: CustomTagIn):
     if len(clean) > 80:
         raise HTTPException(status_code=400, detail="标签名最多 80 个字")
     return ok(await asyncio.to_thread(_mutate_custom_tags_sync, body.verdict, clean, body.action))
+
+
+# ── 超级管理员屏蔽片段（跨模型按真实时间段屏蔽，普通账号无法播放/定位） ──────────────────
+_HIDDEN_CLIPS_FILE = REVIEWS_DIR / "_hidden_clips.json"
+
+
+def _load_hidden_clips_sync() -> dict:
+    import json
+    REVIEWS_DIR.mkdir(parents=True, exist_ok=True)
+    if not _HIDDEN_CLIPS_FILE.is_file():
+        return {}
+    try:
+        d = json.loads(_HIDDEN_CLIPS_FILE.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _find_hidden_overlap(date_str: str, site: str, start_ts: float, duration_s: float = 0.0) -> dict | None:
+    clips = _load_hidden_clips_sync()
+    s0 = float(start_ts)
+    e0 = s0 + max(0.0, float(duration_s))
+    for item in clips.values():
+        if not isinstance(item, dict):
+            continue
+        if item.get("date") != date_str or item.get("site") != site:
+            continue
+        hs = float(item.get("start_ts") or 0)
+        he = hs + max(0.0, float(item.get("duration_s") or 0))
+        if abs(s0 - hs) <= 3.0 or (s0 < he and hs < e0):
+            return item
+    return None
+
+
+def _mutate_hidden_clip_sync(payload: dict, action: str) -> dict:
+    import fcntl, json, os, time
+    REVIEWS_DIR.mkdir(parents=True, exist_ok=True)
+    lock_fp = REVIEWS_DIR / "._hidden_clips.lock"
+    with open(lock_fp, "w", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            cur = _load_hidden_clips_sync()
+            key = payload["key"]
+            if action == "hide":
+                cur[key] = payload
+            else:
+                cur.pop(key, None)
+            tmp_fp = REVIEWS_DIR / f"._hidden_clips.{os.getpid()}.{int(time.time()*1000)}.tmp"
+            tmp_fp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp_fp.replace(_HIDDEN_CLIPS_FILE)
+            return {"items": list(cur.values())}
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+class HiddenClipIn(BaseModel):
+    date: str
+    site: str
+    dog_name: str = ""
+    start_ts: float
+    duration_s: float = 0.0
+    reason: str = "敏感画面"
+    action: str = Field("hide", pattern="^(hide|unhide)$")
+
+
+@router.get("/hidden-clips")
+async def get_hidden_clips():
+    import asyncio
+    clips = await asyncio.to_thread(_load_hidden_clips_sync)
+    return ok({"items": list(clips.values())})
+
+
+@router.post("/hidden-clips", dependencies=[Depends(require_role(UserRole.super_admin))])
+async def mutate_hidden_clip(body: HiddenClipIn, user=Depends(get_current_user)):
+    import asyncio
+    from datetime import datetime as _dt_hc
+    ts_int = int(round(body.start_ts))
+    key = f"{body.date}::{body.site}::{body.dog_name}::{ts_int}"
+    payload = {
+        "key": key,
+        "date": body.date,
+        "site": body.site,
+        "dog_name": body.dog_name,
+        "start_ts": ts_int,
+        "duration_s": round(float(body.duration_s), 2),
+        "reason": (body.reason or "敏感画面").strip()[:200],
+        "hidden_by": getattr(user, "username", None) or "super_admin",
+        "hidden_at": _dt_hc.now().isoformat(timespec="seconds"),
+    }
+    res = await asyncio.to_thread(_mutate_hidden_clip_sync, payload, body.action)
+    return ok(res)

@@ -108,20 +108,34 @@ async def collector_heartbeat(body: HeartbeatIn, request: Request):
     res = await asyncio.to_thread(hub.process_heartbeat, body.model_dump(), client_ip=ip)
     if body.collector_id in ("yingpeng", "bolangwang1", "bolangwang2", "bolangwang3"):
         _now_yp = _time.time()
-        try:
-            for _im in body.imus:
-                if _im.connected and _im.battery_volts is not None and (_now_yp - _YP_LAST_LOG_TS.get(f"{body.collector_id}:{_im.imu}", 0.0)) >= 290.0:
-                    _YP_LAST_LOG_TS[f"{body.collector_id}:{_im.imu}"] = _now_yp
-                    _csv_p = _YP_CURVE_CSV if body.collector_id == "yingpeng" else (hub.HUB_DIR / "bolangwang_battery_curve.csv")
-                    _csv_p.parent.mkdir(parents=True, exist_ok=True)
-                    _is_new = not _csv_p.exists()
-                    with open(_csv_p, "a", newline="", encoding="utf-8") as _f:
-                        _w = _csv.writer(_f)
-                        if _is_new:
-                            _w.writerow(["ts", "iso_time", "imu", "volts", "pct", "hz", "connected"])
-                        _w.writerow([int(_now_yp), _dt.fromtimestamp(_now_yp).strftime("%Y-%m-%d %H:%M:%S"), _im.imu, round(float(_im.battery_volts), 3), _im.battery_pct, round(float(_im.hz), 1), 1 if _im.connected else 0])
-        except Exception:
-            pass
+        _rows_to_log: list[tuple[Path, list]] = []
+        _csv_p = _YP_CURVE_CSV if body.collector_id == "yingpeng" else (hub.HUB_DIR / "bolangwang_battery_curve.csv")
+        for _im in body.imus:
+            if _im.connected and _im.battery_volts is not None and (_now_yp - _YP_LAST_LOG_TS.get(f"{body.collector_id}:{_im.imu}", 0.0)) >= 290.0:
+                _YP_LAST_LOG_TS[f"{body.collector_id}:{_im.imu}"] = _now_yp
+                _rows_to_log.append((_csv_p, [
+                    int(_now_yp),
+                    _dt.fromtimestamp(_now_yp).strftime("%Y-%m-%d %H:%M:%S"),
+                    _im.imu,
+                    round(float(_im.battery_volts), 3),
+                    _im.battery_pct,
+                    round(float(_im.hz), 1),
+                    1 if _im.connected else 0,
+                ]))
+        if _rows_to_log:
+            def _write_curves(rows: list[tuple[Path, list]]) -> None:
+                try:
+                    for fp, row in rows:
+                        fp.parent.mkdir(parents=True, exist_ok=True)
+                        is_new = not fp.exists()
+                        with open(fp, "a", newline="", encoding="utf-8") as _f:
+                            _w = _csv.writer(_f)
+                            if is_new:
+                                _w.writerow(["ts", "iso_time", "imu", "volts", "pct", "hz", "connected"])
+                            _w.writerow(row)
+                except Exception:
+                    pass
+            await asyncio.to_thread(_write_curves, _rows_to_log)
     return ok(res)
 
 

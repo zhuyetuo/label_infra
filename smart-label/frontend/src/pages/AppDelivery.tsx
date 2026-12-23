@@ -5,6 +5,7 @@ import {
 } from "antd";
 import { CalendarOutlined, CheckCircleFilled, CheckCircleOutlined, CloseCircleFilled, CloudDownloadOutlined, CopyOutlined, PlayCircleOutlined, QuestionCircleFilled, ReloadOutlined, StepBackwardOutlined, StepForwardOutlined, ThunderboltOutlined, VideoCameraOutlined } from "@ant-design/icons";
 import request, { errMsg } from "@/utils/request";
+import { useAuthStore } from "@/stores/authStore";
 import DeliveryImuWave, { ImuTag, loadImuWindow } from "@/components/DeliveryImuWave";
 
 interface LocateCam {
@@ -598,6 +599,61 @@ export default function AppDelivery() {
   const [batchExporting, setBatchExporting] = useState<boolean>(false);
   const prevBatchRunningRef = useRef<boolean>(false);
 
+  const isSuper = useAuthStore((s) => s.userInfo?.role) === "super_admin";
+  const [hiddenClips, setHiddenClips] = useState<{ key: string; date: string; site: string; dog_name: string; start_ts: number; start_time?: string; duration_s: number; reason?: string; hidden_at?: string; hidden_by?: string }[]>([]);
+  const [hiddenModalOpen, setHiddenModalOpen] = useState<boolean>(false);
+  const loadHiddenClips = async () => {
+    try {
+      const r = await request.get<never, { items: typeof hiddenClips }>("/app-delivery/hidden-clips");
+      setHiddenClips(r.items || []);
+    } catch { /* ignore */ }
+  };
+  useEffect(() => { loadHiddenClips(); }, []);
+  const findHiddenMatch = (dateStr: string, site: string, startTs: number, durS: number) => {
+    const e0 = startTs + Math.max(0, durS);
+    return hiddenClips.find((h) => {
+      if (h.date !== dateStr || h.site !== site) return false;
+      const he = h.start_ts + Math.max(0, h.duration_s || 0);
+      return Math.abs(startTs - h.start_ts) <= 3 || (startTs < he && h.start_ts < e0);
+    });
+  };
+  const toggleHideClip = async (ev: { start_ts: number; duration_s: number; seq: number }, dogName: string, site: string, currentlyHidden: boolean) => {
+    const dt = curDay?.date || data?.date || "";
+    if (!dt) return;
+    if (!currentlyHidden && !window.confirm(`确定屏蔽片段 #${ev.seq}？\n屏蔽后所有普通账号（跨所有模型）都将无法播放此画面。`)) return;
+    try {
+      const r = await request.post<never, { items: typeof hiddenClips }>("/app-delivery/hidden-clips", {
+        date: dt,
+        site,
+        dog_name: dogName,
+        start_ts: ev.start_ts,
+        duration_s: ev.duration_s,
+        reason: "敏感画面（超级管理员屏蔽）",
+        action: currentlyHidden ? "unhide" : "hide",
+      });
+      setHiddenClips(r.items || []);
+      message.success(currentlyHidden ? `已取消屏蔽 #${ev.seq}` : `已屏蔽 #${ev.seq}（普通账号不可见/不可播放）`);
+    } catch (e) {
+      message.error(`操作失败：${errMsg(e)}`);
+    }
+  };
+  const unhideByItem = async (h: { date: string; site: string; dog_name: string; start_ts: number; duration_s: number; reason?: string }) => {
+    try {
+      const r = await request.post<never, { items: typeof hiddenClips }>("/app-delivery/hidden-clips", {
+        date: h.date,
+        site: h.site,
+        dog_name: h.dog_name,
+        start_ts: h.start_ts,
+        duration_s: h.duration_s,
+        reason: h.reason || "",
+        action: "unhide",
+      });
+      setHiddenClips(r.items || []);
+      message.success(`已恢复显示：${h.date} ${h.dog_name}`);
+    } catch (e) {
+      message.error(`恢复失败：${errMsg(e)}`);
+    }
+  };
   const [vidModal, setVidModal] = useState<{
     open: boolean;
     loading: boolean;
@@ -2455,6 +2511,14 @@ export default function AppDelivery() {
                   </Button>
                 </>
               )}
+              {isSuper && (
+                <Button
+                  danger={hiddenClips.length > 0}
+                  onClick={() => setHiddenModalOpen(true)}
+                >
+                  🚫 已屏蔽 ({hiddenClips.length})
+                </Button>
+              )}
             </Space>
           </Space>
         </Card>
@@ -2611,7 +2675,11 @@ export default function AppDelivery() {
             const curDogStat = getDogReviewStat(dog, data.site);
             const baseFiltered = cf === NODATA_FILTER
               ? gapsInRange
-              : dog.events.filter((ev) => (cf === -1 || (cf === SLEEP_FILTER ? !!ev.sleep : ev.class_id === cf)) && ev.duration_s >= md && inHours(ev));
+              : dog.events.filter((ev) => {
+                  if (!(cf === -1 || (cf === SLEEP_FILTER ? !!ev.sleep : ev.class_id === cf)) || ev.duration_s < md || !inHours(ev)) return false;
+                  if (!isSuper && curDay?.date && findHiddenMatch(curDay.date, dog.site || data.site || "", ev.start_ts, ev.duration_s)) return false;
+                  return true;
+                });
             const revCounts = (() => {
               let pending = 0, sc = 0, nsc = 0, un = 0;
               for (const ev of baseFiltered) {
@@ -3103,6 +3171,11 @@ export default function AppDelivery() {
                             <Tag style={{ margin: 0, borderStyle: "dashed", color: "#8c8c8c", background: "transparent" }}>无数据（没采到项圈数据）</Tag>
                           ) : <Space size={4}>
                             <Tag color={CLS_COLORS[r.class_id]} style={{ margin: 0 }}>{v}</Tag>
+                            {isSuper && curDay?.date && findHiddenMatch(curDay.date, dog.site || data.site || "", r.start_ts, r.duration_s) && (
+                              <Tooltip title="该片段已被屏蔽：普通账号不可见/不可播放；点击右侧「看视频」可预览或取消屏蔽">
+                                <Tag color="error" style={{ margin: 0 }}>已屏蔽</Tag>
+                              </Tooltip>
+                            )}
                             {r.sleep && (
                               <Tooltip title="连续休息 ≥3 分钟（两段休息之间动了合计 ≤90 s、又趴回去的算没醒），且 70% 以上时间只剩呼吸起伏、头不动（波动 ≤0.010g、每 10 秒朝向变化 ≤1.5°；只用加速度，板子上也能算）">
                                 <span><SleepTag text="睡眠" /></span>
@@ -3238,6 +3311,21 @@ export default function AppDelivery() {
               >
                 🔗 复制片段链接
               </Button>
+              {isSuper && (() => {
+                const stSite = vidModal.dog!.site || data?.site || "";
+                const hit = findHiddenMatch(curDay?.date || data?.date || "", stSite, vidModal.ev!.start_ts, vidModal.ev!.duration_s);
+                return (
+                  <Button
+                    size="small"
+                    danger={!hit}
+                    type={hit ? "default" : "primary"}
+                    style={{ fontSize: 11, height: 22, padding: "0 8px" }}
+                    onClick={() => toggleHideClip(vidModal.ev!, vidModal.dog!.dog_name, stSite, Boolean(hit))}
+                  >
+                    {hit ? "已屏蔽 · 点击取消" : "🚫 屏蔽此片段"}
+                  </Button>
+                );
+              })()}
             </Space>
           ) : "视频复核"
         }
@@ -3929,6 +4017,51 @@ export default function AppDelivery() {
             </Space>
           </div>
         </Space>
+      </Modal>
+
+      {/* 超级管理员：已屏蔽片段总览与恢复 */}
+      <Modal
+        title={`已屏蔽片段管理（${hiddenClips.length} 条 · 仅超级管理员可见）`}
+        open={hiddenModalOpen}
+        onCancel={() => setHiddenModalOpen(false)}
+        footer={null}
+        width={820}
+      >
+        {hiddenClips.length === 0 ? (
+          <div style={{ padding: "24px 0", textAlign: "center", color: token.colorTextSecondary }}>
+            暂无已屏蔽的片段
+          </div>
+        ) : (
+          <Table
+            size="small"
+            rowKey="key"
+            pagination={{ pageSize: 10, showSizeChanger: false }}
+            dataSource={hiddenClips}
+            columns={[
+              { title: "日期", dataIndex: "date", width: 105 },
+              { title: "场地", dataIndex: "site", width: 95 },
+              { title: "狗狗", dataIndex: "dog_name", width: 90 },
+              {
+                title: "开始时间",
+                key: "st",
+                width: 155,
+                render: (_: unknown, h) => h.start_time ? h.start_time.replace("T", " ").slice(0, 19) : String(h.start_ts),
+              },
+              { title: "时长", dataIndex: "duration_s", width: 65, render: (v: number) => `${v}s` },
+              { title: "原因", dataIndex: "reason", ellipsis: true },
+              {
+                title: "操作",
+                key: "op",
+                width: 105,
+                render: (_: unknown, h) => (
+                  <Button size="small" type="primary" ghost onClick={() => void unhideByItem(h)}>
+                    取消屏蔽
+                  </Button>
+                ),
+              },
+            ]}
+          />
+        )}
       </Modal>
     </div>
   );
