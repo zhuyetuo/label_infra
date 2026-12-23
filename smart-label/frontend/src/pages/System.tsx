@@ -8,7 +8,11 @@ import { useQuery } from "@tanstack/react-query";
 import { sysKillQuery, sysLogs, sysStatus } from "@/api/system";
 import { useAuthStore } from "@/stores/authStore";
 
-const gb = (b?: number | null) => (b == null ? "-" : `${(b / 1024 ** 3).toFixed(1)} GB`);
+const gb = (b?: number | null) => {
+  if (b == null) return "-";
+  const g = b / 1024 ** 3;
+  return g >= 1024 ? `${(g / 1024).toFixed(2)} TB` : `${g.toFixed(1)} GB`;
+};
 const pctColor = (p: number) => (p >= 90 ? "#ff4d4f" : p >= 75 ? "#faad14" : "#52c41a");
 
 /** 一小时的小折线：超过 warn 黄、超过 bad 红 */
