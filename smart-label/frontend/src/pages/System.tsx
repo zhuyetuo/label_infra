@@ -112,30 +112,33 @@ export default function System() {
             <div><Typography.Text code copyable>docker compose restart api</Typography.Text> 实在不行重启后端（另一个后端 api_b 会顶上，别人不受影响）</div>
           </div>} />
       )}
-      <Row gutter={12}>
+      <Row gutter={[12, 12]} align="stretch">
         <Col xs={24} md={6}>
-          <Card size="small" title="CPU">
+          <Card size="small" title="CPU" style={{ height: "100%", display: "flex", flexDirection: "column" }}
+            styles={{ body: { flex: 1, display: "flex", alignItems: "center", gap: 16 } }}>
             <Progress type="dashboard" size={90} percent={st?.cpu.percent ?? 0} strokeColor={pctColor(st?.cpu.percent ?? 0)} />
-            <div style={{ fontSize: 12 }}>
-              {st?.cpu.count} 核 · 负载 {st?.cpu.load?.map((x) => x.toFixed(2)).join(" / ") ?? "-"}
+            <div style={{ fontSize: 12, lineHeight: 1.7 }}>
+              <div><b>{st?.cpu.count ?? "-"}</b> 核</div>
+              <div>负载 {st?.cpu.load?.map((x) => x.toFixed(2)).join(" / ") ?? "-"}</div>
               <Typography.Text type="secondary" style={{ fontSize: 11 }}>（1 / 5 / 15 分钟）</Typography.Text>
             </div>
           </Card>
         </Col>
         <Col xs={24} md={6}>
-          <Card size="small" title="内存">
+          <Card size="small" title="内存" style={{ height: "100%", display: "flex", flexDirection: "column" }}
+            styles={{ body: { flex: 1, display: "flex", alignItems: "center", gap: 16 } }}>
             <Progress type="dashboard" size={90} percent={memUsed == null ? 0 : Math.round(memUsed * 100)}
               strokeColor={pctColor((memUsed ?? 0) * 100)} />
-            <div style={{ fontSize: 12 }}>
-              可用 {gb(st?.mem.available)} / 共 {gb(st?.mem.total)}
-              {st?.mem.swap_total ? ` · swap 用了 ${gb((st.mem.swap_total ?? 0) - (st.mem.swap_free ?? 0))}` : ""}
-              <br />
+            <div style={{ fontSize: 12, lineHeight: 1.7 }}>
+              <div>可用 {gb(st?.mem.available)} / 共 {gb(st?.mem.total)}</div>
+              {st?.mem.swap_total ? <div>swap 用了 {gb((st.mem.swap_total ?? 0) - (st.mem.swap_free ?? 0))}</div> : null}
               <Typography.Text type="secondary" style={{ fontSize: 11 }}>后端进程占 {gb(st?.api_rss)}</Typography.Text>
             </div>
           </Card>
         </Col>
         <Col xs={24} md={12}>
-          <Card size="small" title="磁盘">
+          <Card size="small" title="磁盘" style={{ height: "100%", display: "flex", flexDirection: "column" }}
+            styles={{ body: { flex: 1, display: "flex", flexDirection: "column", justifyContent: "space-between" } }}>
             <div style={{ display: "flex", flexWrap: "wrap", gap: 24, alignItems: "flex-start" }}>
               {(st?.disks ?? []).map((d) => {
                 const p = Math.round((d.used / d.total) * 100);
@@ -227,9 +230,9 @@ export default function System() {
       </Card>
 
       {/* 网页卡不卡、数据库卡不卡：页面卡住时 CPU 往往很闲，卡在这两处 */}
-      <Row gutter={12} style={{ marginTop: 12 }}>
+      <Row gutter={[12, 12]} align="stretch" style={{ marginTop: 12 }}>
         <Col xs={24} lg={12}>
-          <Card size="small" title={
+          <Card size="small" style={{ height: "100%" }} title={
             <Space>网页（后端）<Tooltip title={<div style={{ lineHeight: 1.7 }}>
               <div>请求耗时：最近 5 分钟所有接口（不含这一页自己）的 p50 / p95。p95 = 最慢的那 5% 要等多久</div>
               <div>事件循环被堵：后端某个接口做了同步的重活时，整个 web 一个请求都处理不了——所有页面一起转圈，CPU 却不高。这里量的就是这种"卡住"有多久</div>
@@ -307,8 +310,8 @@ export default function System() {
             })() : <Typography.Text type="secondary">后端还没更新</Typography.Text>}
           </Card>
         </Col>
-        <Col xs={24} lg={12}>
-          <Card size="small" title={
+        <Col xs={24} lg={12} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <Card size="small" style={{ flex: 1 }} title={
             <Space>数据库<Tooltip title={<div style={{ lineHeight: 1.7 }}>
               <div>在跑的查询：现在同时在执行的语句数。平时一两个，几十个说明在排队</div>
               <div>等锁：被别的事务锁住、在等的行数。一个长事务锁着表，后面的请求全排队——页面就卡了</div>
@@ -392,9 +395,7 @@ export default function System() {
                 ]} />
             )}
           </Card>
-        </Col>
-      </Row>
-      <Card size="small" title="依赖服务" style={{ marginTop: 12 }}>
+          <Card size="small" title="依赖服务">
         {(st?.services ?? []).map((s) => (
           <div key={s.name} style={{ marginBottom: 6, fontSize: 12 }}>
             {s.ok == null ? <Tag>没配置</Tag> : s.ok ? <Tag color="success">通</Tag> : <Tag color="error">连不上</Tag>}
@@ -403,7 +404,9 @@ export default function System() {
             {s.error && s.ok === false && <div style={{ color: token.colorError, fontSize: 11 }}>{s.error}</div>}
           </div>
         ))}
-      </Card>
+          </Card>
+        </Col>
+      </Row>
 
       <Card size="small" style={{ marginTop: 12 }}
         title={
