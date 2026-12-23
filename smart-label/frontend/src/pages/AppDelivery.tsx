@@ -11,6 +11,7 @@ import DeliveryImuWave, { ImuTag, loadImuWindow } from "@/components/DeliveryImu
 interface LocateCam {
   video_url: string; filename: string; camera: string; label?: string; imu: string;
   offset_s: number; event_offset_s: number; end_offset_s: number; clip_base_s?: number;
+  health?: { verdict: string; dark_frames?: number; sampled?: number; error?: string | null } | null;
 }
 interface LocateInfo extends LocateCam {
   cameras?: LocateCam[];
@@ -602,6 +603,15 @@ export default function AppDelivery() {
   const isSuper = useAuthStore((s) => s.userInfo?.role) === "super_admin";
   const [hiddenClips, setHiddenClips] = useState<{ key: string; date: string; site: string; dog_name: string; start_ts: number; start_time?: string; duration_s: number; reason?: string; hidden_at?: string; hidden_by?: string }[]>([]);
   const [hiddenModalOpen, setHiddenModalOpen] = useState<boolean>(false);
+  const [dayHealth, setDayHealth] = useState<{ counts: { blank: number; partial: number; broken: number; ok: number }; issues: { site: string; filename: string; verdict: string; dark_frames?: number; sampled?: number }[] } | null>(null);
+  useEffect(() => {
+    if (!selectedDate) { setDayHealth(null); return; }
+    let dead = false;
+    request.get<never, { counts: { blank: number; partial: number; broken: number; ok: number }; issues: { site: string; filename: string; verdict: string; dark_frames?: number; sampled?: number }[] }>(
+      `/app-delivery/day-video-health?date=${encodeURIComponent(selectedDate)}&site=${encodeURIComponent(siteFilter || "__all")}`
+    ).then((r) => { if (!dead) setDayHealth(r); }).catch(() => { if (!dead) setDayHealth(null); });
+    return () => { dead = true; };
+  }, [selectedDate, siteFilter]);
   const loadHiddenClips = async () => {
     try {
       const r = await request.get<never, { items: typeof hiddenClips }>("/app-delivery/hidden-clips");
@@ -1129,19 +1139,30 @@ export default function AppDelivery() {
     }
   }, [selectedDate, siteFilter, activeDog, edgeModel, gapMode, vidModal.open, vidModal.ev, searchParams, setSearchParams]);
 
-  // URL 带 ?seq=xxx 时，数据加载完自动弹出对应片段视频
+  // URL 带 ?seq=xxx 时，数据加载完自动弹出对应片段视频（必须等当前日期与狗狗数据就绪，避免被旧数据提前清空）
+  const urlSeqParam = searchParams.get("seq");
+  useEffect(() => {
+    if (urlSeqParam && Number.isFinite(Number(urlSeqParam)) && !(vidModal.open && vidModal.ev?.seq === Number(urlSeqParam))) {
+      pendingSeqRef.current = Number(urlSeqParam);
+    }
+  }, [urlSeqParam]);
   useEffect(() => {
     const targetSeq = pendingSeqRef.current;
     if (targetSeq == null || !data || !data.dogs?.length) return;
-    const dog = data.dogs.find((d) => `${d.site || data.site || ""}::${d.dog_name}` === activeDog) || data.dogs[0];
+    if (selectedDate && data.date && data.date !== selectedDate) return;
+    const dog = activeDog
+      ? data.dogs.find((d) => `${d.site || data.site || ""}::${d.dog_name}` === activeDog)
+      : data.dogs[0];
     if (!dog) return;
     const ev = dog.events.find((e) => e.seq === targetSeq);
     pendingSeqRef.current = null;
     if (ev) {
       const sameCls = dog.events.filter((e) => e.class_id === ev.class_id);
       void openVideoFor(dog, ev, sameCls.length > 0 ? sameCls : dog.events);
+    } else {
+      message.info(`当前模型中未找到片段 #${targetSeq}`);
     }
-  }, [data, activeDog]);
+  }, [data, activeDog, selectedDate]);
 
   const runGenerateFor = async (
     targetDay: MergedDayCard,
@@ -2524,6 +2545,25 @@ export default function AppDelivery() {
         </Card>
       )}
 
+      {dayHealth && (dayHealth.counts.blank > 0 || dayHealth.counts.partial > 0 || dayHealth.counts.broken > 0) && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginTop: 12 }}
+          message={
+            <span>
+              当日录像异常预检（来自 <code>video_checks</code>）：
+              {dayHealth.counts.blank > 0 && <Tag color="error" style={{ marginLeft: 6 }}>全黑/断联 {dayHealth.counts.blank} 段</Tag>}
+              {dayHealth.counts.partial > 0 && <Tag color="warning" style={{ marginLeft: 4 }}>部分黑屏 {dayHealth.counts.partial} 段</Tag>}
+              {dayHealth.counts.broken > 0 && <Tag color="magenta" style={{ marginLeft: 4 }}>损坏 {dayHealth.counts.broken} 段</Tag>}
+              <span style={{ fontSize: 12, marginLeft: 6, color: token.colorTextSecondary }}>
+                （正常 {dayHealth.counts.ok} 段；点进异常片段时会给出具体提示）
+              </span>
+            </span>
+          }
+        />
+      )}
+
       {/* 3. 预览结果 */}
       {!data ? (
         <Card size="small" style={{ marginTop: 12 }}>
@@ -3354,6 +3394,26 @@ export default function AppDelivery() {
           const curCustomSet = new Set(customTags[curVerdictKey] ?? []);
           return (
           <div style={{ display: "flex", gap: 16, alignItems: "stretch", flexWrap: "wrap" }}>
+              {(() => {
+                const _c = cams.find((x) => x.camera === vidModal.activeCam) || cams[0];
+                const _h = (_c as { health?: { verdict: string; dark_frames?: number; sampled?: number; error?: string | null } | null } | undefined)?.health;
+                if (!_h || _h.verdict === "ok") return null;
+                const _fn = _c?.filename || "";
+                return (
+                  <Alert
+                    type="error"
+                    showIcon
+                    style={{ marginBottom: 8 }}
+                    message={
+                      _h.verdict === "blank"
+                        ? `⚠️ 该小时录像已检测为全黑/断联（采样 ${_h.dark_frames ?? "?"}/${_h.sampled ?? "?"} 帧全黑）：${_fn}`
+                        : _h.verdict === "partial"
+                        ? `⚠️ 该小时录像部分时段黑屏/断联（采样 ${_h.dark_frames ?? "?"}/${_h.sampled ?? "?"} 帧全黑）：${_fn}`
+                        : `⚠️ 该小时录像文件已损坏（${_h.error || "无法解码"}）：${_fn}`
+                    }
+                  />
+                );
+              })()}
           <div style={{ flex: "1 1 740px", minWidth: 0 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 8 }}>
               <Space size={8} wrap>

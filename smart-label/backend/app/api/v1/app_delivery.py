@@ -271,6 +271,28 @@ async def locate_video(
     ])
     kf_by_path = {it[2]: k for it, k in zip(use_items, kf)}
 
+    # 查 video_checks 获取每个小时 MP4 的黑屏/损坏检测状态
+    _health_by_rel: dict[str, dict] = {}
+    if use_items:
+        _rels = [f"data_raw/{dpath.name}/{it[2].name}" for it in use_items]
+        try:
+            from sqlalchemy import text as _text
+            _ph = ",".join(f":r{i}" for i in range(len(_rels)))
+            _hrows = (await db.execute(
+                _text(f"SELECT path, verdict, dark_frames, sampled, error FROM video_checks WHERE path IN ({_ph})"),
+                {f"r{i}": r for i, r in enumerate(_rels)},
+            )).all()
+            for _hr in _hrows:
+                _hm = _hr._mapping
+                _health_by_rel[_hm["path"]] = {
+                    "verdict": _hm["verdict"],
+                    "dark_frames": _hm["dark_frames"],
+                    "sampled": _hm["sampled"],
+                    "error": _hm["error"],
+                }
+        except Exception:
+            pass
+
     def _pack(item: tuple[float, float, Path, str, str]) -> dict:
         diff, _vs, fpath, cam, matched_imu = item
         rel = f"data_raw/{dpath.name}/{fpath.name}"
@@ -300,6 +322,7 @@ async def locate_video(
             "event_offset_s": round(max(0.0, d), 1),
             "end_offset_s": end_offset_s,
             "clip_base_s": round(base, 2),  # 片段开头在原始小时文件里的秒数（显示用）
+            "health": _health_by_rel.get(rel),
         }
 
     def _cam_sort_key(c: str):
@@ -1281,3 +1304,43 @@ async def mutate_hidden_clip(body: HiddenClipIn, user=Depends(get_current_user))
     }
     res = await asyncio.to_thread(_mutate_hidden_clip_sync, payload, body.action)
     return ok(res)
+
+
+@router.get("/day-video-health")
+async def day_video_health(
+    date: str = Query(...),
+    site: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+):
+    """查询某天某场地在 video_checks 中已检测出的黑屏/部分黑屏/损坏小时录像列表。"""
+    from sqlalchemy import text as _text
+    sites = [s for s in ("bolangwang", "yingpeng") if site == "__all" or site == s]
+    if not sites:
+        sites = [site]
+    items: list[dict] = []
+    counts: dict[str, int] = {"blank": 0, "partial": 0, "broken": 0, "ok": 0}
+    for st in sites:
+        dpath = svc._day_dir_for(date, st)
+        if not dpath:
+            continue
+        pat = f"data_raw/{dpath.name}/%"
+        rows = (await db.execute(
+            _text("SELECT path, verdict, dark_frames, sampled, duration_sec, error FROM video_checks WHERE path LIKE :p ORDER BY path"),
+            {"p": pat},
+        )).all()
+        for r in rows:
+            m = r._mapping
+            v = str(m["verdict"] or "")
+            if v in counts:
+                counts[v] += 1
+            if v and v != "ok":
+                items.append({
+                    "site": st,
+                    "filename": m["path"].rsplit("/", 1)[-1],
+                    "verdict": v,
+                    "dark_frames": m["dark_frames"],
+                    "sampled": m["sampled"],
+                    "duration_sec": m["duration_sec"],
+                    "error": m["error"],
+                })
+    return ok({"date": date, "site": site, "counts": counts, "issues": items})
