@@ -212,7 +212,7 @@ def _scan_raw_days_sync(limit: int) -> tuple[list[tuple[str, str, list[str]]], s
 
     day_cache_names = _names(CACHE_DIR)
     dog_cache_names = _names(CACHE_DIR / "dogs")
-    scanned = [(date_iso, site, _imu_files_of(dpath)) for date_iso, site, dpath in found[:limit]]
+    scanned = [(date_iso, site, dpath.name, _imu_files_of(dpath)) for date_iso, site, dpath in found[:limit]]
     return scanned, day_cache_names, dog_cache_names
 
 
@@ -224,7 +224,7 @@ async def _list_available_days_uncached(db: AsyncSession, limit: int = 30, model
     scanned, day_cache_names, dog_cache_names = scan_res
 
     out: list[dict[str, Any]] = []
-    for date_iso, site, imu_nums in scanned:
+    for date_iso, site, dir_name, imu_nums in scanned:
         dog_imus: dict[str, set[str]] = {}
         dog_csvs: dict[str, int] = {}
         csv_count = 0
@@ -253,7 +253,7 @@ async def _list_available_days_uncached(db: AsyncSession, limit: int = 30, model
         out.append({
             "date": date_iso,
             "site": site,
-            "dir_name": dpath.name,
+            "dir_name": dir_name,
             "csv_count": csv_count,
             "cached_dogs": cached_dogs,
             "dogs": dogs_list,
