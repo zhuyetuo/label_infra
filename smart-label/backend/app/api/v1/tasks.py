@@ -38,7 +38,7 @@ from app.schemas.task import (
     TaskIdsRequest,
     TaskOut,
 )
-from app.services.ai_prelabel_service import start_project_prelabel
+from app.services.ai_prelabel_service import start_project_prelabel, start_project_prelabel_pipeline
 from app.services.review_service import ReviewConflictError, reopen_task
 from app.services.task_scope import apply_task_scope
 from app.services.dog_name_service import (
@@ -176,11 +176,18 @@ async def bulk_create_tasks(
     # 这个项目本来就没有任务的话（新建项目最常见），直接说"整个项目"，别拿几千个
     # task_id 去 IN——那又是一次超出 range optimizer 内存上限的大查询
     if body.task_type == TaskType.ai_assisted and new_task_ids:
-        await start_project_prelabel(
-            body.project_id,
-            task_ids=None if not already_has_task else new_task_ids,
-            mode=body.infer_mode,
-        )
+        target = None if not already_has_task else new_task_ids
+        aux = [m for m in body.aux_infer_modes if m and m != body.infer_mode]
+        if aux:
+            # 主模型 -> 辅补漏模型1 -> 辅补漏模型2……跟「同步并预标注」走同一条流水线，
+            # 项目列表「1 主 + N 辅」就是按这个记录汇总出来的
+            await start_project_prelabel_pipeline(
+                body.project_id,
+                [{"task_ids": target, "mode": body.infer_mode}]
+                + [{"task_ids": target, "mode": m, "supplement_only": True} for m in aux],
+            )
+        else:
+            await start_project_prelabel(body.project_id, task_ids=target, mode=body.infer_mode)
 
     skipped = sorted(already_has_task)
     return ok(
@@ -768,6 +775,10 @@ async def approvals_in_range(project_id: int, date_from: date | None = None, dat
     return ok(out)
 
 
+_LABEL_REVIEW_CACHE: dict[tuple[str, str], tuple[float, dict]] = {}
+_LABEL_REVIEW_TTL_S = 30.0
+
+
 @router.get("/label-review")
 async def label_review_progress(label: str = "抓挠", db: AsyncSession = Depends(get_db),
                                 user: User = Depends(get_current_user)):
@@ -776,16 +787,25 @@ async def label_review_progress(label: str = "抓挠", db: AsyncSession = Depend
 
     项目页每行（不用展开）和左边菜单上标「抓挠 未通过 N / 未审 M」用。只算当前轮、只算看得到的任务，
     跟 list_tasks 里 label_counts 的 approved / returned 同一个口径。"""
+    import time as _time
     from app.models.label import LabelDefinition
     from app.services import label_tree
+
+    cache_key = (str(user.id), label)
+    now_m = _time.monotonic()
+    hit = _LABEL_REVIEW_CACHE.get(cache_key)
+    if hit and (now_m - hit[0]) < _LABEL_REVIEW_TTL_S:
+        return ok(hit[1])
 
     names = [x.strip() for x in label.split(",") if x.strip()] or ["抓挠"]
     root_ids = set((await db.execute(
         select(LabelDefinition.id).where(LabelDefinition.display_name.in_(names) | LabelDefinition.code.in_(names))
     )).scalars().all())
     if not root_ids:
-        return ok({"label": label, "projects": {}, "total": {"n": 0, "approved": 0, "returned": 0, "unreviewed": 0, "marked": 0},
-                   "marks": {}, "candidates": {}, "cand_total": 0, "spot": {}, "spot_total": 0, "spot_labels": {}})
+        empty_res = {"label": label, "projects": {}, "total": {"n": 0, "approved": 0, "returned": 0, "unreviewed": 0, "marked": 0},
+                     "marks": {}, "candidates": {}, "cand_total": 0, "spot": {}, "spot_total": 0, "spot_labels": {}}
+        _LABEL_REVIEW_CACHE[cache_key] = (now_m, empty_res)
+        return ok(empty_res)
     label_ids = await label_tree.expand_ids(db, root_ids)
     # 模型测试项目（名字以「模型测试」开头）：每个项目那一行照常算，合计（左边菜单角标）不算——
     # 测试集用的窗口不是日常要补的标注
@@ -793,45 +813,51 @@ async def label_review_progress(label: str = "抓挠", db: AsyncSession = Depend
     test_pids = {str(i) for i in (await db.execute(
         select(_Project.id).where(_Project.name.like("模型测试%")))).scalars().all()}
     scope = apply_task_scope(select(Task.id), user).subquery()
-    ok_c = case(((AnnotationLabelItem.seg_status == "approved") & AnnotationLabelItem.review_note.is_(None), 1), else_=0)
-    ret_c = case(((AnnotationLabelItem.seg_status == "returned") | AnnotationLabelItem.review_note.is_not(None), 1), else_=0)
+    # 合并原 Q1（label 审核统计）与 Q2（全类别 marks 备忘统计）为单次扫描，冷启动耗时直接减半
+    in_lbl = AnnotationLabelItem.label_id.in_(label_ids)
+    has_mark = AnnotationLabelItem.marks.is_not(None) & (AnnotationLabelItem.marks != "")
+    ok_c = case((in_lbl & (AnnotationLabelItem.seg_status == "approved") & AnnotationLabelItem.review_note.is_(None), 1), else_=0)
+    ret_c = case((in_lbl & ((AnnotationLabelItem.seg_status == "returned") | AnnotationLabelItem.review_note.is_not(None)), 1), else_=0)
+    mk_lbl_c = case((in_lbl & _parked_cond(), 1), else_=0)
+    lbl_c = case((in_lbl, 1), else_=0)
+    all_mark_c = case((has_mark, 1), else_=0)
     rows = await db.execute(
-        select(Task.project_id, func.count(AnnotationLabelItem.id), func.sum(ok_c), func.sum(ret_c),
-               func.sum(case((_parked_cond(), 1), else_=0)))
+        select(Task.project_id, AnnotationLabelItem.marks,
+               func.sum(lbl_c), func.sum(ok_c), func.sum(ret_c), func.sum(mk_lbl_c), func.sum(all_mark_c))
         .join(scope, scope.c.id == Task.id)
         .join(AnnotationRecord, (AnnotationRecord.task_id == Task.id) & (AnnotationRecord.round_no == Task.round_no))
         .join(AnnotationLabelItem, AnnotationLabelItem.annotation_record_id == AnnotationRecord.id)
-        .where(AnnotationLabelItem.label_id.in_(label_ids))
-        .group_by(Task.project_id)
+        .where(or_(in_lbl, has_mark))
+        .group_by(Task.project_id, AnnotationLabelItem.marks)
     )
+    proj_acc: dict[str, list[int]] = {}
+    marks: dict[str, dict] = {}
+    for pid, m, n_lbl, n_ok, n_ret, n_mk, n_am in rows.all():
+        spid = str(pid)
+        nl = int(n_lbl or 0)
+        if nl > 0:
+            acc = proj_acc.setdefault(spid, [0, 0, 0, 0])
+            acc[0] += nl
+            acc[1] += int(n_ok or 0)
+            acc[2] += int(n_ret or 0)
+            acc[3] += int(n_mk or 0)
+        nam = int(n_am or 0)
+        if nam > 0 and m:
+            mr = marks.setdefault(spid, {"n": 0, "by_kind": {}})
+            mr["n"] += nam
+            for k in {x for x in m.split(",") if x}:
+                mr["by_kind"][k] = mr["by_kind"].get(k, 0) + nam
     projects: dict[str, dict[str, int]] = {}
     total = {"n": 0, "approved": 0, "returned": 0, "unreviewed": 0, "marked": 0}
-    for pid, n, n_ok, n_ret, n_mk in rows.all():
-        n, n_ok, n_ret, n_mk = int(n), int(n_ok or 0), int(n_ret or 0), int(n_mk or 0)
+    for spid, (n, n_ok, n_ret, n_mk) in proj_acc.items():
         # 打了备忘、还没通过也没退回的「先放着」，不算还没审
         r = {"n": n, "approved": n_ok, "returned": n_ret, "marked": n_mk,
              "unreviewed": max(0, n - n_ok - n_ret - n_mk)}
-        projects[str(pid)] = r
-        if str(pid) in test_pids:
+        projects[spid] = r
+        if spid in test_pids:
             continue
         for k in total:
             total[k] += r[k]
-    # 🔖 备忘（片段上打的 marks：复合类别要拆 / 边界拿不准 / 画面≠IMU…）：所有类别都算，不只这个 label。
-    # 项目行不用展开就能看到「全部通过了，但还有 3 段留着以后处理」
-    mark_rows = await db.execute(
-        select(Task.project_id, AnnotationLabelItem.marks, func.count(AnnotationLabelItem.id))
-        .join(scope, scope.c.id == Task.id)
-        .join(AnnotationRecord, (AnnotationRecord.task_id == Task.id) & (AnnotationRecord.round_no == Task.round_no))
-        .join(AnnotationLabelItem, AnnotationLabelItem.annotation_record_id == AnnotationRecord.id)
-        .where(AnnotationLabelItem.marks.is_not(None), AnnotationLabelItem.marks != "")
-        .group_by(Task.project_id, AnnotationLabelItem.marks)
-    )
-    marks: dict[str, dict] = {}
-    for pid, m, n in mark_rows.all():
-        r = marks.setdefault(str(pid), {"n": 0, "by_kind": {}})
-        r["n"] += int(n)
-        for k in {x for x in (m or "").split(",") if x}:
-            r["by_kind"][k] = r["by_kind"].get(k, 0) + int(n)
     # 这一类**待判的疑似片段**（候选，还没确认也没排除，当前轮）。片段要等疑似片段确认了才有——
     # 只数片段的话，切到「负例·饮水」时一堆「疑似饮水 3/3 待判」的项目行上什么都不显示，
     # 而那些正是现在要去判的。候选的类别名可能是新旧别名、也可能带部位（舔-后肢），都算
@@ -869,10 +895,14 @@ async def label_review_progress(label: str = "抓挠", db: AsyncSession = Depend
         .group_by(Task.project_id)
     )
     fill = {str(pid): int(n) for pid, n in fill_rows.all()}
-    return ok({"label": label, "projects": projects, "total": total, "marks": marks,
-               "candidates": candidates, "cand_total": sum(v for k, v in candidates.items() if k not in test_pids),
-               "spot": spot, "spot_total": sum(v for k, v in spot.items() if k not in test_pids), "spot_labels": spot_labels,
-               "fill": fill, "fill_total": sum(v for k, v in fill.items() if k not in test_pids)})
+    result = {"label": label, "projects": projects, "total": total, "marks": marks,
+              "candidates": candidates, "cand_total": sum(v for k, v in candidates.items() if k not in test_pids),
+              "spot": spot, "spot_total": sum(v for k, v in spot.items() if k not in test_pids), "spot_labels": spot_labels,
+              "fill": fill, "fill_total": sum(v for k, v in fill.items() if k not in test_pids)}
+    if len(_LABEL_REVIEW_CACHE) > 200:
+        _LABEL_REVIEW_CACHE.clear()
+    _LABEL_REVIEW_CACHE[cache_key] = (now_m, result)
+    return ok(result)
 
 
 class LabelFocusIn(BaseModel):
@@ -1029,3 +1059,173 @@ async def submit(task_id: int, db: AsyncSession = Depends(get_db), user: User = 
     except TaskConflictError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     return ok(TaskOut.model_validate(task).model_dump())
+
+
+# ==================== 免登录分享原始 IMU CSV & 标注标签 JSON（7天签名直链） ====================
+open_router = APIRouter(prefix="/tasks", tags=["tasks-share"])
+
+
+def _sign_task_share(task_id: int, kind: str, exp: int) -> str:
+    import hashlib, hmac
+    from app.core.config import settings
+    msg = f"task-share:{task_id}:{kind}:{exp}".encode("utf-8")
+    return hmac.new((settings.jwt_secret or "smart-label").encode("utf-8"), msg, hashlib.sha256).hexdigest()[:32]
+
+
+def _verify_task_share(task_id: int, kind: str, exp: int, sig: str) -> None:
+    import hmac
+    if int(time.time()) > exp or not hmac.compare_digest(_sign_task_share(task_id, kind, exp), sig or ""):
+        raise HTTPException(status_code=403, detail="分享链接已过期或签名无效")
+
+
+@router.post("/{task_id}/share-data")
+async def create_task_data_share(
+    task_id: int,
+    days: int = 7,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    from urllib.parse import urlencode
+    from pathlib import Path as _Path
+    from app.services.media_resolver import resolve_nas_path
+
+    task = (await db.execute(select(Task).where(Task.id == task_id))).scalar_one_or_none()
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    sample = (await db.execute(select(Sample).where(Sample.id == task.sample_id))).scalar_one_or_none()
+    if not sample:
+        raise HTTPException(status_code=404, detail="样本不存在")
+
+    ttl_days = max(1, min(int(days or 7), 30))
+    exp = int(time.time()) + ttl_days * 86400
+
+    csv_url = None
+    csv_filename = None
+    if sample.imu_csv_path:
+        try:
+            real_csv = _Path(resolve_nas_path(sample.imu_csv_path))
+            if real_csv.is_file():
+                sig_csv = _sign_task_share(task_id, "csv", exp)
+                csv_url = f"/api/v1/tasks/{task_id}/share-imu.csv?{urlencode({'exp': exp, 'sig': sig_csv})}"
+                csv_filename = real_csv.name
+        except Exception:
+            pass
+
+    sig_json = _sign_task_share(task_id, "json", exp)
+    json_url = f"/api/v1/tasks/{task_id}/share-labels.json?{urlencode({'exp': exp, 'sig': sig_json})}"
+    code = (sample.sample_code or f"task_{task_id}").replace("/", "_")
+    json_filename = f"task_{task_id}_{code}_labels.json"
+
+    return ok({
+        "task_id": task_id,
+        "sample_code": sample.sample_code,
+        "csv_url": csv_url,
+        "csv_filename": csv_filename,
+        "json_url": json_url,
+        "json_filename": json_filename,
+        "expires_days": ttl_days,
+    })
+
+
+@open_router.get("/{task_id}/share-imu.csv")
+async def download_shared_imu_csv(
+    task_id: int,
+    exp: int,
+    sig: str,
+    db: AsyncSession = Depends(get_db),
+):
+    from pathlib import Path as _Path
+    from fastapi.responses import FileResponse
+    from app.services.media_resolver import resolve_nas_path
+
+    _verify_task_share(task_id, "csv", exp, sig)
+    task = (await db.execute(select(Task).where(Task.id == task_id))).scalar_one_or_none()
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    sample = (await db.execute(select(Sample).where(Sample.id == task.sample_id))).scalar_one_or_none()
+    if not sample or not sample.imu_csv_path:
+        raise HTTPException(status_code=404, detail="该样本没有原始 IMU CSV 文件")
+    try:
+        real_path = _Path(resolve_nas_path(sample.imu_csv_path))
+    except Exception:
+        raise HTTPException(status_code=403, detail="非法文件路径")
+    if not real_path.is_file():
+        raise HTTPException(status_code=404, detail="原始 IMU CSV 文件不存在")
+    return FileResponse(
+        path=str(real_path),
+        filename=real_path.name,
+        media_type="text/csv; charset=utf-8",
+    )
+
+
+@open_router.get("/{task_id}/share-labels.json")
+async def download_shared_labels_json(
+    task_id: int,
+    exp: int,
+    sig: str,
+    download: int = 0,
+    db: AsyncSession = Depends(get_db),
+):
+    from pathlib import Path as _Path
+    from fastapi.responses import Response
+    from app.models.dog import Dog
+    from app.services.model_test_service import task_segments
+
+    _verify_task_share(task_id, "json", exp, sig)
+    task = (await db.execute(select(Task).where(Task.id == task_id))).scalar_one_or_none()
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    sample = (await db.execute(select(Sample).where(Sample.id == task.sample_id))).scalar_one_or_none()
+    dog_name = None
+    if sample and sample.dog_id:
+        dog = (await db.execute(select(Dog).where(Dog.id == sample.dog_id))).scalar_one_or_none()
+        dog_name = dog.name if dog else None
+
+    raw_segs = await task_segments(db, task_id)
+    segs = []
+    for s in raw_segs:
+        st_ms = int(s.get("start_ms") or 0)
+        en_ms = int(s.get("end_ms") or 0)
+        segs.append({
+            "label": s.get("label"),
+            "start_ms": st_ms,
+            "end_ms": en_ms,
+            "start_s": round(st_ms / 1000.0, 3),
+            "end_s": round(en_ms / 1000.0, 3),
+            "duration_s": round(max(0, en_ms - st_ms) / 1000.0, 3),
+            "source": s.get("source"),
+            "confidence": s.get("confidence"),
+        })
+
+    payload = {
+        "task_id": task_id,
+        "sample_id": sample.id if sample else None,
+        "sample_code": sample.sample_code if sample else None,
+        "dog_name": dog_name,
+        "imu_csv_filename": _Path(sample.imu_csv_path).name if (sample and sample.imu_csv_path) else None,
+        "window_ms": (
+            {"start_ms": task.window_start_ms, "end_ms": task.window_end_ms}
+            if getattr(task, "window_start_ms", None) is not None and getattr(task, "window_end_ms", None) is not None
+            else None
+        ),
+        "segment_count": len(segs),
+        "segments": segs,
+    }
+    code = ((sample.sample_code if sample else None) or f"task_{task_id}").replace("/", "_")
+    fname = f"task_{task_id}_{code}_labels.json"
+    headers = {"Content-Disposition": f'attachment; filename="{fname}"'} if download else {}
+    return Response(
+        content=json.dumps(payload, ensure_ascii=False, indent=2),
+        media_type="application/json; charset=utf-8",
+        headers=headers,
+    )
+
+
+@router.get("/{task_id}/gate-metrics")
+async def get_task_gate_metrics_ep(
+    task_id: int,
+    db: AsyncSession = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    from app.services.gate_tuner_service import get_task_gate_metrics
+    return ok(await get_task_gate_metrics(db, task_id))
