@@ -123,6 +123,7 @@ export interface EffDay {
   submits: number;
   /** 看皮肤照片：评了几只狗（一只狗一次算一条）、标了几张照片的拍摄问题 */
   photo_ratings?: number;
+  app_reviews?: number;
   photo_flags?: number;
   /** 动过几个任务 */
   tasks: number;
@@ -132,8 +133,9 @@ export interface EffDay {
   /** 片段按大类各几段 */
   categories: Record<string, number>;
   /** 这天动了哪些项目，各做了多少（有效工时按"间隔归后一个动作"分到项目上），工时多的在前 */
-  projects: { project: string; segments: number; cands: number; submits: number; work_seconds: number; tasks: number;
-    photo_ratings?: number; photo_flags?: number }[];
+  projects: { project: string; kind?: "test_set" | "train_set" | "project" | "photo"; checked?: number;
+    segments: number; cands: number; submits: number; work_seconds: number; tasks: number;
+    photo_ratings?: number; photo_flags?: number; app_reviews?: number }[];
 }
 export interface EffUser {
   user_id: number;

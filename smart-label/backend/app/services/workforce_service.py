@@ -42,6 +42,9 @@ SUBMIT_CATEGORY = "提交任务"
 PHOTO_RATE_CATEGORY = "皮肤照片评级"
 PHOTO_FLAG_CATEGORY = "照片拍摄问题"
 PHOTO_PROJECT = "皮肤照片评级"
+# App 数据交付人工复核（NAS JSON：reviews/*.json）
+APP_DELIVERY_CATEGORY = "App交付复核"
+APP_DELIVERY_PROJECT = "App 交付复核"
 
 
 def _category(label_name: str) -> str:
@@ -92,6 +95,51 @@ async def _events(db: AsyncSession, lo: datetime, hi: datetime) -> list[tuple[in
         .where(func.coalesce(PhotoFlag.updated_at, PhotoFlag.created_at) >= lo,
                func.coalesce(PhotoFlag.updated_at, PhotoFlag.created_at) < hi))).all()
     ev += [(u, t, PHOTO_FLAG_CATEGORY, None) for u, t in rows if t is not None]
+    # App 数据交付人工复核：从 NAS reviews/*.json 读取（用 reviewer 匹配 username/display_name）
+    try:
+        import asyncio as _aio
+        from pathlib import Path as _Path
+        from app.api.v1.app_delivery import REVIEWS_DIR as _REVIEWS_DIR
+        user_rows = (await db.execute(select(User.id, User.username, User.display_name))).all()
+        uname_map: dict[str, int] = {}
+        for _uid, _un, _dn in user_rows:
+            if _un:
+                uname_map[str(_un).strip().lower()] = int(_uid)
+            if _dn:
+                uname_map[str(_dn).strip().lower()] = int(_uid)
+
+        def _read_app_reviews() -> list[tuple[int, datetime, str, int | None]]:
+            out_r: list[tuple[int, datetime, str, int | None]] = []
+            if not _REVIEWS_DIR.exists():
+                return out_r
+            for f in _REVIEWS_DIR.glob("*.json"):
+                if f.name.startswith("_"):
+                    continue
+                try:
+                    data = json.loads(f.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                for rv in (data.get("items") or {}).values():
+                    if not isinstance(rv, dict):
+                        continue
+                    rev_name = str(rv.get("reviewer") or "").strip().lower()
+                    uid = uname_map.get(rev_name)
+                    if not uid:
+                        continue
+                    ut = str(rv.get("updated_at") or "").strip()
+                    if len(ut) < 19:
+                        continue
+                    try:
+                        dt = datetime.strptime(ut[:19], "%Y-%m-%d %H:%M:%S")
+                    except ValueError:
+                        continue
+                    if lo <= dt < hi:
+                        out_r.append((uid, dt, APP_DELIVERY_CATEGORY, None))
+            return out_r
+
+        ev += await _aio.to_thread(_read_app_reviews)
+    except Exception:
+        pass
     ev.sort(key=lambda e: (e[0], e[1]))
     return ev
 
@@ -110,32 +158,125 @@ async def efficiency(db: AsyncSession, date_from: date, date_to: date) -> list[d
     if uids:
         names = {uid: (dn or un) for uid, dn, un in (await db.execute(
             select(User.id, User.display_name, User.username).where(User.id.in_(uids)))).all()}
-    # 任务 → 项目名：每天动了哪些项目、各做了多少
+    # 1) 查时间段内测试集核对动作（ModelTestItem.checked_at），精确识别「做的是测试集还是项目」
+    from app.models.model_test import ModelTestItem, ModelTestSet
+    TEST_CHECK_CATEGORY = "__test_check__"
+    ts_check_rows = (await db.execute(
+        select(ModelTestItem.checked_by, ModelTestItem.checked_at, ModelTestItem.task_id, ModelTestSet.name)
+        .join(ModelTestSet, ModelTestSet.id == ModelTestItem.set_id)
+        .where(ModelTestItem.checked_by.is_not(None), ModelTestItem.checked_at >= lo, ModelTestItem.checked_at < hi)
+    )).all()
+    test_checked_counts: dict[tuple[int, str, str], int] = defaultdict(int)
+    task_test_by_user_day: dict[tuple[int, str, int], str] = {}
+    for cuid, cat_dt, ctid, sname in ts_check_rows:
+        if cuid is None or cat_dt is None:
+            continue
+        day_s = cat_dt.date().isoformat()
+        test_checked_counts[(int(cuid), day_s, sname)] += 1
+        if ctid is not None:
+            task_test_by_user_day[(int(cuid), day_s, int(ctid))] = sname
+        ev.append((int(cuid), cat_dt, TEST_CHECK_CATEGORY, ctid))
+    if ts_check_rows:
+        ev.sort(key=lambda e: (e[0], e[1]))
+
+    # 2) 查时间段内训练集抽检记录（data_train/*/review.json 的 meta）
+    import os as _os, json as _json
+    from app.core.config import settings as _settings
+    train_checked_counts: dict[tuple[int, str, str], int] = defaultdict(int)
+    train_root = _os.path.join(_settings.nas_root, "data_train")
+    d_lo_s, d_hi_s = date_from.isoformat(), date_to.isoformat()
+    if _os.path.isdir(train_root):
+        for ds_name in _os.listdir(train_root):
+            rp = _os.path.join(train_root, ds_name, "review.json")
+            if not _os.path.isfile(rp):
+                continue
+            try:
+                with open(rp, encoding="utf-8") as _f:
+                    rd = _json.load(_f)
+                rm = rd.get("meta")
+                if not isinstance(rm, dict):
+                    continue
+                for _k, rv in rm.items():
+                    if not isinstance(rv, dict):
+                        continue
+                    ruid = rv.get("by_id")
+                    rat = str(rv.get("at") or "")
+                    if ruid is None or len(rat) < 10:
+                        continue
+                    rday = rat[:10]
+                    if d_lo_s <= rday <= d_hi_s:
+                        train_checked_counts[(int(ruid), rday, ds_name)] += 1
+            except Exception:
+                continue
+
+    uids = {e[0] for e in ev} | {u for (u, _, _) in train_checked_counts.keys()}
+    if uids:
+        names = {uid: (dn or un) for uid, dn, un in (await db.execute(
+            select(User.id, User.display_name, User.username).where(User.id.in_(uids)))).all()}
+
+    # 任务 → 项目名 & 任务 → 所属测试集名（兜底：即使还没点「标已核对」，动了测试集里的任务也归到测试集）
     tids = {e[3] for e in ev if e[3] is not None}
     task_proj: dict[int, str] = {}
+    task_test_set: dict[int, str] = {}
     if tids:
         task_proj = {tid: pname for tid, pname in (await db.execute(
             select(Task.id, Project.name).join(Project, Project.id == Task.project_id).where(Task.id.in_(tids)))).all()}
+        for ttid, sname in (await db.execute(
+            select(ModelTestItem.task_id, ModelTestSet.name)
+            .join(ModelTestSet, ModelTestSet.id == ModelTestItem.set_id)
+            .where(ModelTestItem.task_id.in_(tids))
+            .order_by(ModelTestItem.set_id.desc())
+        )).all():
+            if ttid is not None and int(ttid) not in task_test_set:
+                task_test_set[int(ttid)] = sname
+
     per_user: dict[int, dict] = {}
     prev: dict[int, datetime] = {}
-    for uid, t, cat, _tid in ev:
-        u = per_user.setdefault(uid, {"user_id": uid, "user_name": names.get(uid, str(uid)),
+    def _ensure_user(uid: int):
+        return per_user.setdefault(uid, {"user_id": uid, "user_name": names.get(uid, str(uid)),
                                       "categories": defaultdict(lambda: {"n": 0, "gaps": []}),
                                       "days": defaultdict(lambda: {"actions": 0, "work_seconds": 0.0, "segments": 0,
                                                                    "cands": 0, "submits": 0, "photo_ratings": 0,
-                                                                   "photo_flags": 0, "first": None,
+                                                                   "photo_flags": 0, "app_reviews": 0, "first": None,
                                                                    "last": None, "cats": defaultdict(int),
                                                                    "tasks": set(),
                                                                    "projects": defaultdict(lambda: {
+                                                                       "kind": "project", "checked": 0,
                                                                        "segments": 0, "cands": 0, "submits": 0,
-                                                                       "photo_ratings": 0, "photo_flags": 0,
+                                                                       "photo_ratings": 0, "photo_flags": 0, "app_reviews": 0,
                                                                        "work_seconds": 0.0, "tasks": set()})})})
+
+    for uid, t, cat, _tid in ev:
+        u = _ensure_user(uid)
+        day_s = t.date().isoformat()
+        d = u["days"][day_s]
+        if cat == TEST_CHECK_CATEGORY:
+            sname = task_test_by_user_day.get((uid, day_s, int(_tid))) if _tid is not None else None
+            if not sname and _tid is not None:
+                sname = task_test_set.get(int(_tid))
+            pj_key = ("test_set", sname or "测试集")
+            pj = d["projects"][pj_key]
+            pj["kind"] = "test_set"
+            pj["checked"] += 1
+            if _tid is not None:
+                pj["tasks"].add(_tid)
+                d["tasks"].add(_tid)
+            d["first"] = d["first"] or t
+            d["last"] = t
+            if uid in prev:
+                gap = (t - prev[uid]).total_seconds()
+                if 0 <= gap <= GAP_MAX:
+                    d["work_seconds"] += gap
+                    pj["work_seconds"] += gap
+            prev[uid] = t
+            continue
+
         c = u["categories"][cat]
         c["n"] += 1
-        d = u["days"][t.date().isoformat()]
         d["actions"] += 1
         # 这一天确认了多少：片段（确认 / 改 / 新加，按最后一次动手算，同一段不重复）、判了几条疑似、交了几个任务
         photo = cat in (PHOTO_RATE_CATEGORY, PHOTO_FLAG_CATEGORY)
+        app_del = cat == APP_DELIVERY_CATEGORY
         if cat == CAND_CATEGORY:
             d["cands"] += 1
         elif cat == SUBMIT_CATEGORY:
@@ -144,14 +285,30 @@ async def efficiency(db: AsyncSession, date_from: date, date_to: date) -> list[d
             d["photo_ratings"] += 1
         elif cat == PHOTO_FLAG_CATEGORY:
             d["photo_flags"] += 1
+        elif app_del:
+            d["app_reviews"] += 1
         else:
             d["segments"] += 1
             d["cats"][cat] += 1
-        if not photo:
+        if not photo and not app_del:
             d["tasks"].add(_tid)
-        # 看照片不挂任务：单独算一个「项目」，工时一样按间隔归过来
-        pj = d["projects"][PHOTO_PROJECT if photo else task_proj.get(_tid, "?")]
-        if not photo:
+        # 归属判断：看图评级 → photo；App 交付复核 → app_delivery；属于测试集的任务 → test_set；其余 → 普通项目
+        if photo:
+            pj_key = ("photo", PHOTO_PROJECT)
+        elif app_del:
+            pj_key = ("app_delivery", APP_DELIVERY_PROJECT)
+        else:
+            ts_name = (
+                (task_test_by_user_day.get((uid, day_s, int(_tid))) if _tid is not None else None)
+                or (task_test_set.get(int(_tid)) if _tid is not None else None)
+            )
+            if ts_name:
+                pj_key = ("test_set", ts_name)
+            else:
+                pj_key = ("project", task_proj.get(_tid, "?"))
+        pj = d["projects"][pj_key]
+        pj["kind"] = pj_key[0]
+        if not photo and not app_del:
             pj["tasks"].add(_tid)
         if cat == CAND_CATEGORY:
             pj["cands"] += 1
@@ -161,6 +318,8 @@ async def efficiency(db: AsyncSession, date_from: date, date_to: date) -> list[d
             pj["photo_ratings"] += 1
         elif cat == PHOTO_FLAG_CATEGORY:
             pj["photo_flags"] += 1
+        elif app_del:
+            pj["app_reviews"] += 1
         else:
             pj["segments"] += 1
         d["first"] = d["first"] or t
@@ -173,6 +332,15 @@ async def efficiency(db: AsyncSession, date_from: date, date_to: date) -> list[d
                 # 间隔归到后一个动作所在的项目上（跟归类别同一个规则）
                 pj["work_seconds"] += gap
         prev[uid] = t
+
+    # 3) 补入训练集抽检记录
+    for (ruid, rday, ds_name), rcnt in train_checked_counts.items():
+        u = _ensure_user(ruid)
+        d = u["days"][rday]
+        pj = d["projects"][("train_set", ds_name)]
+        pj["kind"] = "train_set"
+        pj["checked"] += rcnt
+
     out = []
     for u in per_user.values():
         cats = [{"category": k, "n": v["n"], "median_seconds": _median(v["gaps"]),
@@ -181,19 +349,20 @@ async def efficiency(db: AsyncSession, date_from: date, date_to: date) -> list[d
                 for k, v in sorted(u["categories"].items(), key=lambda kv: -kv[1]["n"])]
         days = [{"day": k, "actions": v["actions"], "work_seconds": int(v["work_seconds"]),
                  "segments": v["segments"], "cands": v["cands"], "submits": v["submits"],
-                 "photo_ratings": v["photo_ratings"], "photo_flags": v["photo_flags"],
+                 "photo_ratings": v["photo_ratings"], "photo_flags": v["photo_flags"], "app_reviews": v["app_reviews"],
                  "tasks": len(v["tasks"]),
                  # 第一次 / 最后一次动手（本地时间），中间离开超过 10 分钟的不算进有效工时
                  "first": v["first"].strftime("%H:%M") if v["first"] else None,
                  "last": v["last"].strftime("%H:%M") if v["last"] else None,
                  "categories": dict(sorted(v["cats"].items(), key=lambda kv: -kv[1])),
-                 # 这天动了哪些项目：各自确认片段 / 判疑似 / 交任务 / 有效工时 / 动过几个任务，工时多的在前
+                 # 这天动了哪些工作：测试集 / 训练集 / 项目 / 看图评级，按工时+核对数排序
                  "projects": sorted(
-                     [{"project": pn, "segments": x["segments"], "cands": x["cands"], "submits": x["submits"],
-                       "photo_ratings": x["photo_ratings"], "photo_flags": x["photo_flags"],
+                     [{"project": pn, "kind": kind, "checked": x["checked"],
+                       "segments": x["segments"], "cands": x["cands"], "submits": x["submits"],
+                       "photo_ratings": x["photo_ratings"], "photo_flags": x["photo_flags"], "app_reviews": x["app_reviews"],
                        "work_seconds": int(x["work_seconds"]), "tasks": len(x["tasks"])}
-                      for pn, x in v["projects"].items()],
-                     key=lambda x: -x["work_seconds"])}
+                      for (kind, pn), x in v["projects"].items()],
+                     key=lambda x: (-x["work_seconds"], -x["checked"]))}
                 for k, v in sorted(u["days"].items())]
         out.append({"user_id": u["user_id"], "user_name": u["user_name"], "categories": cats, "days": days,
                     "total_actions": sum(c["n"] for c in cats),

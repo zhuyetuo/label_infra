@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
-import { Alert, Card, DatePicker, Progress, Space, Table, Tag, Tooltip, Typography } from "antd";
+import { useSearchParams } from "react-router-dom";
+import { Alert, Button, Card, Col, DatePicker, Progress, Row, Select, Space, Statistic, Table, Tag, Tooltip, Typography } from "antd";
 import { useQuery } from "@tanstack/react-query";
 import dayjs, { type Dayjs } from "dayjs";
 import { getWorkforce, type EffDay, type EffUser, type EstimateRow, type LedgerRow, type UnassignedRow } from "@/api/dashboard";
@@ -24,36 +25,154 @@ const fmtSec = (s: number | null | undefined) => {
 const PHOTO_PROJECT = "皮肤照片评级";
 const photoSecOf = (d: { projects?: { project: string; work_seconds: number }[] }) =>
   (d.projects ?? []).find((p) => p.project === PHOTO_PROJECT)?.work_seconds ?? 0;
+const APP_DELIVERY_PROJECT = "App 交付复核";
+const appDeliverySecOf = (d: { projects?: { project: string; work_seconds: number }[] }) =>
+  (d.projects ?? []).find((p) => p.project === APP_DELIVERY_PROJECT)?.work_seconds ?? 0;
 const fmtHours = (s: number) => (s >= 3600 ? `${(s / 3600).toFixed(1)} 小时` : `${Math.round(s / 60)} 分`);
 const fmtTime = (v: string | null, f = "MM-DD HH:mm") => (v ? dayjs(v).format(f) : "-");
 const FILTER_KEY = "workforce-range";
+const STD_WORKDAY_HOURS = 8.0; // 上午 09:00-12:30 (3.5h) + 下午 14:00-18:30 (4.5h)，午休 12:30-14:00
+const EARLIEST_DATE = "2026-07-01";
+
+/** 2026 年中国法定节假日（休）与调休补班（班） */
+const CN_HOLIDAYS_2026 = new Set([
+  "2026-01-01", "2026-01-02", "2026-01-03",
+  "2026-02-15", "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19", "2026-02-20", "2026-02-21", "2026-02-22", "2026-02-23",
+  "2026-04-04", "2026-04-05", "2026-04-06",
+  "2026-05-01", "2026-05-02", "2026-05-03", "2026-05-04", "2026-05-05",
+  "2026-06-19", "2026-06-20", "2026-06-21",
+  "2026-09-25", "2026-09-26", "2026-09-27",
+  "2026-10-01", "2026-10-02", "2026-10-03", "2026-10-04", "2026-10-05", "2026-10-06", "2026-10-07",
+]);
+const CN_WORKDAYS_OVERRIDE_2026 = new Set([
+  "2026-01-04", "2026-02-14", "2026-02-28", "2026-05-09", "2026-09-20", "2026-10-10",
+]);
+
+const isWorkday = (d: Dayjs) => {
+  const ds = d.format("YYYY-MM-DD");
+  if (CN_WORKDAYS_OVERRIDE_2026.has(ds)) return true;
+  if (CN_HOLIDAYS_2026.has(ds)) return false;
+  const dow = d.day();
+  return dow !== 0 && dow !== 6;
+};
+
+const countWorkdays = (startStr: string, endStr: string) => {
+  let cur = dayjs(startStr);
+  const end = dayjs(endStr);
+  if (cur.isAfter(end)) return 0;
+  let n = 0;
+  while (!cur.isAfter(end)) {
+    if (isWorkday(cur)) n += 1;
+    cur = cur.add(1, "day");
+  }
+  return Math.max(n, 1);
+};
 
 export default function Workforce() {
+  const [sp, setSp] = useSearchParams();
   const [range, setRange] = useState<[Dayjs, Dayjs]>(() => {
-    try {
-      const raw = localStorage.getItem(FILTER_KEY);
-      if (raw) {
-        const [a, b] = JSON.parse(raw) as [string, string];
-        return [dayjs(a), dayjs(b)];
-      }
-    } catch {
-      // 没存过
+    const qFrom = sp.get("from");
+    const qTo = sp.get("to");
+    if (qFrom && qTo && dayjs(qFrom).isValid() && dayjs(qTo).isValid()) {
+      return [dayjs(qFrom), dayjs(qTo)];
     }
-    return [dayjs().subtract(13, "day"), dayjs()];
+    // 默认仅展示当日每个人的标注情况，简洁不拉长
+    return [dayjs(), dayjs()];
   });
+  const [selectedUser, setSelectedUser] = useState<string | null>(() => sp.get("user") || null);
+
+  const applyRange = (next: [Dayjs, Dayjs]) => {
+    setRange(next);
+    const nextSp = new URLSearchParams(sp);
+    nextSp.set("from", next[0].format("YYYY-MM-DD"));
+    nextSp.set("to", next[1].format("YYYY-MM-DD"));
+    setSp(nextSp, { replace: true });
+    try {
+      localStorage.setItem(FILTER_KEY, JSON.stringify([next[0].format("YYYY-MM-DD"), next[1].format("YYYY-MM-DD")]));
+    } catch {
+      // ignore
+    }
+  };
+  const applyUser = (u: string | null) => {
+    setSelectedUser(u);
+    const nextSp = new URLSearchParams(sp);
+    if (u) nextSp.set("user", u);
+    else nextSp.delete("user");
+    setSp(nextSp, { replace: true });
+  };
+
   const from = range[0].format("YYYY-MM-DD");
   const to = range[1].format("YYYY-MM-DD");
+  const isTodayOnly = from === dayjs().format("YYYY-MM-DD") && to === dayjs().format("YYYY-MM-DD");
   const { data, isLoading } = useQuery({ queryKey: ["workforce", from, to], queryFn: () => getWorkforce(from, to) });
+
+  // 所有出现过的人（合并 efficiency 与 ledger，确保即使当天没动手也能选人查全部历史）
+  const allUserNames = useMemo(() => {
+    const set = new Set<string>();
+    for (const u of data?.efficiency ?? []) set.add(u.user_name);
+    for (const l of data?.ledger ?? []) set.add(l.user_name);
+    if (selectedUser) set.add(selectedUser);
+    return [...set].sort((a, b) => a.localeCompare(b));
+  }, [data, selectedUser]);
 
   // 每人每天一行：把 efficiency 里各人的 days 摊平，日期倒序（最近的在上）
   type DayRow = EffDay & { user_id: number; user_name: string };
-  const perDay = useMemo<DayRow[]>(
+  const perDayAll = useMemo<DayRow[]>(
     () =>
       (data?.efficiency ?? [])
         .flatMap((u) => u.days.map((d) => ({ ...d, user_id: u.user_id, user_name: u.user_name })))
         .sort((a, b) => b.day.localeCompare(a.day) || a.user_name.localeCompare(b.user_name)),
     [data]
   );
+  const perDay = useMemo<DayRow[]>(
+    () => (selectedUser ? perDayAll.filter((r) => r.user_name === selectedUser) : perDayAll),
+    [perDayAll, selectedUser]
+  );
+
+  // 绩效 / 续约评估汇总：按每个人在当前区间内的表现算（单人模式下自动用「该人最早记录日 ~ 截止日」算应出勤工作日）
+  const personEvalList = useMemo(() => {
+    const byUser = new Map<string, DayRow[]>();
+    for (const r of perDay) {
+      const arr = byUser.get(r.user_name) ?? [];
+      arr.push(r);
+      byUser.set(r.user_name, arr);
+    }
+    return [...byUser.entries()].map(([name, rows]) => {
+      const sorted = [...rows].sort((a, b) => a.day.localeCompare(b.day));
+      const firstDay = sorted[0].day;
+      const lastDay = sorted[sorted.length - 1].day;
+      const activeDays = sorted.length;
+      // 区间工作日：若查单人且区间起点早于他最早记录日，从他最早记录日算起，不把入职前空日期算进去
+      const effStart = from < firstDay ? firstDay : from;
+      const effEnd = to > dayjs().format("YYYY-MM-DD") ? dayjs().format("YYYY-MM-DD") : to;
+      const workdays = countWorkdays(effStart, effEnd);
+      const totalSeg = rows.reduce((acc, r) => acc + r.segments, 0);
+      const totalCand = rows.reduce((acc, r) => acc + r.cands, 0);
+      const totalItems = totalSeg + totalCand;
+      const totalSubmits = rows.reduce((acc, r) => acc + r.submits, 0);
+      const totalChecked = rows.reduce(
+        (acc, r) => acc + (r.projects ?? []).reduce((a, p) => a + (p.checked ?? 0), 0),
+        0
+      );
+      const totalWorkSec = rows.reduce((acc, r) => acc + r.work_seconds, 0);
+      const totalPhotoSec = rows.reduce((acc, r) => acc + photoSecOf(r), 0);
+      const labelSec = Math.max(0, totalWorkSec - totalPhotoSec);
+      const totalWorkHours = totalWorkSec / 3600;
+      const avgItemsPerWorkday = totalItems / workdays;
+      const avgItemsPerActiveDay = totalItems / Math.max(activeDays, 1);
+      const avgHoursPerWorkday = totalWorkHours / workdays;
+      const avgHoursPerActiveDay = totalWorkHours / Math.max(activeDays, 1);
+      const saturationPct = (avgHoursPerWorkday / STD_WORKDAY_HOURS) * 100;
+      const itemsPerHour = labelSec > 0 ? totalItems / (labelSec / 3600) : 0;
+      return {
+        name, firstDay, lastDay, effStart, effEnd, activeDays, workdays,
+        totalSeg, totalCand, totalItems, totalSubmits, totalChecked,
+        totalWorkSec, totalWorkHours,
+        avgItemsPerWorkday, avgItemsPerActiveDay,
+        avgHoursPerWorkday, avgHoursPerActiveDay, saturationPct, itemsPerHour,
+      };
+    }).sort((a, b) => b.totalItems - a.totalItems);
+  }, [perDay, from, to]);
   const projectFilters = useMemo(
     () =>
       [...new Set(perDay.flatMap((r) => (r.projects ?? []).map((p) => p.project)))]
@@ -218,22 +337,252 @@ export default function Workforce() {
         />
       </Card>
 
-      <Space wrap style={{ marginBottom: 8 }}>
-        <Typography.Text>效率统计日期</Typography.Text>
-        <DatePicker.RangePicker
-          value={range}
-          allowClear={false}
-          onChange={(v) => {
-            if (!v || !v[0] || !v[1]) return;
-            setRange([v[0], v[1]]);
-            try {
-              localStorage.setItem(FILTER_KEY, JSON.stringify([v[0].format("YYYY-MM-DD"), v[1].format("YYYY-MM-DD")]));
-            } catch {
-              // 存不下不影响
+      <Card size="small" style={{ marginBottom: 12 }}>
+        <Space wrap align="center" size={8}>
+          <Typography.Text strong>效率与出勤筛选：</Typography.Text>
+          <Space.Compact size="small">
+            <Button
+              type={isTodayOnly ? "primary" : "default"}
+              onClick={() => applyRange([dayjs(), dayjs()])}
+            >
+              今日
+            </Button>
+            <Button
+              type={from === dayjs().subtract(6, "day").format("YYYY-MM-DD") && to === dayjs().format("YYYY-MM-DD") ? "primary" : "default"}
+              onClick={() => applyRange([dayjs().subtract(6, "day"), dayjs()])}
+            >
+              近 7 天
+            </Button>
+            <Button
+              type={from === dayjs().subtract(29, "day").format("YYYY-MM-DD") && to === dayjs().format("YYYY-MM-DD") ? "primary" : "default"}
+              onClick={() => applyRange([dayjs().subtract(29, "day"), dayjs()])}
+            >
+              近 30 天
+            </Button>
+            <Button
+              type={from === EARLIEST_DATE && to === dayjs().format("YYYY-MM-DD") ? "primary" : "default"}
+              onClick={() => applyRange([dayjs(EARLIEST_DATE), dayjs()])}
+            >
+              全部历史（最早至今）
+            </Button>
+          </Space.Compact>
+          <DatePicker.RangePicker
+            size="small"
+            value={range}
+            allowClear={false}
+            onChange={(v) => {
+              if (!v || !v[0] || !v[1]) return;
+              applyRange([v[0], v[1]]);
+            }}
+          />
+          <Select
+            size="small"
+            allowClear
+            showSearch
+            placeholder="筛选某位标注员（续约/绩效评估）"
+            style={{ width: 230 }}
+            value={selectedUser}
+            onChange={(v) => applyUser(v ?? null)}
+            options={allUserNames.map((n) => ({ label: n, value: n }))}
+          />
+          {selectedUser && from !== EARLIEST_DATE && (
+            <Button
+              size="small"
+              type="primary"
+              ghost
+              onClick={() => applyRange([dayjs(EARLIEST_DATE), dayjs()])}
+            >
+              看 {selectedUser} 全部历史（最早至今）
+            </Button>
+          )}
+          {selectedUser && (
+            <Button size="small" onClick={() => applyUser(null)}>
+              看全部人
+            </Button>
+          )}
+        </Space>
+      </Card>
+
+      {/* 单人续约 / 绩效评估汇总卡（选定某人时展示） */}
+      {selectedUser && personEvalList.length === 1 && (() => {
+        const ev = personEvalList[0];
+        return (
+          <Card
+            size="small"
+            style={{ marginBottom: 12, borderColor: "#1668dc" }}
+            title={
+              <Space>
+                <span>📊 {ev.name} · 绩效与续约评估汇总</span>
+                <Tag color="blue">{ev.effStart} ~ {ev.effEnd}</Tag>
+                <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 400 }}>
+                  标准工作日：09:00–12:30 & 14:00–18:30（8.0 小时/天，已剔除周末与法定节假日）
+                </Typography.Text>
+              </Space>
             }
-          }}
-        />
-      </Space>
+          >
+            <Row gutter={[12, 12]}>
+              <Col xs={12} sm={8} md={4}>
+                <Statistic
+                  title="累计标注总条数"
+                  value={ev.totalItems}
+                  suffix="条"
+                  valueStyle={{ color: "#1677ff", fontSize: 22 }}
+                />
+                <div style={{ fontSize: 11, color: "#888" }}>
+                  片段 {ev.totalSeg} · 疑似 {ev.totalCand}{ev.totalChecked ? ` · 核对 ${ev.totalChecked}` : ""}
+                </div>
+              </Col>
+              <Col xs={12} sm={8} md={4}>
+                <Statistic
+                  title={<Tooltip title="累计标注总条数 ÷ 区间应出勤工作日（剔除周末及节假日），真实反映请假/缺勤后的综合日均产出">工作日日均标注</Tooltip>}
+                  value={Math.round(ev.avgItemsPerWorkday)}
+                  suffix="条/天"
+                  valueStyle={{ color: "#52c41a", fontSize: 22 }}
+                />
+                <div style={{ fontSize: 11, color: "#888" }}>
+                  实出勤日均 {Math.round(ev.avgItemsPerActiveDay)} 条/天
+                </div>
+              </Col>
+              <Col xs={12} sm={8} md={4}>
+                <Statistic
+                  title="累计有效工时"
+                  value={Number(ev.totalWorkHours.toFixed(1))}
+                  suffix="小时"
+                  valueStyle={{ fontSize: 22 }}
+                />
+                <div style={{ fontSize: 11, color: "#888" }}>
+                  工作日日均 {ev.avgHoursPerWorkday.toFixed(1)}h · 实出勤日均 {ev.avgHoursPerActiveDay.toFixed(1)}h
+                </div>
+              </Col>
+              <Col xs={12} sm={8} md={4}>
+                <Statistic
+                  title={<Tooltip title="工作日日均有效工时 ÷ 8.0 小时标准工时（有效工时已扣除离开超过 10 分钟的间隙）">8h 工时饱和度</Tooltip>}
+                  value={Number(ev.saturationPct.toFixed(1))}
+                  suffix="%"
+                  valueStyle={{ color: ev.saturationPct >= 60 ? "#52c41a" : ev.saturationPct >= 35 ? "#faad14" : "#ff4d4f", fontSize: 22 }}
+                />
+                <div style={{ fontSize: 11, color: "#888" }}>
+                  按每日 8.0h 标准核算
+                </div>
+              </Col>
+              <Col xs={12} sm={8} md={4}>
+                <Statistic
+                  title="平均每小时效率"
+                  value={Math.round(ev.itemsPerHour)}
+                  suffix="条/小时"
+                  valueStyle={{ fontSize: 22 }}
+                />
+                <div style={{ fontSize: 11, color: "#888" }}>
+                  累计交任务 {ev.totalSubmits} 个
+                </div>
+              </Col>
+              <Col xs={12} sm={8} md={4}>
+                <Statistic
+                  title={<Tooltip title="有标注记录的天数 / 该人最早记录日至截止日之间的应出勤工作日（已剔除周末和法定节假日）">出勤 / 应出勤工作日</Tooltip>}
+                  value={`${ev.activeDays} / ${ev.workdays}`}
+                  suffix="天"
+                  valueStyle={{ fontSize: 22 }}
+                />
+                <div style={{ fontSize: 11, color: "#888" }}>
+                  首次 {ev.firstDay} · 最近 {ev.lastDay}
+                </div>
+              </Col>
+            </Row>
+          </Card>
+        );
+      })()}
+
+      {/* 多人多日区间时，展示各人累计绩效对比小表（点击姓名一键看个人完整历史） */}
+      {!selectedUser && !isTodayOnly && personEvalList.length > 0 && (
+        <Card
+          size="small"
+          style={{ marginBottom: 12 }}
+          title={
+            <Space>
+              <span>📊 区间个人累计汇总（{from} ~ {to}，点击姓名看个人续约评估）</span>
+              <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 400 }}>
+                标准工作日 8.0h/天（09:00–12:30 & 14:00–18:30，已剔除周末及法定节假日）
+              </Typography.Text>
+            </Space>
+          }
+        >
+          <Table
+            rowKey="name"
+            size="small"
+            pagination={false}
+            dataSource={personEvalList}
+            columns={[
+              {
+                title: "标注员",
+                dataIndex: "name",
+                width: 120,
+                render: (n: string) => (
+                  <Button type="link" size="small" style={{ padding: 0 }} onClick={() => applyUser(n)}>
+                    {n}
+                  </Button>
+                ),
+              },
+              {
+                title: "出勤 / 工作日",
+                width: 120,
+                render: (_, r) => <span><b>{r.activeDays}</b> / {r.workdays} 天</span>,
+              },
+              {
+                title: "累计标注条数",
+                dataIndex: "totalItems",
+                width: 150,
+                sorter: (a, b) => a.totalItems - b.totalItems,
+                render: (n: number, r) => (
+                  <span>
+                    <b>{n}</b> <span style={{ color: "#888", fontSize: 11 }}>({r.totalSeg}段+{r.totalCand}疑)</span>
+                  </span>
+                ),
+              },
+              {
+                title: <Tooltip title="累计标注条数 ÷ 应出勤工作日（剔除周末/节假日）">工作日日均</Tooltip>,
+                dataIndex: "avgItemsPerWorkday",
+                width: 120,
+                sorter: (a, b) => a.avgItemsPerWorkday - b.avgItemsPerWorkday,
+                render: (v: number) => <b>{Math.round(v)} 条/天</b>,
+              },
+              {
+                title: "实出勤日均",
+                dataIndex: "avgItemsPerActiveDay",
+                width: 110,
+                render: (v: number) => `${Math.round(v)} 条/天`,
+              },
+              {
+                title: "累计有效工时",
+                dataIndex: "totalWorkHours",
+                width: 120,
+                sorter: (a, b) => a.totalWorkHours - b.totalWorkHours,
+                render: (v: number) => <b>{v.toFixed(1)} 小时</b>,
+              },
+              {
+                title: <Tooltip title="工作日日均有效工时 ÷ 8.0h">8h 饱和度</Tooltip>,
+                dataIndex: "saturationPct",
+                width: 110,
+                sorter: (a, b) => a.saturationPct - b.saturationPct,
+                render: (v: number) => (
+                  <Tag color={v >= 60 ? "green" : v >= 35 ? "orange" : "red"}>{v.toFixed(1)}%</Tag>
+                ),
+              },
+              {
+                title: "平均时效",
+                dataIndex: "itemsPerHour",
+                width: 100,
+                sorter: (a, b) => a.itemsPerHour - b.itemsPerHour,
+                render: (v: number) => `${Math.round(v)} 条/h`,
+              },
+              {
+                title: "记录周期",
+                width: 170,
+                render: (_, r) => <span style={{ color: "#888", fontSize: 12 }}>{r.firstDay} ~ {r.lastDay}</span>,
+              },
+            ]}
+          />
+        </Card>
+      )}
 
       <Card
         size="small"
@@ -252,13 +601,34 @@ export default function Workforce() {
           pagination={perDay.length > 30 ? { pageSize: 30, showSizeChanger: false } : false}
           columns={[
             { title: "日期", dataIndex: "day", width: 110, sorter: (a: DayRow, b: DayRow) => a.day.localeCompare(b.day), defaultSortOrder: "descend" as const },
-            { title: "标注员", dataIndex: "user_name", width: 120, filters: userFilters, onFilter: (v, r: DayRow) => r.user_name === v },
             {
-              title: "有效工时",
+              title: "标注员",
+              dataIndex: "user_name",
+              width: 115,
+              filters: userFilters,
+              onFilter: (v, r: DayRow) => r.user_name === v,
+              render: (n: string) => (
+                <Button type="link" size="small" style={{ padding: 0 }} onClick={() => applyUser(selectedUser === n ? null : n)}>
+                  {n}
+                </Button>
+              ),
+            },
+            {
+              title: <Tooltip title="有效工时及占每日 8.0h 标准工时的比例">有效工时 / 8h</Tooltip>,
               dataIndex: "work_seconds",
-              width: 100,
+              width: 115,
               sorter: (a: DayRow, b: DayRow) => a.work_seconds - b.work_seconds,
-              render: (s: number) => <b>{fmtHours(s)}</b>,
+              render: (sec: number) => {
+                const pct = ((sec / 3600) / STD_WORKDAY_HOURS) * 100;
+                return (
+                  <div style={{ lineHeight: 1.3 }}>
+                    <b>{fmtHours(sec)}</b>
+                    <div style={{ fontSize: 11, color: pct >= 60 ? "#52c41a" : pct >= 35 ? "#faad14" : "#888" }}>
+                      {pct.toFixed(0)}% / 8h
+                    </div>
+                  </div>
+                );
+              },
             },
             {
               title: "第一次 ~ 最后一次",
@@ -296,39 +666,85 @@ export default function Workforce() {
               sorter: (a: DayRow, b: DayRow) => photoSecOf(a) - photoSecOf(b),
               render: (_, r: DayRow) => (photoSecOf(r) ? <b>{fmtHours(photoSecOf(r))}</b> : <span style={{ color: "#888" }}>-</span>),
             },
+            {
+              title: <Tooltip title="App 数据交付页人工复核的片段条数（抓挠 / 非抓挠 / 不确定）">交付复核</Tooltip>,
+              width: 90,
+              sorter: (a: DayRow, b: DayRow) => (a.app_reviews ?? 0) - (b.app_reviews ?? 0),
+              render: (_, r: DayRow) => (r.app_reviews ? <b>{r.app_reviews}</b> : <span style={{ color: "#888" }}>-</span>),
+            },
+            {
+              title: <Tooltip title="App 交付人工复核花的有效工时（已计入左边「有效工时」，间隔超过 10 分钟不计）">复核工时</Tooltip>,
+              width: 90,
+              sorter: (a: DayRow, b: DayRow) => appDeliverySecOf(a) - appDeliverySecOf(b),
+              render: (_, r: DayRow) => (appDeliverySecOf(r) ? <b>{fmtHours(appDeliverySecOf(r))}</b> : <span style={{ color: "#888" }}>-</span>),
+            },
             { title: "动过的任务", dataIndex: "tasks", width: 90 },
             {
               title: <Tooltip title="（确认片段 + 判疑似）÷ 有效工时（不含看图评级的时间）">每小时确认</Tooltip>,
               width: 100,
               // 分母去掉看图评级的时间：那段时间没在确认片段，算进去会把标注速度拉低
               render: (_, r: DayRow) => {
-                const s = r.work_seconds - photoSecOf(r);
+                const s = r.work_seconds - photoSecOf(r) - appDeliverySecOf(r);
                 return s > 0 ? ((r.segments + r.cands) / (s / 3600)).toFixed(0) : "-";
               },
             },
             {
-              title: <Tooltip title="这天动了哪些项目：有效工时 · 确认片段 · 判疑似 · 交任务。悬停看动了几个任务">动了哪些项目</Tooltip>,
-              width: 330,
-              filters: projectFilters,
-              onFilter: (v, r: DayRow) => (r.projects ?? []).some((p) => p.project === v),
+              title: <Tooltip title="明确区分：测试集核对（紫）/ 训练集抽检（青）/ 普通项目标注（蓝）/ 看图评级（金）。悬停看动了几个任务">动了哪些工作（测试集 / 训练集 / 项目）</Tooltip>,
+              width: 400,
+              filters: [
+                { text: "仅测试集", value: "__kind:test_set" },
+                { text: "仅训练集", value: "__kind:train_set" },
+                { text: "仅交付复核", value: "__kind:app_delivery" },
+                { text: "仅普通项目", value: "__kind:project" },
+                ...projectFilters,
+              ],
+              onFilter: (v, r: DayRow) => {
+                const sv = String(v);
+                if (sv.startsWith("__kind:")) {
+                  const want = sv.slice(7);
+                  return (r.projects ?? []).some((p) => (p.kind ?? "project") === want);
+                }
+                return (r.projects ?? []).some((p) => p.project === v);
+              },
               render: (_, r: DayRow) => (
-                <Space direction="vertical" size={2}>
-                  {(r.projects ?? []).map((p) => (
-                    <Tooltip key={p.project} title={`${p.project}：动了 ${p.tasks} 个任务`}>
-                      <span style={{ whiteSpace: "nowrap" }}>
-                        <Tag color="blue" style={{ marginInlineEnd: 4 }}>
-                          {p.project}
-                        </Tag>
-                        <b>{fmtHours(p.work_seconds)}</b>
-                        <span style={{ color: "#888" }}>
-                          {" "}
-                          {p.photo_ratings || p.photo_flags
-                            ? `· 评级 ${p.photo_ratings ?? 0} 只${p.photo_flags ? ` · 标拍摄问题 ${p.photo_flags} 张` : ""}`
-                            : <>· 片段 {p.segments} · 疑似 {p.cands}{p.submits ? ` · 交 ${p.submits}` : ""}</>}
+                <Space direction="vertical" size={3}>
+                  {(r.projects ?? []).map((p) => {
+                    const kind = p.kind ?? (p.app_reviews ? "app_delivery" : p.photo_ratings || p.photo_flags ? "photo" : "project");
+                    const badge = kind === "test_set"
+                      ? { color: "purple", label: "测试集" }
+                      : kind === "train_set"
+                        ? { color: "cyan", label: "训练集" }
+                        : kind === "photo"
+                          ? { color: "gold", label: "看图" }
+                          : kind === "app_delivery"
+                            ? { color: "geekblue", label: "交付复核" }
+                          : { color: "blue", label: "项目" };
+                    return (
+                      <Tooltip key={`${kind}:${p.project}`} title={`[${badge.label}] ${p.project}${p.tasks ? `：动了 ${p.tasks} 个任务` : ""}`}>
+                        <span style={{ whiteSpace: "nowrap" }}>
+                          <Tag color={badge.color} style={{ marginInlineEnd: 4, fontSize: 11, padding: "0 5px" }}>
+                            {badge.label}
+                          </Tag>
+                          <span style={{ color: "#e6edf3", marginRight: 6 }}>{p.project}</span>
+                          {p.work_seconds > 0 && <b>{fmtHours(p.work_seconds)}</b>}
+                          <span style={{ color: "#888" }}>
+                            {" "}
+                            {kind === "photo"
+                              ? `· 评级 ${p.photo_ratings ?? 0} 只${p.photo_flags ? ` · 标拍摄问题 ${p.photo_flags} 张` : ""}`
+                              : kind === "app_delivery"
+                                ? `· 复核 ${p.app_reviews ?? 0} 条`
+                                : kind === "train_set"
+                                ? `· 抽检 ${p.checked ?? 0} 段`
+                                : <>
+                                    {p.checked ? `· 核对 ${p.checked} 段 ` : ""}
+                                    {p.segments || p.cands ? `· 片段 ${p.segments} · 疑似 ${p.cands}` : ""}
+                                    {p.submits ? ` · 交 ${p.submits}` : ""}
+                                  </>}
+                          </span>
                         </span>
-                      </span>
-                    </Tooltip>
-                  ))}
+                      </Tooltip>
+                    );
+                  })}
                 </Space>
               ),
             },
