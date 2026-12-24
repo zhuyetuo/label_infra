@@ -688,6 +688,8 @@ export default function AppDelivery() {
       for (const [k, v] of Object.entries(camCal.mapping)) payload[Number(k)] = Number(v);
       await request.put(`/cam-map/sessions/${encodeURIComponent(camCal.sessionKey)}`, { mapping: payload });
       message.success(`已全局保存机位校准（${camCal.sessionKey}），正在刷新画面...`);
+      locCacheRef.current.clear();
+      blobUrlRef.current.clear();
       setCamCal((o) => ({ ...o, open: false, saving: false }));
       if (vidModal.dog && vidModal.ev) {
         void openVideoFor(vidModal.dog, vidModal.ev, vidModal.list);
