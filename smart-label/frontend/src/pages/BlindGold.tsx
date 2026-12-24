@@ -622,7 +622,10 @@ export default function BlindGold() {
         }}
         width="100vw"
         style={{ top: 0, maxWidth: "100vw", paddingBottom: 0, margin: 0 }}
-        styles={{ body: { height: "calc(100vh - 54px)", display: "flex", flexDirection: "column", padding: "10px 16px", overflow: "auto" } }}
+        styles={{
+          header: { marginBottom: 4, padding: "6px 12px" },
+          body: { height: "calc(100vh - 44px)", display: "flex", flexDirection: "column", padding: "4px 12px 6px", overflow: "hidden" },
+        }}
         footer={null}
         destroyOnClose
         title={
@@ -639,7 +642,7 @@ export default function BlindGold() {
           )
         }
       >
-        <div style={{ marginBottom: 8, display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+        <div style={{ marginBottom: 4, display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "nowrap", gap: 6, overflowX: "auto", flexShrink: 0 }}>
           <Space size={8} wrap>
             <Text type="secondary" style={{ fontSize: 12 }}>倍速：</Text>
             <Segmented size="small" value={speed} onChange={(v) => setSpeed(Number(v))}
@@ -705,13 +708,13 @@ export default function BlindGold() {
         ) : !activeVid ? (
           <Alert type="warning" showIcon message="该时段未找到对应录像文件，请检查机位或更换其他盲标时段。" />
         ) : (
-          <div style={{ background: "#000", borderRadius: 8, overflow: "hidden", flex: 1, minHeight: 260, display: "flex", alignItems: "center", justifyContent: "center" }}>
+          <div style={{ background: "#000", borderRadius: 6, overflow: "hidden", flex: 1, minHeight: 0, display: "flex", alignItems: "center", justifyContent: "center" }}>
             <video
               ref={videoRef}
               key={activeVid.url}
               src={activeVid.url}
               controls
-              style={{ width: "100%", height: "100%", maxHeight: "52vh", objectFit: "contain", display: "block" }}
+              style={{ width: "100%", height: "100%", objectFit: "contain", display: "block" }}
               onLoadedMetadata={() => {
                 if (videoRef.current) {
                   videoRef.current.playbackRate = speed;
@@ -724,7 +727,7 @@ export default function BlindGold() {
           </div>
         )}
 
-        <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 6 }}>
+        <div style={{ marginTop: 4, display: "flex", flexDirection: "column", gap: 4, flexShrink: 0 }}>
           <BlindImuTimeline
             energy={imuEnv?.energy || []}
             activeRanges={showActive ? imuEnv?.active_ranges : undefined}
@@ -736,12 +739,12 @@ export default function BlindGold() {
             markStart={markStart}
             winStart={0}
             winSpan={duration}
-            height={68}
+            height={52}
             onSeek={seekTo}
             onSelectSeg={setActiveSegId}
             onTrimSeg={trimSeg}
             onCommitTrim={() => void saveSegments(draftSegsRef.current, openSlot?.completed || false)}
-            label="全局 60 分钟 · 点击波峰直接跳转（红/橙 = 振动剧烈，零 AI 预测）"
+            label=""
           />
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
             <Space size={6}>
@@ -762,7 +765,7 @@ export default function BlindGold() {
                   { value: 120, label: "2分钟" },
                   { value: 300, label: "5分钟" },
                 ]} />
-              <Text type="secondary" style={{ fontSize: 11 }}>（在波形上滚轮缩放 · 拖边缘微调起止）</Text>
+              
             </Space>
             {draftSegs.some((x) => x.id === activeSegId) && (() => {
               const seg = draftSegs.find((x) => x.id === activeSegId)!;
@@ -795,7 +798,7 @@ export default function BlindGold() {
             markStart={markStart}
             winStart={Math.max(0, Math.min(Math.max(0, duration - zoomSpan), curTime - zoomSpan / 2))}
             winSpan={zoomSpan}
-            height={162}
+            height={132}
             rawWave={rawWave}
             rawMode={rawMode}
             onSeek={seekTo}
@@ -803,11 +806,11 @@ export default function BlindGold() {
             onTrimSeg={trimSeg}
             onCommitTrim={() => void saveSegments(draftSegsRef.current, openSlot?.completed || false)}
             onWheelZoom={(dy) => setZoomSpan((z) => Math.max(10, Math.min(600, Math.round(dy < 0 ? z * 0.72 : z * 1.38))))}
-            label={`局部精调（视野 ${zoomSpan}s：${fmtSec(Math.max(0, Math.min(Math.max(0, duration - zoomSpan), curTime - zoomSpan / 2)))} – ${fmtSec(Math.min(duration, Math.max(0, Math.min(Math.max(0, duration - zoomSpan), curTime - zoomSpan / 2)) + zoomSpan))}）· ${rawMode === "energy" ? "能量包络" : rawMode === "6ax" ? "实线 AX/AY/AZ(g) · 虚线 GX/GY/GZ(°/s)" : "有符号 3 轴：红 X · 绿 Y · 蓝 Z（上下正负对称）"} · 滚轮缩放`}
+            label=""
           />
         </div>
 
-        <div style={{ marginTop: 10, display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, flexWrap: "wrap" }}>
+        <div style={{ marginTop: 4, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexShrink: 0 }}>
           <div style={{ flex: 1, minWidth: 300 }}>
             <Text strong style={{ fontSize: 13 }}>已标真抓挠（{draftSegs.length} 段）</Text>
             <Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>空格播放/暂停 · S 开始 · E 结束（自动保存）</Text>
