@@ -634,78 +634,52 @@ export default function BlindGold() {
         destroyOnClose
         title={
           openSlot && (
-            <Space size={10} wrap>
-              <span>🎯 盲标：{openSlot.dog_name}（{openSlot.size}狗）</span>
-              <Tag style={{ margin: 0 }}>{SITE_ZH[openSlot.site] || openSlot.site}</Tag>
-              <Tag color="blue" style={{ margin: 0 }}>
-                {openSlot.date} {String(openSlot.hour).padStart(2, "0")}:00–{String(openSlot.hour + 1).padStart(2, "0")}:00
-              </Tag>
-              {imuEnv?.chosen_imu && <Tag color="cyan" style={{ margin: 0 }}>{imuEnv.chosen_imu} 原始振动波形</Tag>}
-              <Tag color="default" style={{ margin: 0 }}>零 AI 提示</Tag>
-            </Space>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, paddingRight: 28, overflowX: "auto", whiteSpace: "nowrap" }}>
+              <Space size={6} style={{ flexShrink: 0 }}>
+                <span style={{ fontSize: 13 }}>🎯 {openSlot.dog_name}</span>
+                <Tag color="blue" style={{ margin: 0, fontSize: 11 }}>{openSlot.date.slice(5)} {String(openSlot.hour).padStart(2, "0")}:00</Tag>
+                {imuEnv?.chosen_imu && <Tag color="cyan" style={{ margin: 0, fontSize: 11 }}>{imuEnv.chosen_imu}</Tag>}
+                <Segmented size="small" value={speed} onChange={(v) => setSpeed(Number(v))}
+                  options={[1, 2, 4, 8, 16].map((x) => ({ value: x, label: `${x}×` }))} />
+                {videos.length > 1 && (
+                  <Segmented size="small" value={activeVidIdx}
+                    onChange={(v) => {
+                      const idx = Number(v);
+                      setActiveVidIdx(idx);
+                      if (openSlot && videos[idx]) {
+                        void loadSlotImu(openSlot.id, videos[idx].start_ts);
+                        const next = new URLSearchParams(searchParams);
+                        next.set("cam", videos[idx].label || videos[idx].real_cam);
+                        setSearchParams(next, { replace: true });
+                      }
+                    }}
+                    options={videos.map((v, i) => ({ value: i, label: v.label || `${v.real_cam}${v.is_preferred ? "★" : ""}` }))} />
+                )}
+              </Space>
+              <Space size={5} style={{ flexShrink: 0 }}>
+                <Button size="small" type={showActive ? "primary" : "default"} ghost={showActive} onClick={() => setShowActive((x) => !x)}>
+                  活跃区{imuEnv?.active_total_s ? ` ${Math.round(imuEnv.active_total_s / 60)}m` : ""}
+                </Button>
+                <Button size="small" loading={aiHintsLoading}
+                  style={showAiHints ? { borderColor: "#b37feb", color: "#d3adf7" } : undefined}
+                  onClick={() => {
+                    const next = !showAiHints;
+                    setShowAiHints(next);
+                    if (next && openSlot && aiHints.length === 0) void loadSlotAiHints(openSlot.id, videos[activeVidIdx]?.start_ts);
+                  }}>
+                  {showAiHints ? `👁 AI(${aiHints.length})` : "👁 AI提示"}
+                </Button>
+                <Button size="small" type={markStart != null ? "primary" : "default"} onClick={handleMarkStart}>
+                  {markStart != null ? `S:${fmtSec(markStart)}` : "S开始"}
+                </Button>
+                <Button size="small" danger={markStart != null} type={markStart != null ? "primary" : "default"} disabled={markStart == null} onClick={handleMarkEnd}>
+                  E结束
+                </Button>
+              </Space>
+            </div>
           )
         }
       >
-        <div style={{ marginBottom: 4, display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "nowrap", gap: 6, overflowX: "auto", flexShrink: 0 }}>
-          <Space size={8} wrap>
-            <Text type="secondary" style={{ fontSize: 12 }}>倍速：</Text>
-            <Segmented size="small" value={speed} onChange={(v) => setSpeed(Number(v))}
-              options={[1, 2, 4, 8, 16].map((x) => ({ value: x, label: `${x}×` }))} />
-            {videos.length > 1 && (
-              <>
-                <Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>机位：</Text>
-                <Segmented size="small" value={activeVidIdx}
-                  onChange={(v) => {
-                    const idx = Number(v);
-                    setActiveVidIdx(idx);
-                    if (openSlot && videos[idx]) {
-                      void loadSlotImu(openSlot.id, videos[idx].start_ts);
-                      const next = new URLSearchParams(searchParams);
-                      next.set("cam", videos[idx].label || videos[idx].real_cam);
-                      setSearchParams(next, { replace: true });
-                    }
-                  }}
-                  options={videos.map((v, i) => ({ value: i, label: v.label || `${v.real_cam}${v.is_preferred ? "★" : ""}` }))} />
-              </>
-            )}
-          </Space>
-          <Space size={6} wrap>
-            <Button
-              size="small"
-              type={showActive ? "primary" : "default"}
-              ghost={showActive}
-              onClick={() => setShowActive((x) => !x)}
-            >
-              物理活跃区{imuEnv?.active_total_s ? ` (${Math.round(imuEnv.active_total_s / 60)}m/60m)` : ""}
-            </Button>
-            <Tooltip title="默认关闭以保持盲标客观；建议先扫完物理活跃区后再打开，核对 AI 提示 vs 人工标记差异">
-              <Button
-                size="small"
-                loading={aiHintsLoading}
-                style={showAiHints ? { borderColor: "#b37feb", color: "#d3adf7" } : undefined}
-                onClick={() => {
-                  const next = !showAiHints;
-                  setShowAiHints(next);
-                  if (next && openSlot && aiHints.length === 0) {
-                    void loadSlotAiHints(openSlot.id, videos[activeVidIdx]?.start_ts);
-                  }
-                }}
-              >
-                {showAiHints ? `👁 隐藏 AI 提示 (${aiHints.length})` : "👁 叠加 AI 辅助提示"}
-              </Button>
-            </Tooltip>
-            <Tooltip title="快捷键 S：记录当前播放时间为抓挠开始">
-              <Button size="small" type={markStart != null ? "primary" : "default"} onClick={handleMarkStart}>
-                {markStart != null ? `开始点：${fmtSec(markStart)}（可重打 S）` : "S · 标记开始"}
-              </Button>
-            </Tooltip>
-            <Tooltip title="快捷键 E：记录当前播放时间为抓挠结束并自动保存">
-              <Button size="small" danger={markStart != null} type={markStart != null ? "primary" : "default"} disabled={markStart == null} onClick={handleMarkEnd}>
-                E · 标记结束
-              </Button>
-            </Tooltip>
-          </Space>
-        </div>
 
         {vidLoading ? (
           <Card size="small" loading style={{ height: 420 }} />
