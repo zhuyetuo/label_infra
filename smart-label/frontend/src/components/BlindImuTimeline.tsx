@@ -270,11 +270,7 @@ export default function BlindImuTimeline({
       ctx.fillRect(px - 6, 0, 12, 8);
     }
 
-    ctx.fillStyle = "rgba(0,0,0,0.58)";
-    ctx.fillRect(6, 5, Math.min(width - 12, label.length * 7.6 + 18), 18);
-    ctx.fillStyle = "rgba(255,255,255,0.86)";
-    ctx.font = "11px sans-serif";
-    ctx.fillText(label, 12, 18);
+
   }, [width, height, energy, scaleMax, winStart, winEnd, actualSpan, currentTime, segments, activeSegId, markStart, activeRanges, aiHints, label]);
 
   const timeFromClientX = (clientX: number) => {
@@ -342,6 +338,11 @@ export default function BlindImuTimeline({
         onWheelZoom(e.deltaY);
       }}
     >
+      {label && (
+        <div style={{ fontSize: 11, color: "rgba(255,255,255,0.62)", padding: "2px 8px", background: "rgba(255,255,255,0.03)", borderBottom: "1px solid rgba(255,255,255,0.06)", lineHeight: "16px" }}>
+          {label}
+        </div>
+      )}
       <canvas
         ref={canvasRef}
         style={{ display: "block", cursor: "crosshair", touchAction: "none" }}
