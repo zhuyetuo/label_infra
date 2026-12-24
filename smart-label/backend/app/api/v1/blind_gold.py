@@ -186,6 +186,7 @@ def _read_slot_imu_envelope(date_str: str, site: str, hour: int, imu_nums: list[
     base_ts = video_start_ts if (video_start_ts is not None and abs(video_start_ts - ws) < 1800) else ws
     cands: list[tuple[int, Path, int]] = []
     imu_re = re.compile(r"imu(\d+)_raw\.csv$", re.I)
+    ts_re = re.compile(r"multicam_(\d{8})_(\d{6})(\d{3})_")
     for fp in sorted(dpath.glob("*_raw.csv")):
         mi = imu_re.search(fp.name)
         if not mi:
@@ -193,15 +194,16 @@ def _read_slot_imu_envelope(date_str: str, site: str, hour: int, imu_nums: list[
         inum = int(mi.group(1))
         if inum not in imu_nums:
             continue
-        mv = _VID_TS_RE.search(fp.name)
-        if mv:
-            try:
-                dt = datetime.strptime(mv.group(1) + mv.group(2), "%Y%m%d%H%M%S").replace(tzinfo=_TZ_CN)
-                fs = dt.timestamp() + int(mv.group(3)) / 1000.0
-                if fs > we - 120 or fs + 3900 < ws + 120:
-                    continue
-            except Exception:
-                pass
+        mv = ts_re.search(fp.name)
+        if not mv:
+            continue
+        try:
+            dt = datetime.strptime(mv.group(1) + mv.group(2), "%Y%m%d%H%M%S").replace(tzinfo=_TZ_CN)
+            fs = dt.timestamp() + int(mv.group(3)) / 1000.0
+            if fs > we - 120 or fs + 3900 < ws + 120:
+                continue
+        except Exception:
+            continue
         try:
             sz = fp.stat().st_size
         except Exception:
