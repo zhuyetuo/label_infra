@@ -2333,30 +2333,67 @@ export default function AppDelivery() {
                     ? "#faad14"
                     : token.colorBorderSecondary;
 
+            const _FALLBACK_SZ: Record<string, string> = {
+              bibi: "小", 小满: "小",
+              平安: "中", 久久: "中", 小白1: "中", 富贵: "中", 小黄: "中", 大黑: "中", lulu: "中",
+              奥迪: "大", 小七: "大", 旺财1: "大", 小七1: "大", 巴利: "大",
+            };
+            const _szOf = (dn: string) => reviewsSummary.dog_sizes?.[dn] || _FALLBACK_SZ[dn] || "中";
+            const _fmtAcc = (t: number, f: number) => (t + f > 0 ? `${((t / (t + f)) * 100).toFixed(1)}%` : "—");
+            const _colAcc = (t: number, f: number) => {
+              if (t + f === 0) return "#8c8c8c";
+              const v = (t / (t + f)) * 100;
+              return v >= 90 ? "#95de64" : v >= 80 ? "#ffd666" : "#ff7875";
+            };
+            let bT = 0, bF = 0, yT = 0, yF = 0, sT = 0, sF = 0, mT = 0, mF = 0;
+            for (const dg of card.dogs) {
+              const rs = dayRevObj[dg.key];
+              if (!rs) continue;
+              if (dg.site === "bolangwang") { bT += rs.true_scratches; bF += rs.false_scratches; }
+              else if (dg.site === "yingpeng") { yT += rs.true_scratches; yF += rs.false_scratches; }
+              if (_szOf(dg.dog_name) === "小") { sT += rs.true_scratches; sF += rs.false_scratches; }
+              else { mT += rs.true_scratches; mF += rs.false_scratches; }
+            }
+
             const tipLines = card.sites.map((st) => {
               const names = card.dogs
                 .filter((dg) => dg.site === st)
                 .map((dg) => {
                   const rs = dayRevObj[dg.key];
                   const revMark = rs?.done ? "🏅" : (rs && rs.reviewed_scratches > 0 ? `(${rs.reviewed_scratches}/${rs.total_scratches})` : (dg.cached ? "✓" : ""));
-                  return `${revMark}${dg.dog_name}`;
+                  const dAcc = rs && (rs.true_scratches + rs.false_scratches > 0)
+                    ? ` ${Math.round((rs.true_scratches / (rs.true_scratches + rs.false_scratches)) * 100)}%`
+                    : "";
+                  return `${revMark}${dg.dog_name}${dAcc}`;
                 })
                 .join("、");
-              return `${SITE_LABEL[st] ?? st}：${names}`;
+              const stName = st === "bolangwang" ? "佛山狗场-博朗旺" : (SITE_LABEL[st] ?? st);
+              return `${stName}：${names}`;
             });
 
             return (
               <Tooltip
                 key={dt}
                 title={
-                  <div style={{ fontSize: 12 }}>
+                  <div style={{ fontSize: 12, lineHeight: 1.55 }}>
                     <div style={{ fontWeight: 600, marginBottom: 2 }}>
                       {dt} · 共 {totalN} 只狗（已推理 {cachedN}/{totalN}）· {card.csv_count} 文件
                     </div>
                     {hasAnyRev && (
-                      <div style={{ color: isDayFullyConfirmed ? "#95de64" : "#ffd666", marginBottom: 2 }}>
-                        人工复核：{isDayFullyConfirmed ? "🏅 全部狗狗已完全确认" : `已确认 ${revDogsDone}/${totalN} 犬`} · 抓挠已核 {revScDone}/{revScTot} 条（真 {revTrue} · 非 {revFalse}{revUnsure > 0 ? ` · 不确定 ${revUnsure}` : ""}）
-                      </div>
+                      <>
+                        <div style={{ color: _colAcc(revTrue, revFalse), fontWeight: 600 }}>
+                          当天准确率：{_fmtAcc(revTrue, revFalse)}（真 {revTrue} / 误 {revFalse}{revUnsure > 0 ? ` · 不确定 ${revUnsure}` : ""} · 已核 {revScDone}/{revScTot}）
+                        </div>
+                        <div style={{ fontSize: 11, marginBottom: 3 }}>
+                          <span style={{ color: _colAcc(bT, bF) }}>博朗旺 {_fmtAcc(bT, bF)}</span>
+                          <span style={{ color: "#8c8c8c" }}> | </span>
+                          <span style={{ color: _colAcc(yT, yF) }}>影棚 {_fmtAcc(yT, yF)}</span>
+                          <span style={{ color: "#8c8c8c" }}> | </span>
+                          <span style={{ color: _colAcc(sT, sF) }}>小狗 {_fmtAcc(sT, sF)}</span>
+                          <span style={{ color: "#8c8c8c" }}> | </span>
+                          <span style={{ color: _colAcc(mT, mF) }}>中大狗 {_fmtAcc(mT, mF)}</span>
+                        </div>
+                      </>
                     )}
                     {tipLines.map((ln, i) => <div key={i}>{ln}</div>)}
                   </div>
