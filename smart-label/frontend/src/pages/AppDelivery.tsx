@@ -1259,9 +1259,10 @@ export default function AppDelivery() {
         setBatchStart(defStart);
         setBatchEnd(defEnd);
       }
-      if (list.length > 0 && !selectedDate && autoPreview) {
+      if (list.length > 0 && autoPreview) {
         const merged = buildMergedDays(list, siteFilter);
         const pref =
+          (selectedDate ? merged.find((x) => x.date === selectedDate) : undefined) ??
           merged.find((x) => x.cached_dogs > 0) ??
           merged.find((x) => x.date === "2026-12-07") ??
           merged[0];
