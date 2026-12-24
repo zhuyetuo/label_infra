@@ -557,6 +557,11 @@ export default function AppDelivery() {
   );
   const copyClipUrl = (seq: number) => {
     const u = new URL(window.location.href);
+    if (selectedDate) u.searchParams.set("date", selectedDate);
+    if (activeDog) u.searchParams.set("dog", activeDog);
+    if (edgeModel) u.searchParams.set("model", edgeModel);
+    if (gapMode !== "bridge_short") u.searchParams.set("gap", gapMode);
+    else u.searchParams.delete("gap");
     u.searchParams.set("seq", String(seq));
     const urlStr = u.toString();
     if (navigator.clipboard && window.isSecureContext) {
@@ -1258,7 +1263,7 @@ export default function AppDelivery() {
     if (selectedDate) next.set("date", selectedDate);
     if (siteFilter && siteFilter !== "__all") next.set("site", siteFilter);
     if (activeDog) next.set("dog", activeDog);
-    if (edgeModel && edgeModel !== DEFAULT_MODEL) next.set("model", edgeModel);
+    if (edgeModel) next.set("model", edgeModel);
     if (gapMode !== "bridge_short") next.set("gap", gapMode);
     const openSeq = vidModal.open && vidModal.ev ? vidModal.ev.seq : pendingSeqRef.current;
     if (openSeq != null && Number.isFinite(openSeq)) next.set("seq", String(openSeq));
