@@ -1,4 +1,5 @@
 import { useThemeStore } from "@/stores/themeStore";
+import { VideoHealthTag, getProjectVideoHealth, type ProjectHealth } from "@/components/VideoHealthTag";
 import {
   segDedupeProject,
   segSmartCleanCancel,
@@ -65,6 +66,9 @@ import {
   getCandidateSources,
   purgeCandidates,
   listProjects,
+  listRelabeledSegments,
+  revertRelabeledSegment,
+  type RelabeledSegmentItem,
   startProjectPrelabel,
   updateProject,
   type PrelabelProgress,
@@ -109,12 +113,15 @@ import { CandKindTags, ImuTag } from "@/components/TaskRowTags";
 import { SPOT_KIND, type SpotKind } from "@/utils/candReason";
 import { formatDuration, sampleDisplayName } from "@/utils/sampleName";
 import { UserTag } from "@/utils/roleTag";
-import { hintOf, modeLabelOf, type InferMode } from "@/utils/inferMode";
+import { archTagOfModelPath, hintOf, modeLabelOf, withArchPrefix, type InferMode } from "@/utils/inferMode";
 import { INFER_SELECT_PROPS, useInferModes } from "@/hooks/useInferModes";
 
 // 上次用的预标注版本：用惯哪个就默认哪个，省得每次重选
 const PRELABEL_MODE_KEY = "smart-label:prelabel-mode";
 const CREATE_MODE_KEY = "smart-label:create-infer-mode";
+const CREATE_AUX_KEY = "smart-label:create-aux-infer-modes-v2"; // v2：换了默认组合，旧的空选择不再沿用
+// 辅补漏默认组合（没手动改过时用）：训练#83 + 默认 RF，都用「稳定版v2·抓挠严格」
+const DEFAULT_AUX_MODES = ["srv:train83@viterbi_strict", "viterbi_strict"];
 // 新建项目时上次选的标签模板：一段时间里建的项目基本都套同一个模板，
 // 每次都要从下拉里重新找一遍很烦。存 "none" 表示上次是特意清掉不套的。
 const CREATE_TEMPLATE_KEY = "smart-label:create-template-id";
@@ -488,6 +495,25 @@ export default function Projects() {
   const [assigning, setAssigning] = useState(false);
 
   const [workspaceTask, setWorkspaceTask] = useState<Task | null>(null);
+  const [workspaceSegId, setWorkspaceSegId] = useState<number | null>(null);
+  const [relabelModalPid, setRelabelModalPid] = useState<number | null>(null);
+  const [relabelItems, setRelabelItems] = useState<RelabeledSegmentItem[]>([]);
+  const [relabelLoading, setRelabelLoading] = useState(false);
+  const [relabelOrigFilter, setRelabelOrigFilter] = useState<string | null>(null);
+  const [revertingItemId, setRevertingItemId] = useState<number | null>(null);
+  const openRelabelModal = async (pid: number, defaultOrig?: string | null) => {
+    setRelabelModalPid(pid);
+    setRelabelOrigFilter(defaultOrig ?? null);
+    setRelabelLoading(true);
+    try {
+      const r = await listRelabeledSegments(pid);
+      setRelabelItems(r.items ?? []);
+    } catch {
+      setRelabelItems([]);
+    } finally {
+      setRelabelLoading(false);
+    }
+  };
   // 每个项目展开后的任务筛选（按状态 / 按样本名搜索），一个项目上百个任务时靠翻页找
   // "标注中"的那几个太费劲。展开状态自己管，这样点汇总里的状态 Tag 能直接展开并筛选。
   type StatusFilter = TaskStatus | "ALL" | "IN_PROGRESS_STARTED" | "IN_PROGRESS_EMPTY";
@@ -515,7 +541,9 @@ export default function Projects() {
     /** 选了类别时：只看这几类里最长一段 ≥ 这么多秒的任务（挑长片段进数据池） */
     minSec?: number | null;
     /** 按 AI 来源模型筛查（如 #60·严 / RF·严） */
-    aiModel?: string | null };
+    aiModel?: string | null;
+    /** 按视频黑屏检测筛选 */
+    videoHealth?: "bad" | "all_blank" | "blank" | "partial" | "ok" | null };
   // 筛选和展开的项目记在 localStorage：刷新页面回来还是刚才那个视图（比如只看抓挠），不用重新点
   const [taskFilters, setTaskFilters] = useState<Record<number, TaskFilter>>(() => {
     try {
@@ -556,6 +584,17 @@ export default function Projects() {
       staleTime: 30_000,
     })),
   });
+  const videoHealthQs = useQueries({
+    queries: expandedKeys.map((pid) => ({
+      queryKey: ["video-health", pid],
+      queryFn: () => getProjectVideoHealth(pid),
+      staleTime: 60_000,
+    })),
+  });
+  const videoHealthOf = (pid: number): ProjectHealth | undefined => {
+    const idx = expandedKeys.indexOf(pid);
+    return idx >= 0 ? videoHealthQs[idx]?.data : undefined;
+  };
   const fullByProject = new Map<number, Task[]>();
   expandedKeys.forEach((pid, i) => { const d = fullQs[i]?.data; if (d) fullByProject.set(pid, d); });
   const fullKey = expandedKeys.map((pid, i) => `${pid}:${fullQs[i]?.dataUpdatedAt ?? 0}`).join(",");
@@ -646,6 +685,28 @@ export default function Projects() {
   const { options: inferOptions, edgeOffline } = useInferModes();
   const [createInferMode, setCreateInferMode] = useState<InferMode>(
     () => (getSavedText(CREATE_MODE_KEY, DEFAULT_INFER_MODE) as InferMode)
+  );
+  // 辅补漏模型：主模型跑完按顺序再跑，只补主模型漏掉的前景行为。
+  // 跟主模型一样记住上次的组合，建项目基本都套同一套主+辅
+  const [createAuxModes, setCreateAuxModes] = useState<string[]>(() => {
+    try {
+      const v = JSON.parse(getSavedText(CREATE_AUX_KEY, JSON.stringify(DEFAULT_AUX_MODES)));
+      return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [...DEFAULT_AUX_MODES];
+    } catch {
+      return [...DEFAULT_AUX_MODES];
+    }
+  });
+  const inferValueSet = useMemo(() => {
+    const s = new Set<string>();
+    for (const g of inferOptions as unknown as { value?: string; options?: { value?: string }[] }[]) {
+      if (g.options) g.options.forEach((o) => o.value && s.add(o.value));
+      else if (g.value) s.add(g.value);
+    }
+    return s;
+  }, [inferOptions]);
+  // 真正提交的辅模型：去掉跟主模型重复的、以及已经下架（下拉里没有了）的
+  const effectiveAuxModes = createAuxModes.filter(
+    (m) => m !== createInferMode && (inferValueSet.size === 0 || inferValueSet.has(m))
   );
   const [prelabelStarting, setPrelabelStarting] = useState(false);
   const [prelabelProgress, setPrelabelProgress] = useState<Record<number, PrelabelProgress>>({});
@@ -983,6 +1044,9 @@ export default function Projects() {
   // 一次勾十几天的样本，然后每天各建一个项目。以前只能一天一天来：勾样本、
   // 起名、建、再重开弹窗——十几天就是十几遍同样的操作
   const [perDate, setPerDate] = useState(false);
+  // 人手动点过「每天各建一个」就记住他的选择；没点过的话，勾了 ≥2 天默认就是每天各建一个
+  // （放在左下角时常忘了勾，结果十几天建成了一个大项目）
+  const [perDateChoice, setPerDateChoice] = useState<boolean | null>(null);
   // 批量建的时候按钮上显示"第几天 / 共几天"，不然十几天下来只有一个转圈
   const [batchProgress, setBatchProgress] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -1000,6 +1064,7 @@ export default function Projects() {
     setCreateAssignee(isAdmin ? (userId ?? null) : null);
     setNameAuto(true);
     setPerDate(false);
+    setPerDateChoice(null);
     setOpen(true);
   };
 
@@ -1033,6 +1098,22 @@ export default function Projects() {
     while (names.has(`${tagged} (${k})`)) k += 1;
     return `${tagged} (${k})`;
   };
+  // 选中的样本跨了几天：≥2 天才有「每天各建一个」可选
+  const createDateCount = useMemo(
+    () => new Set((samples ?? []).filter((x) => createSelected.has(x.id)).map((x) => x.session_date ?? "未知日期")).size,
+    [samples, createSelected]
+  );
+  const applyPerDate = (want: boolean) => {
+    if (want === perDate) return;
+    setPerDate(want);
+    // 分开建的时候名字是每天各自的日期，输入框用不上；但表单的必填校验还在，填个占位让它过
+    form.setFieldsValue({ name: want ? "（按日期分别命名）" : autoName(createSelected) });
+  };
+  useEffect(() => {
+    if (!open || editing) return;
+    applyPerDate(createDateCount >= 2 && (perDateChoice ?? true));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [createDateCount, perDateChoice, open, editing]);
   const updateCreateSelected = (updater: (prev: Set<number>) => Set<number>) => {
     setCreateSelected((prev) => {
       const next = updater(prev);
@@ -1082,6 +1163,7 @@ export default function Projects() {
               sample_ids: sampleIds,
               task_type: createTaskType,
               infer_mode: createTaskType === "ai_assisted" ? createInferMode : null,
+              aux_infer_modes: createTaskType === "ai_assisted" ? effectiveAuxModes : [],
               assigned_to: createAssignee ?? undefined,
             });
           } catch (e) {
@@ -1136,6 +1218,7 @@ export default function Projects() {
           sample_ids: [...createSelected],
           task_type: createTaskType,
           infer_mode: createTaskType === "ai_assisted" ? createInferMode : null,
+          aux_infer_modes: createTaskType === "ai_assisted" ? effectiveAuxModes : [],
           assigned_to: createAssignee ?? undefined,
         });
         message.success(
@@ -1384,6 +1467,7 @@ export default function Projects() {
     listLabels(projectId).then((fresh) => {
       if (fresh.length) setWorkspaceLabels(fresh);
     }).catch(() => { /* 拉不到就先用缓存那份，不影响标注 */ });
+    setWorkspaceSegId(null);
     setWorkspaceReadOnly(readOnly);
     if (pick) {
       // 点了行里某个类别标签：就看这一类，直接跳到它的第一段。
@@ -1643,6 +1727,9 @@ export default function Projects() {
             新建项目
           </Button>
         )}
+        <Button onClick={() => navigate("/blind-gold")}>
+          🎯 盲标黄金集
+        </Button>
         {PRIVACY_MASK && (maskOnly || (data ?? []).some((p) => p.privacy_mask || p.privacy_mask_at)) && (
           <Button type={maskOnly ? "primary" : "default"} ghost={maskOnly} onClick={toggleMaskOnly}>
             🔒 只看有遮罩的（{(data ?? []).filter((p) => p.privacy_mask || p.privacy_mask_at).length}）
@@ -2225,6 +2312,42 @@ export default function Projects() {
             const overlapTasks = all.filter((t) => overlapOf(t) > 0).length;
             const uncertainTasks = all.filter((t) => uncertainOf(t) > 0).length;
             const submittedTasks = all.filter((t) => t.status === "SUBMITTED").length;
+            const vhData = videoHealthOf(p.id);
+            const vhOf = (t: Task) => vhData?.by_sample?.[String(t.sample_id)];
+            const vhStatus = (t: Task) => {
+              const cams = vhOf(t);
+              if (!cams) return { checked: false, bad: false, allBlank: false, hasBlank: false, hasPartial: false, ok: false };
+              const vals = Object.values(cams);
+              const hasBlank = vals.some((c) => c.verdict === "blank");
+              const hasPartial = vals.some((c) => c.verdict === "partial");
+              const hasBroken = vals.some((c) => c.verdict === "broken");
+              const bad = hasBlank || hasPartial || hasBroken;
+              const allBlank = vals.length > 0 && vals.every((c) => c.verdict === "blank" || c.verdict === "broken");
+              const ok = vals.length > 0 && vals.every((c) => c.verdict === "ok");
+              return { checked: true, bad, allBlank, hasBlank, hasPartial, ok };
+            };
+            const vhCounts = (() => {
+              let bad = 0, allBlank = 0, blank = 0, partial = 0, ok = 0;
+              for (const t of all) {
+                const st = vhStatus(t);
+                if (st.bad) bad++;
+                if (st.allBlank) allBlank++;
+                if (st.hasBlank) blank++;
+                if (st.hasPartial) partial++;
+                if (st.ok) ok++;
+              }
+              return { bad, allBlank, blank, partial, ok };
+            })();
+            const matchVideoHealth = (t: Task) => {
+              if (!f.videoHealth) return true;
+              const st = vhStatus(t);
+              if (f.videoHealth === "bad") return st.bad;
+              if (f.videoHealth === "all_blank") return st.allBlank;
+              if (f.videoHealth === "blank") return st.hasBlank;
+              if (f.videoHealth === "partial") return st.hasPartial;
+              if (f.videoHealth === "ok") return st.ok;
+              return true;
+            };
             // 先应用除「场地/狗/设备」外的全部筛选，让场地/狗/IMU 栏的数字和显隐实时联动（为 0 的自动隐藏不占位）
             const rowsWithoutImu = all.filter(
               (t) =>
@@ -2238,6 +2361,7 @@ export default function Projects() {
                 (!f.aiModel || modelCountOf(t, f.aiModel) > 0) &&
                 (!inRange || (inRange[String(t.id)]?.n ?? 0) > 0) &&
                 (!f.unreviewedOnly || unreviewedOf(t) > 0) &&
+                matchVideoHealth(t) &&
                 (!minMs || focusDur(t).max >= minMs) &&
                 matchStatus(t) &&
                 matchLabels(t) &&
@@ -2306,12 +2430,13 @@ export default function Projects() {
               !!f.reviewer && `${userName(f.reviewer)} 通过的`,
               !!(f.reviewedFrom || f.reviewedTo) && `审核时间 ${f.reviewedFrom ?? "…"} ~ ${f.reviewedTo ?? "…"}`,
               f.unreviewedOnly && "片段还没审",
+              f.videoHealth && `视频：${({ bad: "黑屏/异常", all_blank: "全部无画面", blank: "整段黑屏", partial: "部分黑屏", ok: "仅正常画面" } as Record<string, string>)[f.videoHealth] ?? f.videoHealth}`,
               !!minMs && `片段 ≥${f.minSec} 秒`,
             ].filter((x): x is string => !!x);
             const clearFilters = () => setFilter(p.id, {
               status: "ALL", q: "", labels: [], aiPending: false, cand: false, candLabels: [], spot: false, fill: false, minConf: null, hours: [], imu: "ALL",
               noCsv: false, unassigned: false, segReturned: false, overlapOnly: false, uncertainOnly: false, unreviewedOnly: false, minSec: null, marked: false,
-              reviewer: null, reviewedFrom: null, reviewedTo: null,
+              reviewer: null, reviewedFrom: null, reviewedTo: null, videoHealth: null,
             });
             // 项目级各类别汇总：多少段、分布在多少个任务里、多少段还是 AI 待确认——点一下就按这个类别筛
             const projLabels = labelsOf(p.id);
@@ -2708,6 +2833,15 @@ export default function Projects() {
                       {chip(!!f.uncertainOnly, uncertainTasks, "#eb2f96", "有待定",
                         "有片段标了「待定」（没画面 / 看不清 / 要细切）的任务。选了类别就只算那几类",
                         () => setFilter(p.id, { uncertainOnly: !f.uncertainOnly }))}
+                      <Tooltip title="查看本项目所有被人工改过类别的片段（按修改时间倒序），手快点错类别可一键找回并恢复原类别">
+                        <Button
+                          size="small"
+                          onClick={() => openRelabelModal(p.id, focusNames.length === 1 ? focusNames[0] : null)}
+                          style={{ borderColor: "#13c2c2", color: "#13c2c2", background: "transparent" }}
+                        >
+                          改过类别
+                        </Button>
+                      </Tooltip>
                     </>
                   );
                 })()}
@@ -2761,6 +2895,23 @@ export default function Projects() {
                       只看未指派 {unassignedN}
                     </Checkbox>
                   </Tooltip>
+                )}
+                {(vhCounts.bad > 0 || !!f.videoHealth) && (
+                  <Select
+                    size="small"
+                    allowClear
+                    placeholder={`视频画面${vhCounts.bad ? ` (黑屏 ${vhCounts.bad})` : ""}`}
+                    style={{ width: 165 }}
+                    value={f.videoHealth ?? undefined}
+                    onChange={(v) => setFilter(p.id, { videoHealth: v ?? null })}
+                    options={[
+                      { value: "bad", label: `黑屏 / 异常 (${vhCounts.bad})` },
+                      { value: "all_blank", label: `全部无画面 (${vhCounts.allBlank})` },
+                      { value: "blank", label: `整段黑屏 (${vhCounts.blank})` },
+                      { value: "partial", label: `部分黑屏 (${vhCounts.partial})` },
+                      { value: "ok", label: `仅正常画面 (${vhCounts.ok})` },
+                    ]}
+                  />
                 )}
                 {isAdmin && (noCsvTasks.length > 0 || f.noCsv) && (
                   <>
@@ -2984,6 +3135,7 @@ export default function Projects() {
                             <span>{sampleName(id)}</span>
                           </Tooltip>
                           <ImuTag task={task} sampleCode={String(sampleCode(id) ?? "")} />
+                          <VideoHealthTag projectId={task.project_id} sampleId={id} />
                           {noCsv(task) && (
                             <Tooltip title="IMU CSV 文件是空的，打开工作台会报「CSV 没有数据行」，没法标注，建议删除">
                               <Tag color="red" style={{ marginRight: 0 }}>无CSV</Tag>
@@ -4642,7 +4794,7 @@ export default function Projects() {
                       render: (_, r: PrelabelRun) =>
                         r.mode || r.model_path ? (
                           <Space size={4}>
-                            {r.mode && <Tag>{modeLabelOf(r.mode)}</Tag>}
+                            {r.mode && <Tag>{withArchPrefix(archTagOfModelPath(r.model_path), modeLabelOf(r.mode))}</Tag>}
                             {r.model_path && (
                               <Tooltip title={r.model_path}>
                                 <span style={{ color: "#999", fontSize: 12 }}>
@@ -4704,28 +4856,28 @@ export default function Projects() {
               </div>
             </Form.Item>
           )}
-          {!editing && (
+          </div>
+          <div>
+          {/* 「每天各建一个」放在项目名正上方：以前在左下角，勾完样本直接去右边填参数，常忘了勾。
+              只有跨 ≥2 天才显示，勾了多天默认就是勾上的 */}
+          {!editing && createDateCount >= 2 && (
             <Form.Item style={{ marginBottom: 8 }}>
               <Checkbox
                 checked={perDate}
                 onChange={(e) => {
-                  setPerDate(e.target.checked);
-                  // 分开建的时候名字是每天各自的日期，这里的输入框用不上；
-                  // 但表单的必填校验还在，填个占位让它过
-                  if (e.target.checked) form.setFieldsValue({ name: "（按日期分别命名）" });
-                  else form.setFieldsValue({ name: autoName(createSelected) });
+                  setPerDateChoice(e.target.checked);
+                  applyPerDate(e.target.checked);
                 }}
               >
-                每天各建一个项目
+                <b>每天各建一个项目</b>（选了 {createDateCount} 天）
               </Checkbox>
-              <Typography.Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>
-                勾了之后，选中的样本按采集日期分组，一天一个项目、名字就是那天的日期；
-                标注模式、模型版本、指派、标签模板每个项目都一样
-              </Typography.Text>
+              <div style={{ fontSize: 12, color: "var(--ant-color-text-secondary, #999)", marginTop: 2 }}>
+                {perDate
+                  ? `会建 ${createDateCount} 个项目，名字分别是各自的日期；标注模式、模型、指派、标签模板每个项目都一样`
+                  : `不勾就把这 ${createDateCount} 天的样本建成一个项目`}
+              </div>
             </Form.Item>
           )}
-          </div>
-          <div>
           <Form.Item
             name="name"
             label="项目名"
@@ -4734,7 +4886,7 @@ export default function Projects() {
               editing
                 ? undefined
                 : perDate
-                  ? `会建 ${new Set((samples ?? []).filter((x) => createSelected.has(x.id)).map((x) => x.session_date ?? "未知日期")).size} 个项目，名字分别是各自的日期`
+                  ? undefined
                   : nameAuto
                     ? "默认用选中样本的日期；这天已经有项目了就自动加上模型名（同一份数据比不同模型），可以改"
                     : undefined
@@ -4758,9 +4910,6 @@ export default function Projects() {
                     { value: "from_scratch", label: "从零标注" },
                   ]}
                 />
-                {createTaskType === "ai_assisted" && (
-                  <Space size={6}><Select {...INFER_SELECT_PROPS} value={createInferMode} onChange={(v) => { setCreateInferMode(v); saveText(CREATE_MODE_KEY, v); if (nameAuto && !perDate) form.setFieldsValue({ name: autoName(createSelected, v) }); }} options={inferOptions} title={hintOf(createInferMode)} /><InferModeHelp /></Space>
-                )}
                 <Select
                   style={{ width: 200 }}
                   allowClear
@@ -4774,6 +4923,50 @@ export default function Projects() {
                   optionFilterProp="label"
                 />
               </Space>
+            </Form.Item>
+          )}
+          {!editing && createTaskType === "ai_assisted" && (
+            <Form.Item
+              label="预标注模型"
+              extra={
+                effectiveAuxModes.length
+                  ? `建好后按顺序跑：主模型 → ${effectiveAuxModes.map((_, i) => `辅补漏${i + 1}`).join(" → ")}。辅模型只补主模型漏掉的行为，不改主模型的片段`
+                  : "只跑主模型。要补漏就在下面加辅模型，按顺序在主模型之后跑"
+              }
+            >
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <Space size={6} style={{ width: "100%" }}>
+                  <Tag color="blue" style={{ marginRight: 0 }}>主模型</Tag>
+                  <Select
+                    {...INFER_SELECT_PROPS}
+                    style={{ width: 420, maxWidth: "100%" }}
+                    value={createInferMode}
+                    onChange={(v) => { setCreateInferMode(v); saveText(CREATE_MODE_KEY, v); if (nameAuto && !perDate) form.setFieldsValue({ name: autoName(createSelected, v) }); }}
+                    options={inferOptions}
+                    title={hintOf(createInferMode)}
+                  />
+                  <InferModeHelp />
+                </Space>
+                <Space size={6} style={{ width: "100%" }} align="start">
+                  <Tag color="purple" style={{ marginRight: 0 }}>辅补漏</Tag>
+                  <Select
+                    {...INFER_SELECT_PROPS}
+                    mode="multiple"
+                    allowClear
+                    style={{ width: 420, maxWidth: "100%" }}
+                    placeholder="可选，可多选；按选的先后顺序跑"
+                    value={createAuxModes}
+                    onChange={(v: string[]) => { setCreateAuxModes(v); saveText(CREATE_AUX_KEY, JSON.stringify(v)); }}
+                    options={inferOptions}
+                    optionFilterProp="label"
+                  />
+                </Space>
+                {createAuxModes.includes(createInferMode) && (
+                  <Typography.Text type="warning" style={{ fontSize: 12 }}>
+                    辅模型里有一个跟主模型一样，会跳过它
+                  </Typography.Text>
+                )}
+              </div>
             </Form.Item>
           )}
           <Form.Item name="description" label="说明">
@@ -5107,8 +5300,144 @@ export default function Projects() {
         ) : null}
       </Modal>
 
+      <Modal
+        open={relabelModalPid != null}
+        title="改过类别的片段记录（按修改时间倒序，手快点错可随时找回）"
+        width={920}
+        footer={null}
+        onCancel={() => setRelabelModalPid(null)}
+      >
+        {(() => {
+          const origNames = Array.from(new Set(relabelItems.map((x) => x.ai_label_name))).sort();
+          const shown = relabelOrigFilter
+            ? relabelItems.filter((x) => x.ai_label_name === relabelOrigFilter || x.ai_label_name.startsWith(relabelOrigFilter + "-"))
+            : relabelItems;
+          const fmtMs = (ms: number) => {
+            const s = Math.floor(ms / 1000);
+            const m = Math.floor(s / 60);
+            return `${String(m).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+          };
+          return (
+            <Space direction="vertical" style={{ width: "100%" }} size={10}>
+              <Space wrap size={8}>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  按原类别筛选：
+                </Typography.Text>
+                <Button size="small" type={!relabelOrigFilter ? "primary" : "default"} onClick={() => setRelabelOrigFilter(null)}>
+                  全部 ({relabelItems.length})
+                </Button>
+                {origNames.map((nm) => (
+                  <Button
+                    key={nm}
+                    size="small"
+                    type={relabelOrigFilter === nm ? "primary" : "default"}
+                    onClick={() => setRelabelOrigFilter(relabelOrigFilter === nm ? null : nm)}
+                  >
+                    原·{nm} ({relabelItems.filter((x) => x.ai_label_name === nm).length})
+                  </Button>
+                ))}
+              </Space>
+              <Table
+                size="small"
+                loading={relabelLoading}
+                rowKey="item_id"
+                dataSource={shown}
+                pagination={{ pageSize: 15, showSizeChanger: false, showTotal: (t) => `共 ${t} 条` }}
+                locale={{ emptyText: "本项目暂无改过类别的片段" }}
+                columns={[
+                  {
+                    title: "任务 / 样本",
+                    width: 240,
+                    render: (_: unknown, r: RelabeledSegmentItem) => (
+                      <div>
+                        <span style={{ fontWeight: 600 }}>#{r.task_id}</span>
+                        <div style={{ fontSize: 11, color: "#888" }}>{r.sample_code}</div>
+                      </div>
+                    ),
+                  },
+                  {
+                    title: "时间段",
+                    width: 110,
+                    render: (_: unknown, r: RelabeledSegmentItem) => (
+                      <span style={{ fontFamily: "monospace", fontSize: 12 }}>
+                        {fmtMs(r.start_ms)} - {fmtMs(r.end_ms)}
+                      </span>
+                    ),
+                  },
+                  {
+                    title: "类别变更",
+                    render: (_: unknown, r: RelabeledSegmentItem) => (
+                      <Space size={4} wrap>
+                        <Tag color="green" style={{ margin: 0 }}>{r.ai_label_name}</Tag>
+                        <span style={{ color: "#888" }}>→</span>
+                        <Tag color="gold" style={{ margin: 0 }}>{r.label_name}</Tag>
+                      </Space>
+                    ),
+                  },
+                  {
+                    title: "修改时间",
+                    width: 150,
+                    render: (_: unknown, r: RelabeledSegmentItem) => (
+                      <span style={{ fontSize: 12, color: "#999" }}>{r.touched_at || "-"}</span>
+                    ),
+                  },
+                  {
+                    title: "操作",
+                    width: 160,
+                    render: (_: unknown, r: RelabeledSegmentItem) => (
+                      <Space size={4}>
+                        <Button
+                          size="small"
+                          type="link"
+                          style={{ padding: "0 4px" }}
+                          onClick={async () => {
+                            const pid = relabelModalPid!;
+                            const cached = tasksOf(pid).find((t) => t.id === r.task_id);
+                            if (cached) {
+                              openWorkspace(cached, true, pid, { labels: [r.label_id] });
+                              setWorkspaceSegId(r.item_id);
+                              setRelabelModalPid(null);
+                            } else {
+                              message.warning(`未在当前加载列表找到任务 #${r.task_id}`);
+                            }
+                          }}
+                        >
+                          去看看
+                        </Button>
+                        <Popconfirm
+                          title={`把这条改回原类别「${r.ai_label_name}」？`}
+                          okText="改回"
+                          cancelText="取消"
+                          onConfirm={async () => {
+                            const pid = relabelModalPid!;
+                            setRevertingItemId(r.item_id);
+                            try {
+                              await revertRelabeledSegment(pid, r.item_id);
+                              message.success(`已将任务 #${r.task_id} 的片段改回「${r.ai_label_name}」`);
+                              setRelabelItems((prev) => prev.filter((x) => x.item_id !== r.item_id));
+                              refreshTasks([r.task_id]);
+                            } finally {
+                              setRevertingItemId(null);
+                            }
+                          }}
+                        >
+                          <Button size="small" type="link" danger loading={revertingItemId === r.item_id} style={{ padding: "0 4px" }}>
+                            一键改回
+                          </Button>
+                        </Popconfirm>
+                      </Space>
+                    ),
+                  },
+                ]}
+              />
+            </Space>
+          );
+        })()}
+      </Modal>
+
       <AnnotationWorkspace
         task={workspaceTask}
+        initialSegId={workspaceSegId}
         nav={(() => {
           if (!workspaceTask || !workspaceReadOnly) return undefined;
           const { prev, next } = neighborsOf(workspaceTask);

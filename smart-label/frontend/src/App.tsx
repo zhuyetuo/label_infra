@@ -18,6 +18,7 @@ import Skin from "@/pages/Skin";
 import Vision from "@/pages/Vision";
 import Collectors from "@/pages/Collectors";
 import AppDelivery from "@/pages/AppDelivery";
+import BlindGold from "@/pages/BlindGold";
 import OnesProject from "@/pages/OnesProject";
 import CamCheck from "@/pages/CamCheck";
 import Training from "@/pages/Training";
@@ -30,6 +31,7 @@ export default function App() {
       <Route path="/login" element={<Login />} />
       <Route element={<AppLayout />}>
         <Route path="/projects" element={<Projects />} />
+        <Route path="/blind-gold" element={<BlindGold />} />
         <Route path="/tasks" element={<Tasks />} />
         <Route path="/reviews" element={<Reviews />} />
         <Route path="/segment-review" element={<SegmentReviewEntry />} />

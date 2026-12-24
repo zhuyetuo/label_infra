@@ -3,6 +3,7 @@ from fastapi import APIRouter
 from app.api.v1 import (
     cam_map,
     app_delivery,
+    blind_gold,
     collector_hub,
     device_debug,
     system,
@@ -33,6 +34,7 @@ from app.api.v1 import (
     tooth,
     users,
     vision,
+    video_checks,
 )
 
 api_router = APIRouter(prefix="/api/v1")
@@ -44,6 +46,7 @@ api_router.include_router(collector_hub.open_router)
 api_router.include_router(collector_hub.router)
 api_router.include_router(app_delivery.open_router)
 api_router.include_router(app_delivery.router)
+api_router.include_router(blind_gold.router)
 api_router.include_router(ones.router)
 api_router.include_router(daily_stats.router)
 api_router.include_router(daily_stats.open_router)
@@ -55,6 +58,7 @@ api_router.include_router(llm_providers.router)
 api_router.include_router(samples.router)
 api_router.include_router(samples.scoped_router)
 api_router.include_router(cam_map.router)
+api_router.include_router(tasks.open_router)
 api_router.include_router(tasks.router)
 api_router.include_router(candidates.router)
 api_router.include_router(reviews.router)
@@ -81,3 +85,4 @@ api_router.include_router(material.stream_router)
 api_router.include_router(standards.router)
 api_router.include_router(standards.stream_router)
 api_router.include_router(vision.router)
+api_router.include_router(video_checks.router)
