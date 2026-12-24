@@ -508,6 +508,122 @@ async def get_slot_ai_hints(
     return ok(res)
 
 
+def _read_slot_imu_raw_window(
+    date_str: str, site: str, hour: int, imu_nums: list[int],
+    start_s: float, end_s: float, video_start_ts: float | None = None, max_points: int = 1200,
+) -> dict[str, Any]:
+    """读取局部窗口内的真实有符号 3轴/6轴 IMU 波形（含正负值），供剪辑式精调使用。"""
+    dpath = svc._day_dir_for(date_str, site)
+    if not dpath or not dpath.exists() or not imu_nums:
+        return {"has_data": False, "t": [], "ax": [], "ay": [], "az": [], "gx": [], "gy": [], "gz": []}
+
+    ws, we = _slot_window_ts(date_str, hour)
+    base_ts = video_start_ts if (video_start_ts is not None and abs(video_start_ts - ws) < 1800) else ws
+    imu_re = re.compile(r"imu(\d+)_raw\.csv$", re.I)
+    ts_re = re.compile(r"multicam_(\d{8})_(\d{6})(\d{3})_")
+    cands = []
+    for fp in sorted(dpath.glob("*_raw.csv")):
+        mi = imu_re.search(fp.name)
+        if not mi or int(mi.group(1)) not in imu_nums:
+            continue
+        mv = ts_re.search(fp.name)
+        if not mv:
+            continue
+        try:
+            dt = datetime.strptime(mv.group(1) + mv.group(2), "%Y%m%d%H%M%S").replace(tzinfo=_TZ_CN)
+            fs = dt.timestamp() + int(mv.group(3)) / 1000.0
+            overlap = max(0.0, min(we, fs + 3600.0) - max(ws, fs))
+            if overlap < 300:
+                continue
+        except Exception:
+            continue
+        try:
+            sz = fp.stat().st_size
+        except Exception:
+            sz = 0
+        if sz > 1000:
+            cands.append((overlap, sz, fp, int(mi.group(1))))
+    if not cands:
+        return {"has_data": False, "t": [], "ax": [], "ay": [], "az": [], "gx": [], "gy": [], "gz": []}
+    cands.sort(key=lambda x: (-x[0], -x[1]))
+    _, _, chosen_fp, chosen_num = cands[0]
+
+    pts = []
+    try:
+        with open(chosen_fp, "r", encoding="utf-8", errors="ignore") as f:
+            f.readline()
+            for line in f:
+                if len(line) < 25:
+                    continue
+                parts = line.split(",")
+                if len(parts) < 4:
+                    continue
+                tstr = parts[0].strip()
+                try:
+                    ms = float(tstr[19:]) if len(tstr) > 19 and tstr[19] == "." else 0.0
+                    ts = datetime(
+                        int(tstr[0:4]), int(tstr[5:7]), int(tstr[8:10]),
+                        int(tstr[11:13]), int(tstr[14:16]), int(tstr[17:19]), tzinfo=_TZ_CN
+                    ).timestamp() + ms
+                    rel = ts - base_ts
+                except Exception:
+                    continue
+                if rel < start_s:
+                    continue
+                if rel > end_s:
+                    break
+                try:
+                    ax, ay, az = float(parts[1]), float(parts[2]), float(parts[3])
+                    gx = float(parts[4]) if len(parts) >= 7 else None
+                    gy = float(parts[5]) if len(parts) >= 7 else None
+                    gz = float(parts[6]) if len(parts) >= 7 else None
+                except Exception:
+                    continue
+                pts.append((rel, ax, ay, az, gx, gy, gz))
+    except Exception:
+        return {"has_data": False, "t": [], "ax": [], "ay": [], "az": [], "gx": [], "gy": [], "gz": []}
+
+    if not pts:
+        return {"has_data": False, "chosen_imu": f"IMU{chosen_num}", "t": [], "ax": [], "ay": [], "az": [], "gx": [], "gy": [], "gz": []}
+    step = max(1, len(pts) // max(100, max_points))
+    pts = pts[::step]
+    has_g = any(p[4] is not None for p in pts)
+    return {
+        "has_data": True,
+        "has_gyro": has_g,
+        "chosen_imu": f"IMU{chosen_num}",
+        "t": [round(p[0], 3) for p in pts],
+        "ax": [round(p[1], 3) for p in pts],
+        "ay": [round(p[2], 3) for p in pts],
+        "az": [round(p[3], 3) for p in pts],
+        "gx": [round(p[4] or 0.0, 1) for p in pts] if has_g else [],
+        "gy": [round(p[5] or 0.0, 1) for p in pts] if has_g else [],
+        "gz": [round(p[6] or 0.0, 1) for p in pts] if has_g else [],
+    }
+
+
+@router.get("/slots/{slot_id}/imu-raw")
+async def get_slot_imu_raw(
+    slot_id: str,
+    start_s: float = Query(...),
+    end_s: float = Query(...),
+    video_start_ts: float | None = Query(default=None),
+    _user=Depends(get_current_user),
+):
+    slots = await asyncio.to_thread(_load_slots_sync)
+    slot = next((x for x in slots if x.get("id") == slot_id), None)
+    if not slot:
+        raise HTTPException(404, "未找到该盲标时段")
+    imu_nums = await asyncio.to_thread(_find_dog_imu_nums, slot["date"], slot["site"], slot["dog_name"], int(slot["hour"]))
+    s0 = max(0.0, float(start_s))
+    e0 = min(3600.0, max(s0 + 1.0, float(end_s)))
+    # Cap window to 600s for snappy loading
+    if e0 - s0 > 600.0:
+        e0 = s0 + 600.0
+    res = await asyncio.to_thread(_read_slot_imu_raw_window, slot["date"], slot["site"], int(slot["hour"]), imu_nums, s0, e0, video_start_ts)
+    return ok(res)
+
+
 class BlindSegmentIn(BaseModel):
     id: str
     start_s: float

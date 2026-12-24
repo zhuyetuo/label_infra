@@ -12,6 +12,17 @@ export interface BlindAiHint {
   models: string[];
 }
 
+export interface BlindRawWave {
+  t: number[];
+  ax: number[];
+  ay: number[];
+  az: number[];
+  gx?: number[];
+  gy?: number[];
+  gz?: number[];
+  has_gyro?: boolean;
+}
+
 const fmtSec = (s: number) => {
   const sec = Math.max(0, Math.floor(s));
   const m = Math.floor(sec / 60);
@@ -37,10 +48,14 @@ export default function BlindImuTimeline({
   onWheelZoom,
   activeRanges,
   aiHints,
+  rawWave,
+  rawMode,
   label,
 }: {
   activeRanges?: [number, number][];
   aiHints?: BlindAiHint[];
+  rawWave?: BlindRawWave | null;
+  rawMode?: "3ax" | "6ax" | "energy";
   energy: number[];
   duration: number;
   currentTime: number;
@@ -148,8 +163,70 @@ export default function BlindImuTimeline({
       }
     }
 
-    // Waveform rendering: smooth area+line curve when zoomed (<=300s), crisp heat bars when global
-    if (energy.length > 0) {
+    // 3) Signed raw 3-axis / 6-axis waveform (positive & negative around 0)
+    const useRaw = rawMode !== "energy" && rawWave && rawWave.t.length > 1;
+    if (useRaw && rawWave) {
+      const n = rawWave.t.length;
+      let maxAbs = 1.2;
+      for (let i = 0; i < n; i++) {
+        const a = Math.max(Math.abs(rawWave.ax[i]), Math.abs(rawWave.ay[i]), Math.abs(rawWave.az[i]));
+        if (a > maxAbs) maxAbs = a;
+      }
+      maxAbs = Math.min(16, Math.max(1.2, maxAbs * 1.12));
+      const yAcc = (v: number) => plotH / 2 - (v / maxAbs) * (plotH * 0.44);
+
+      // 0 centerline + symmetric ticks
+      ctx.strokeStyle = "rgba(255,255,255,0.22)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, plotH / 2);
+      ctx.lineTo(width, plotH / 2);
+      ctx.stroke();
+
+      ctx.fillStyle = "rgba(255,255,255,0.45)";
+      ctx.font = "10px monospace";
+      ctx.fillText(`+${maxAbs.toFixed(1)}g`, 4, 11);
+      ctx.fillText("0", 4, plotH / 2 - 3);
+      ctx.fillText(`-${maxAbs.toFixed(1)}g`, 4, plotH - 4);
+
+      const drawLine = (vals: number[], color: string, lw: number, yFn: (v: number) => number, dash?: number[]) => {
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = lw;
+        if (dash) ctx.setLineDash(dash);
+        ctx.beginPath();
+        let started = false;
+        for (let i = 0; i < n; i++) {
+          const tt = rawWave.t[i];
+          if (tt < winStart - 1 || tt > winEnd + 1) continue;
+          const x = xOf(tt);
+          const y = yFn(vals[i]);
+          if (!started) { ctx.moveTo(x, y); started = true; }
+          else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+        ctx.restore();
+      };
+
+      drawLine(rawWave.ax, "#ff7875", 1.35, yAcc);
+      drawLine(rawWave.ay, "#95de64", 1.35, yAcc);
+      drawLine(rawWave.az, "#69b1ff", 1.35, yAcc);
+
+      if (rawMode === "6ax" && rawWave.has_gyro && rawWave.gx && rawWave.gy && rawWave.gz) {
+        let gAbs = 120;
+        for (let i = 0; i < n; i++) {
+          const gm = Math.max(Math.abs(rawWave.gx[i]), Math.abs(rawWave.gy[i]), Math.abs(rawWave.gz[i]));
+          if (gm > gAbs) gAbs = gm;
+        }
+        gAbs = Math.min(2000, gAbs * 1.12);
+        const yGyr = (v: number) => plotH / 2 - (v / gAbs) * (plotH * 0.42);
+        drawLine(rawWave.gx, "rgba(255,169,64,0.85)", 1.0, yGyr, [4, 3]);
+        drawLine(rawWave.gy, "rgba(179,127,235,0.85)", 1.0, yGyr, [4, 3]);
+        drawLine(rawWave.gz, "rgba(54,207,201,0.85)", 1.0, yGyr, [4, 3]);
+        ctx.fillStyle = "rgba(255,169,64,0.75)";
+        ctx.fillText(`±${Math.round(gAbs)}°/s`, width - 58, 11);
+      }
+    } else if (energy.length > 0) {
       const i0 = Math.max(0, Math.floor(winStart));
       const i1 = Math.min(energy.length - 1, Math.ceil(winEnd));
       if (actualSpan <= 300) {
@@ -271,7 +348,7 @@ export default function BlindImuTimeline({
     }
 
 
-  }, [width, height, energy, scaleMax, winStart, winEnd, actualSpan, currentTime, segments, activeSegId, markStart, activeRanges, aiHints, label]);
+  }, [width, height, energy, scaleMax, winStart, winEnd, actualSpan, currentTime, segments, activeSegId, markStart, activeRanges, aiHints, rawWave, rawMode, label]);
 
   const timeFromClientX = (clientX: number) => {
     const rect = canvasRef.current!.getBoundingClientRect();

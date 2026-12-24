@@ -8,7 +8,7 @@ import {
 } from "@ant-design/icons";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import request from "@/utils/request";
-import BlindImuTimeline, { type BlindAiHint } from "@/components/BlindImuTimeline";
+import BlindImuTimeline, { type BlindAiHint, type BlindRawWave } from "@/components/BlindImuTimeline";
 
 const { Text } = Typography;
 
@@ -102,6 +102,8 @@ export default function BlindGold() {
   const [activeVidIdx, setActiveVidIdx] = useState(0);
   const [vidLoading, setVidLoading] = useState(false);
   const [imuEnv, setImuEnv] = useState<ImuEnvelope | null>(null);
+  const [rawMode, setRawMode] = useState<"3ax" | "6ax" | "energy">("3ax");
+  const [rawWave, setRawWave] = useState<BlindRawWave | null>(null);
   const [showActive, setShowActive] = useState<boolean>(true);
   const [showAiHints, setShowAiHints] = useState<boolean>(false);
   const [aiHints, setAiHints] = useState<BlindAiHint[]>([]);
@@ -112,7 +114,7 @@ export default function BlindGold() {
   const [activeSegId, setActiveSegId] = useState<string | null>(null);
   const [markStart, setMarkStart] = useState<number | null>(null);
   const [speed, setSpeed] = useState<number>(4);
-  const [zoomSpan, setZoomSpan] = useState<number>(120);
+  const [zoomSpan, setZoomSpan] = useState<number>(60);
   const [duration, setDuration] = useState<number>(3600);
   const [curTime, setCurTime] = useState<number>(0);
   const [saving, setSaving] = useState(false);
@@ -353,6 +355,25 @@ export default function BlindGold() {
     seekTo(target);
     void saveSegments(next, openSlot?.completed || false);
   };
+
+  // 拉取局部精调窗口的真实有符号 3轴/6轴 波形（防抖 180ms）
+  const rawBucket = Math.floor(curTime / Math.max(5, zoomSpan / 4));
+  useEffect(() => {
+    if (!openSlot || rawMode === "energy") return;
+    let dead = false;
+    const ws = Math.max(0, Math.min(Math.max(0, duration - zoomSpan), curTime - zoomSpan / 2));
+    const we = Math.min(duration, ws + zoomSpan);
+    const vst = videos[activeVidIdx]?.start_ts;
+    const timer = window.setTimeout(async () => {
+      try {
+        const qs = `start_s=${Math.max(0, ws - 2).toFixed(1)}&end_s=${(we + 2).toFixed(1)}${vst ? `&video_start_ts=${vst}` : ""}`;
+        const r = await request.get<never, BlindRawWave & { has_data: boolean }>(`/blind-gold/slots/${encodeURIComponent(openSlot.id)}/imu-raw?${qs}`);
+        if (!dead && r.has_data) setRawWave(r);
+      } catch { /* ignore */ }
+    }, 180);
+    return () => { dead = true; window.clearTimeout(timer); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openSlot?.id, rawBucket, zoomSpan, rawMode, activeVidIdx, videos.length]);
 
   useEffect(() => {
     if (!openSlot) return;
@@ -724,7 +745,13 @@ export default function BlindGold() {
           />
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
             <Space size={6}>
-              <Text type="secondary" style={{ fontSize: 12 }}>局部精调视野：</Text>
+              <Segmented size="small" value={rawMode} onChange={(v) => setRawMode(v as "3ax" | "6ax" | "energy")}
+                options={[
+                  { value: "3ax", label: "3轴波形" },
+                  { value: "6ax", label: "6轴波形", disabled: rawWave != null && !rawWave.has_gyro },
+                  { value: "energy", label: "能量包络" },
+                ]} />
+              <Text type="secondary" style={{ fontSize: 12, marginLeft: 4 }}>视野：</Text>
               <Button size="small" onClick={() => setZoomSpan((z) => Math.max(10, Math.round(z / 1.6)))}>放大 +</Button>
               <Button size="small" onClick={() => setZoomSpan((z) => Math.min(600, Math.round(z * 1.6)))}>缩小 -</Button>
               <Segmented size="small" value={[10, 30, 60, 120, 300].includes(zoomSpan) ? zoomSpan : 0} onChange={(v) => Number(v) > 0 && setZoomSpan(Number(v))}
@@ -768,13 +795,15 @@ export default function BlindGold() {
             markStart={markStart}
             winStart={Math.max(0, Math.min(Math.max(0, duration - zoomSpan), curTime - zoomSpan / 2))}
             winSpan={zoomSpan}
-            height={148}
+            height={162}
+            rawWave={rawWave}
+            rawMode={rawMode}
             onSeek={seekTo}
             onSelectSeg={setActiveSegId}
             onTrimSeg={trimSeg}
             onCommitTrim={() => void saveSegments(draftSegsRef.current, openSlot?.completed || false)}
             onWheelZoom={(dy) => setZoomSpan((z) => Math.max(10, Math.min(600, Math.round(dy < 0 ? z * 0.72 : z * 1.38))))}
-            label={`局部精调（视野 ${zoomSpan}s：${fmtSec(Math.max(0, Math.min(Math.max(0, duration - zoomSpan), curTime - zoomSpan / 2)))} – ${fmtSec(Math.min(duration, Math.max(0, Math.min(Math.max(0, duration - zoomSpan), curTime - zoomSpan / 2)) + zoomSpan))}）· 滚轮放大/缩小 · 拖边缘精调`}
+            label={`局部精调（视野 ${zoomSpan}s：${fmtSec(Math.max(0, Math.min(Math.max(0, duration - zoomSpan), curTime - zoomSpan / 2)))} – ${fmtSec(Math.min(duration, Math.max(0, Math.min(Math.max(0, duration - zoomSpan), curTime - zoomSpan / 2)) + zoomSpan))}）· ${rawMode === "energy" ? "能量包络" : rawMode === "6ax" ? "实线 AX/AY/AZ(g) · 虚线 GX/GY/GZ(°/s)" : "有符号 3 轴：红 X · 绿 Y · 蓝 Z（上下正负对称）"} · 滚轮缩放`}
           />
         </div>
 
