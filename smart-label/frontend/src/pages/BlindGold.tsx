@@ -6,7 +6,7 @@ import {
   ArrowLeftOutlined, BarChartOutlined, CheckCircleOutlined, DeleteOutlined,
   LeftOutlined, PlayCircleOutlined, ReloadOutlined, RightOutlined,
 } from "@ant-design/icons";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import request from "@/utils/request";
 import BlindImuTimeline, { type BlindAiHint } from "@/components/BlindImuTimeline";
 
@@ -86,12 +86,14 @@ const WEEKDAYS = ["周一", "周二", "周三", "周四", "周五", "周六", "�
 export default function BlindGold() {
   const { token } = theme.useToken();
   const nav = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const autoOpenedRef = useRef<string | null>(null);
 
   const [slots, setSlots] = useState<BlindSlot[]>([]);
   const [summary, setSummary] = useState({ total: 0, completed: 0, pending: 0, segments_total: 0 });
   const [loading, setLoading] = useState(false);
-  const [month, setMonth] = useState("2026-12");
-  const [selectedDate, setSelectedDate] = useState<string>("");
+  const [month, setMonth] = useState(() => searchParams.get("month") || "2026-12");
+  const [selectedDate, setSelectedDate] = useState<string>(() => searchParams.get("date") || "");
   const [sampling, setSampling] = useState(false);
 
   // 盲标播放器弹窗
@@ -209,8 +211,12 @@ export default function BlindGold() {
     }
   };
 
-  const openBlindModal = async (slot: BlindSlot) => {
+  const openBlindModal = useCallback(async (slot: BlindSlot, preferredCamLabel?: string) => {
     setOpenSlot(slot);
+    const next = new URLSearchParams(searchParams);
+    next.set("slot", slot.id);
+    if (preferredCamLabel) next.set("cam", preferredCamLabel);
+    setSearchParams(next, { replace: true });
     setDraftSegs(slot.segments || []);
     setMarkStart(null);
     setVideos([]);
@@ -229,13 +235,40 @@ export default function BlindGold() {
       setActiveSegId(r.slot.segments?.[0]?.id || null);
       const vs = r.videos || [];
       setVideos(vs);
-      void loadSlotImu(r.slot.id, vs[0]?.start_ts);
+      const wantCam = preferredCamLabel || searchParams.get("cam") || "";
+      const wantIdx = wantCam ? vs.findIndex((x) => (x.label || x.real_cam) === wantCam || x.real_cam === wantCam) : -1;
+      const initIdx = wantIdx >= 0 ? wantIdx : 0;
+      setActiveVidIdx(initIdx);
+      void loadSlotImu(r.slot.id, vs[initIdx]?.start_ts);
     } catch {
       message.error("加载录像失败");
     } finally {
       setVidLoading(false);
     }
-  };
+  }, [searchParams, setSearchParams, loadSlotImu]);
+
+  // 刷新或打开分享链接时自动恢复 ?slot=xxx
+  useEffect(() => {
+    const sid = searchParams.get("slot");
+    if (!sid || !slots.length || openSlot?.id === sid || autoOpenedRef.current === sid) return;
+    const hit = slots.find((x) => x.id === sid);
+    if (hit) {
+      autoOpenedRef.current = sid;
+      void openBlindModal(hit, searchParams.get("cam") || undefined);
+    }
+  }, [slots, searchParams, openSlot, openBlindModal]);
+
+  // 同步 month / date 到 URL
+  useEffect(() => {
+    const next = new URLSearchParams(searchParams);
+    if (month && month !== "2026-12") next.set("month", month);
+    else next.delete("month");
+    if (selectedDate) next.set("date", selectedDate);
+    else next.delete("date");
+    if (next.toString() !== searchParams.toString()) {
+      setSearchParams(next, { replace: true });
+    }
+  }, [month, selectedDate, searchParams, setSearchParams]);
 
   const saveSegments = useCallback(async (segs: BlindSegment[], completed: boolean, closeAfter = false) => {
     if (!openSlot) return;
@@ -558,7 +591,14 @@ export default function BlindGold() {
       {/* 零 AI 干扰盲标播放器 */}
       <Modal
         open={!!openSlot}
-        onCancel={() => { setOpenSlot(null); setMarkStart(null); }}
+        onCancel={() => {
+          setOpenSlot(null);
+          setMarkStart(null);
+          const next = new URLSearchParams(searchParams);
+          next.delete("slot");
+          next.delete("cam");
+          setSearchParams(next, { replace: true });
+        }}
         width="100vw"
         style={{ top: 0, maxWidth: "100vw", paddingBottom: 0, margin: 0 }}
         styles={{ body: { height: "calc(100vh - 54px)", display: "flex", flexDirection: "column", padding: "10px 16px", overflow: "auto" } }}
@@ -590,7 +630,12 @@ export default function BlindGold() {
                   onChange={(v) => {
                     const idx = Number(v);
                     setActiveVidIdx(idx);
-                    if (openSlot && videos[idx]) void loadSlotImu(openSlot.id, videos[idx].start_ts);
+                    if (openSlot && videos[idx]) {
+                      void loadSlotImu(openSlot.id, videos[idx].start_ts);
+                      const next = new URLSearchParams(searchParams);
+                      next.set("cam", videos[idx].label || videos[idx].real_cam);
+                      setSearchParams(next, { replace: true });
+                    }
                   }}
                   options={videos.map((v, i) => ({ value: i, label: v.label || `${v.real_cam}${v.is_preferred ? "★" : ""}` }))} />
               </>
