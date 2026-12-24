@@ -8,7 +8,7 @@ import {
 } from "@ant-design/icons";
 import { useNavigate } from "react-router-dom";
 import request from "@/utils/request";
-import BlindImuTimeline from "@/components/BlindImuTimeline";
+import BlindImuTimeline, { type BlindAiHint } from "@/components/BlindImuTimeline";
 
 const { Text } = Typography;
 
@@ -49,6 +49,8 @@ interface ImuEnvelope {
   chosen_imu?: string;
   filename?: string | null;
   energy: number[];
+  active_ranges?: [number, number][];
+  active_total_s?: number;
 }
 
 interface EvalRow {
@@ -98,6 +100,10 @@ export default function BlindGold() {
   const [activeVidIdx, setActiveVidIdx] = useState(0);
   const [vidLoading, setVidLoading] = useState(false);
   const [imuEnv, setImuEnv] = useState<ImuEnvelope | null>(null);
+  const [showActive, setShowActive] = useState<boolean>(true);
+  const [showAiHints, setShowAiHints] = useState<boolean>(false);
+  const [aiHints, setAiHints] = useState<BlindAiHint[]>([]);
+  const [aiHintsLoading, setAiHintsLoading] = useState<boolean>(false);
   const [draftSegs, setDraftSegs] = useState<BlindSegment[]>([]);
   const draftSegsRef = useRef<BlindSegment[]>([]);
   useEffect(() => { draftSegsRef.current = draftSegs; }, [draftSegs]);
@@ -109,6 +115,19 @@ export default function BlindGold() {
   const [curTime, setCurTime] = useState<number>(0);
   const [saving, setSaving] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  const loadSlotAiHints = useCallback(async (slotId: string, vidStartTs?: number) => {
+    setAiHintsLoading(true);
+    try {
+      const qs = vidStartTs ? `?video_start_ts=${vidStartTs}` : "";
+      const r = await request.get<never, { hints: BlindAiHint[]; total: number }>(`/blind-gold/slots/${encodeURIComponent(slotId)}/ai-hints${qs}`);
+      setAiHints(r.hints || []);
+    } catch {
+      setAiHints([]);
+    } finally {
+      setAiHintsLoading(false);
+    }
+  }, []);
 
   const loadSlotImu = useCallback(async (slotId: string, vidStartTs?: number) => {
     try {
@@ -196,6 +215,8 @@ export default function BlindGold() {
     setMarkStart(null);
     setVideos([]);
     setImuEnv(null);
+    setShowAiHints(false);
+    setAiHints([]);
     setActiveSegId(slot.segments?.[0]?.id || null);
     setActiveVidIdx(0);
     setCurTime(0);
@@ -575,7 +596,31 @@ export default function BlindGold() {
               </>
             )}
           </Space>
-          <Space size={8}>
+          <Space size={6} wrap>
+            <Button
+              size="small"
+              type={showActive ? "primary" : "default"}
+              ghost={showActive}
+              onClick={() => setShowActive((x) => !x)}
+            >
+              物理活跃区{imuEnv?.active_total_s ? ` (${Math.round(imuEnv.active_total_s / 60)}m/60m)` : ""}
+            </Button>
+            <Tooltip title="默认关闭以保持盲标客观；建议先扫完物理活跃区后再打开，核对 AI 提示 vs 人工标记差异">
+              <Button
+                size="small"
+                loading={aiHintsLoading}
+                style={showAiHints ? { borderColor: "#b37feb", color: "#d3adf7" } : undefined}
+                onClick={() => {
+                  const next = !showAiHints;
+                  setShowAiHints(next);
+                  if (next && openSlot && aiHints.length === 0) {
+                    void loadSlotAiHints(openSlot.id, videos[activeVidIdx]?.start_ts);
+                  }
+                }}
+              >
+                {showAiHints ? `👁 隐藏 AI 提示 (${aiHints.length})` : "👁 叠加 AI 辅助提示"}
+              </Button>
+            </Tooltip>
             <Tooltip title="快捷键 S：记录当前播放时间为抓挠开始">
               <Button size="small" type={markStart != null ? "primary" : "default"} onClick={handleMarkStart}>
                 {markStart != null ? `开始点：${fmtSec(markStart)}（可重打 S）` : "S · 标记开始"}
@@ -616,6 +661,8 @@ export default function BlindGold() {
         <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 6 }}>
           <BlindImuTimeline
             energy={imuEnv?.energy || []}
+            activeRanges={showActive ? imuEnv?.active_ranges : undefined}
+            aiHints={showAiHints ? aiHints : undefined}
             duration={duration}
             currentTime={curTime}
             segments={draftSegs}
@@ -667,6 +714,8 @@ export default function BlindGold() {
           </div>
           <BlindImuTimeline
             energy={imuEnv?.energy || []}
+            activeRanges={showActive ? imuEnv?.active_ranges : undefined}
+            aiHints={showAiHints ? aiHints : undefined}
             duration={duration}
             currentTime={curTime}
             segments={draftSegs}

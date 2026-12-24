@@ -278,6 +278,34 @@ def _read_slot_imu_envelope(date_str: str, site: str, hour: int, imu_nums: list[
         else:
             energy.append(0.0)
             gyro_e.append(0.0)
+    # 纯物理活跃候选区：相对本犬静息基线（p25）动态判定，跳过纯死静/深睡，兼容小狗/大狗/轻挠
+    nz_sorted = sorted(v for v in energy if v > 0)
+    quiet_ref = nz_sorted[int(len(nz_sorted) * 0.25)] if nz_sorted else 0.1
+    thr = max(0.35, min(2.2, quiet_ref * 3.0))
+    active_ranges: list[list[int]] = []
+    if has_cnt > 0:
+        in_seg = False
+        seg_s = 0
+        for i, v in enumerate(energy):
+            is_act = (v >= thr) or (gyro_e[i] >= 35.0)
+            if is_act and not in_seg:
+                in_seg = True
+                seg_s = max(0, i - 2)
+            elif not is_act and in_seg:
+                in_seg = False
+                seg_e = min(n_sec, i + 2)
+                if active_ranges and seg_s <= active_ranges[-1][1] + 5:
+                    active_ranges[-1][1] = max(active_ranges[-1][1], seg_e)
+                else:
+                    active_ranges.append([seg_s, seg_e])
+        if in_seg:
+            seg_e = n_sec
+            if active_ranges and seg_s <= active_ranges[-1][1] + 5:
+                active_ranges[-1][1] = max(active_ranges[-1][1], seg_e)
+            else:
+                active_ranges.append([seg_s, seg_e])
+    active_total_s = sum(e - st for st, e in active_ranges)
+
     return {
         "has_data": has_cnt > 0,
         "imu_nums": imu_nums,
@@ -287,6 +315,9 @@ def _read_slot_imu_envelope(date_str: str, site: str, hour: int, imu_nums: list[
         "sample_count": has_cnt,
         "energy": energy,
         "gyro_energy": gyro_e,
+        "active_ranges": active_ranges,
+        "active_total_s": active_total_s,
+        "quiet_thr": round(thr, 3),
     }
 
 
@@ -413,6 +444,68 @@ async def get_slot_imu(
         _read_slot_imu_envelope, slot["date"], slot["site"], int(slot["hour"]), imu_nums, video_start_ts
     )
     return ok(env)
+
+
+def _load_slot_ai_hints(date_str: str, site: str, dog_name: str, hour: int, video_start_ts: float | None) -> dict[str, Any]:
+    """仅在用户手动开启「叠加 AI 辅助提示」时调用：返回多模型并集抓挠提示区间。"""
+    ws, we = _slot_window_ts(date_str, hour)
+    base_ts = video_start_ts if (video_start_ts is not None and abs(video_start_ts - ws) < 1800) else ws
+    hint_models = [
+        ("srv:edge_m2m_16s_3ax_ssl_best@viterbi_strict", "SSL-d48"),
+        ("srv:srv_m2m_16s_6ax_ens@viterbi_strict", "6ax集成"),
+        ("srv:edge_m2m_16s_3ax_mlgate_d48@viterbi_strict", "mlgate-d48"),
+        ("v11_micro_kd61_b045", "v11正式"),
+    ]
+    raw_hits: list[dict[str, Any]] = []
+    for mkey, mlabel in hint_models:
+        files = sorted(_CACHE_DIR.glob(f"{date_str}_{site}_{mkey}_bridge_short*.json"))
+        if not files:
+            continue
+        try:
+            d = json.loads(files[-1].read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        dog = next((x for x in (d.get("dogs") or []) if x.get("dog_name") == dog_name), None)
+        if not dog:
+            continue
+        for e in (dog.get("events") or []):
+            if e.get("class_id") != 3:
+                continue
+            ps = float(e.get("start_ts") or 0)
+            pe = ps + float(e.get("duration_s") or 0)
+            if pe < base_ts or ps > base_ts + 3600.0:
+                continue
+            raw_hits.append({
+                "start_s": round(max(0.0, ps - base_ts), 2),
+                "end_s": round(min(3600.0, pe - base_ts), 2),
+                "model": mlabel,
+            })
+    raw_hits.sort(key=lambda x: x["start_s"])
+    merged: list[dict[str, Any]] = []
+    for h in raw_hits:
+        if merged and h["start_s"] <= merged[-1]["end_s"] + 2.0:
+            merged[-1]["end_s"] = round(max(merged[-1]["end_s"], h["end_s"]), 2)
+            if h["model"] not in merged[-1]["models"]:
+                merged[-1]["models"].append(h["model"])
+        else:
+            merged.append({"start_s": h["start_s"], "end_s": h["end_s"], "models": [h["model"]]})
+    return {"hints": merged, "total": len(merged)}
+
+
+@router.get("/slots/{slot_id}/ai-hints")
+async def get_slot_ai_hints(
+    slot_id: str,
+    video_start_ts: float | None = Query(default=None),
+    _user=Depends(get_current_user),
+):
+    slots = await asyncio.to_thread(_load_slots_sync)
+    slot = next((x for x in slots if x.get("id") == slot_id), None)
+    if not slot:
+        raise HTTPException(404, "未找到该盲标时段")
+    res = await asyncio.to_thread(
+        _load_slot_ai_hints, slot["date"], slot["site"], slot["dog_name"], int(slot["hour"]), video_start_ts
+    )
+    return ok(res)
 
 
 class BlindSegmentIn(BaseModel):

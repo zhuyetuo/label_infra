@@ -6,6 +6,12 @@ export interface BlindTimelineSeg {
   end_s: number;
 }
 
+export interface BlindAiHint {
+  start_s: number;
+  end_s: number;
+  models: string[];
+}
+
 const fmtSec = (s: number) => {
   const sec = Math.max(0, Math.floor(s));
   const m = Math.floor(sec / 60);
@@ -29,8 +35,12 @@ export default function BlindImuTimeline({
   onTrimSeg,
   onCommitTrim,
   onWheelZoom,
+  activeRanges,
+  aiHints,
   label,
 }: {
+  activeRanges?: [number, number][];
+  aiHints?: BlindAiHint[];
   energy: number[];
   duration: number;
   currentTime: number;
@@ -111,6 +121,31 @@ export default function BlindImuTimeline({
       ctx.lineTo(x, plotH);
       ctx.stroke();
       ctx.fillText(fmtSec(t), Math.min(width - 38, Math.max(2, x + 3)), height - 4);
+    }
+
+    // 1) Pure physical active-region shading (skip dead-still sleep, zero AI bias)
+    if (activeRanges && activeRanges.length > 0) {
+      ctx.fillStyle = "rgba(64, 169, 255, 0.085)";
+      for (const [rs, re] of activeRanges) {
+        if (re < winStart || rs > winEnd) continue;
+        const sx = Math.max(0, xOf(rs));
+        const ex = Math.min(width, xOf(re));
+        ctx.fillRect(sx, 0, Math.max(1, ex - sx), plotH);
+      }
+    }
+
+    // 2) Optional AI scratch hints overlay (purple translucent bands, ONLY when toggled ON)
+    if (aiHints && aiHints.length > 0) {
+      for (const h of aiHints) {
+        if (h.end_s < winStart || h.start_s > winEnd) continue;
+        const sx = Math.max(0, xOf(h.start_s));
+        const ex = Math.min(width, xOf(h.end_s));
+        const sw = Math.max(3, ex - sx);
+        ctx.fillStyle = "rgba(179, 127, 235, 0.28)";
+        ctx.fillRect(sx, 0, sw, plotH);
+        ctx.fillStyle = "#b37feb";
+        ctx.fillRect(sx, 0, sw, 4);
+      }
     }
 
     // Waveform rendering: smooth area+line curve when zoomed (<=300s), crisp heat bars when global
@@ -240,7 +275,7 @@ export default function BlindImuTimeline({
     ctx.fillStyle = "rgba(255,255,255,0.86)";
     ctx.font = "11px sans-serif";
     ctx.fillText(label, 12, 18);
-  }, [width, height, energy, scaleMax, winStart, winEnd, actualSpan, currentTime, segments, activeSegId, markStart, label]);
+  }, [width, height, energy, scaleMax, winStart, winEnd, actualSpan, currentTime, segments, activeSegId, markStart, activeRanges, aiHints, label]);
 
   const timeFromClientX = (clientX: number) => {
     const rect = canvasRef.current!.getBoundingClientRect();
