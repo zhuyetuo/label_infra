@@ -69,7 +69,7 @@ export default function BlindImuTimeline({
   onSelectSeg: (id: string) => void;
   onTrimSeg: (id: string, edge: "start" | "end", newT: number) => void;
   onCommitTrim: () => void;
-  onWheelZoom?: (deltaY: number) => void;
+  onWheelZoom?: (deltaY: number, deltaX: number, ctrlKey: boolean) => void;
   label: string;
 }) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -412,7 +412,7 @@ export default function BlindImuTimeline({
       onWheel={(e) => {
         if (!onWheelZoom) return;
         e.preventDefault();
-        onWheelZoom(e.deltaY);
+        onWheelZoom(e.deltaY, e.deltaX, e.ctrlKey || e.metaKey);
       }}
     >
       {label && (

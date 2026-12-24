@@ -115,6 +115,7 @@ export default function BlindGold() {
   const [markStart, setMarkStart] = useState<number | null>(null);
   const [speed, setSpeed] = useState<number>(4);
   const [zoomSpan, setZoomSpan] = useState<number>(60);
+  const [zoomStart, setZoomStart] = useState<number>(0);
   const [duration, setDuration] = useState<number>(3600);
   const [curTime, setCurTime] = useState<number>(0);
   const [saving, setSaving] = useState(false);
@@ -143,11 +144,14 @@ export default function BlindGold() {
     }
   }, []);
 
-  const seekTo = useCallback((t: number) => {
+  const seekTo = useCallback((t: number, recenter = false) => {
     const clamped = Math.min(duration, Math.max(0, t));
     setCurTime(clamped);
     if (videoRef.current) videoRef.current.currentTime = clamped;
-  }, [duration]);
+    if (recenter) {
+      setZoomStart(Math.max(0, Math.min(Math.max(0, duration - zoomSpan), clamped - zoomSpan / 2)));
+    }
+  }, [duration, zoomSpan]);
 
   // 真 P/R 评测弹窗
   const [evalOpen, setEvalOpen] = useState(false);
@@ -357,11 +361,11 @@ export default function BlindGold() {
   };
 
   // 拉取局部精调窗口的真实有符号 3轴/6轴 波形（防抖 180ms）
-  const rawBucket = Math.floor(curTime / Math.max(5, zoomSpan / 4));
+  const rawBucket = Math.floor(zoomStart / Math.max(4, zoomSpan / 5));
   useEffect(() => {
     if (!openSlot || rawMode === "energy") return;
     let dead = false;
-    const ws = Math.max(0, Math.min(Math.max(0, duration - zoomSpan), curTime - zoomSpan / 2));
+    const ws = Math.max(0, Math.min(Math.max(0, duration - zoomSpan), zoomStart));
     const we = Math.min(duration, ws + zoomSpan);
     const vst = videos[activeVidIdx]?.start_ts;
     const timer = window.setTimeout(async () => {
@@ -740,7 +744,7 @@ export default function BlindGold() {
             winStart={0}
             winSpan={duration}
             height={52}
-            onSeek={seekTo}
+            onSeek={(t) => seekTo(t, true)}
             onSelectSeg={setActiveSegId}
             onTrimSeg={trimSeg}
             onCommitTrim={() => void saveSegments(draftSegsRef.current, openSlot?.completed || false)}
@@ -755,9 +759,9 @@ export default function BlindGold() {
                   { value: "energy", label: "能量包络" },
                 ]} />
               <Text type="secondary" style={{ fontSize: 12, marginLeft: 4 }}>视野：</Text>
-              <Button size="small" onClick={() => setZoomSpan((z) => Math.max(10, Math.round(z / 1.6)))}>放大 +</Button>
-              <Button size="small" onClick={() => setZoomSpan((z) => Math.min(600, Math.round(z * 1.6)))}>缩小 -</Button>
-              <Segmented size="small" value={[10, 30, 60, 120, 300].includes(zoomSpan) ? zoomSpan : 0} onChange={(v) => Number(v) > 0 && setZoomSpan(Number(v))}
+              <Button size="small" onClick={() => setZoomSpan((z) => { const nz = Math.max(10, Math.round(z / 1.4)); setZoomStart((st) => Math.max(0, Math.min(Math.max(0, duration - nz), st + (z - nz) / 2))); return nz; })}>放大 +</Button>
+              <Button size="small" onClick={() => setZoomSpan((z) => { const nz = Math.min(600, Math.round(z * 1.4)); setZoomStart((st) => Math.max(0, Math.min(Math.max(0, duration - nz), st + (z - nz) / 2))); return nz; })}>缩小 -</Button>
+              <Segmented size="small" value={[10, 30, 60, 120, 300].includes(zoomSpan) ? zoomSpan : 0} onChange={(v) => { const nz = Number(v); if (nz > 0) { setZoomStart((st) => Math.max(0, Math.min(Math.max(0, duration - nz), st + (zoomSpan - nz) / 2))); setZoomSpan(nz); } }}
                 options={[
                   { value: 10, label: "10秒" },
                   { value: 30, label: "30秒" },
@@ -796,7 +800,7 @@ export default function BlindGold() {
             segments={draftSegs}
             activeSegId={activeSegId}
             markStart={markStart}
-            winStart={Math.max(0, Math.min(Math.max(0, duration - zoomSpan), curTime - zoomSpan / 2))}
+            winStart={Math.max(0, Math.min(Math.max(0, duration - zoomSpan), zoomStart))}
             winSpan={zoomSpan}
             height={132}
             rawWave={rawWave}
@@ -805,7 +809,19 @@ export default function BlindGold() {
             onSelectSeg={setActiveSegId}
             onTrimSeg={trimSeg}
             onCommitTrim={() => void saveSegments(draftSegsRef.current, openSlot?.completed || false)}
-            onWheelZoom={(dy) => setZoomSpan((z) => Math.max(10, Math.min(600, Math.round(dy < 0 ? z * 0.72 : z * 1.38))))}
+            onWheelZoom={(dy, dx, ctrlKey) => {
+              if (ctrlKey) {
+                setZoomSpan((z) => {
+                  const nz = Math.max(10, Math.min(600, Math.round(dy < 0 ? z * 0.8 : z * 1.25)));
+                  setZoomStart((st) => Math.max(0, Math.min(Math.max(0, duration - nz), st + (z - nz) / 2)));
+                  return nz;
+                });
+              } else {
+                const rawD = Math.abs(dx) > Math.abs(dy) ? dx : dy;
+                const step = Math.max(1, zoomSpan * 0.08) * (rawD > 0 ? 1 : -1);
+                setZoomStart((st) => Math.max(0, Math.min(Math.max(0, duration - zoomSpan), st + step)));
+              }
+            }}
             label=""
           />
         </div>
