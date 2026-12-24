@@ -635,6 +635,14 @@ export default function AppDelivery() {
   };
   const camCalRefs = useRef<Record<number, HTMLVideoElement | null>>({});
   const camCalWaveRef = useRef<HTMLVideoElement | null>(null);
+  const [camCalSpeed, setCamCalSpeed] = useState<number>(1);
+  const applyCamCalSpeed = (spd: number) => {
+    setCamCalSpeed(spd);
+    for (const c of camCal.groupCams) {
+      const el = camCalRefs.current[c];
+      if (el) el.playbackRate = spd;
+    }
+  };
   const CAGE_LABEL: Record<number, string> = {
     1: "1号笼（奥迪）", 2: "2号笼（大黑/小黄）", 3: "3号笼（平安）",
     4: "4号笼（富贵）", 5: "5号笼（旺财1）", 6: "6号笼（小白1）",
@@ -664,8 +672,11 @@ export default function AppDelivery() {
       const el = camCalRefs.current[c];
       const pv = camCal.previews.find((x) => x.raw_cam === `cam${c}`);
       if (el) {
-        if (pv && pv.offset_s > 0 && Number.isFinite(el.duration) && (el.currentTime < pv.offset_s || el.currentTime >= pv.end_offset_s)) {
-          el.currentTime = pv.offset_s;
+        el.playbackRate = camCalSpeed;
+        const _s0 = pv ? pv.event_offset_s : 0;
+        const _s1 = pv ? pv.event_offset_s + (vidModal.ev?.duration_s || 0) : 0;
+        if (pv && Number.isFinite(el.duration) && (el.currentTime < _s0 || (_s1 > _s0 && el.currentTime >= _s1))) {
+          el.currentTime = _s0;
         }
         void el.play().catch(() => {});
       }
@@ -4266,6 +4277,17 @@ export default function AppDelivery() {
                 <Space size={6}>
                   <Button size="small" type="primary" ghost onClick={playAllCamCal}>▶ 全部同时播放</Button>
                   <Button size="small" onClick={pauseAllCamCal}>⏸ 全部暂停</Button>
+                  <Segmented
+                    size="small"
+                    value={camCalSpeed}
+                    onChange={(v) => applyCamCalSpeed(Number(v))}
+                    options={[
+                      { label: "0.5×", value: 0.5 },
+                      { label: "1×", value: 1 },
+                      { label: "2×", value: 2 },
+                      { label: "3×", value: 3 },
+                    ]}
+                  />
                 </Space>
               </div>
               {camCal.loading ? (
@@ -4305,23 +4327,47 @@ export default function AppDelivery() {
                             muted
                             loop
                             autoPlay
-                            controls
                             playsInline
-                            style={{ width: "100%", height: 185, objectFit: "cover", borderRadius: 4, background: "#000", display: "block" }}
+                            style={{ width: "100%", height: 185, objectFit: "cover", borderRadius: 4, background: "#000", display: "block", cursor: "pointer" }}
+                            onClick={(e) => {
+                              const el = e.currentTarget;
+                              if (el.paused) void el.play().catch(() => {});
+                              else el.pause();
+                            }}
                             onLoadedMetadata={(e) => {
                               const el = e.currentTarget;
-                              if (pv.offset_s > 0 && Number.isFinite(el.duration) && pv.offset_s < el.duration) {
-                                el.currentTime = pv.offset_s;
+                              el.playbackRate = camCalSpeed;
+                              const _s0 = pv.event_offset_s;
+                              if (_s0 > 0 && Number.isFinite(el.duration) && _s0 < el.duration) {
+                                el.currentTime = _s0;
                               }
                               void el.play().catch(() => {});
                             }}
                             onCanPlay={(e) => {
+                              e.currentTarget.playbackRate = camCalSpeed;
                               if (e.currentTarget.paused) void e.currentTarget.play().catch(() => {});
                             }}
                             onTimeUpdate={(e) => {
                               const el = e.currentTarget;
-                              if (pv.end_offset_s > pv.offset_s && el.currentTime >= pv.end_offset_s) {
-                                el.currentTime = pv.offset_s;
+                              const _s0 = pv.event_offset_s;
+                              const _s1 = _s0 + Math.max(2, vidModal.ev?.duration_s || 0);
+                              if (_s1 > _s0 && el.currentTime >= _s1) {
+                                el.currentTime = _s0;
+                              }
+                              if (isSelectedForDog) {
+                                // 拖动波形播放头时，同步另外两路画面到同一相对时刻
+                                const rel = el.currentTime - _s0;
+                                for (const oc of camCal.groupCams) {
+                                  if (oc === c) continue;
+                                  const oel = camCalRefs.current[oc];
+                                  const opv = camCal.previews.find((x) => x.raw_cam === `cam${oc}`);
+                                  if (oel && opv && Number.isFinite(oel.duration)) {
+                                    const targetT = Math.max(0, Math.min(oel.duration - 0.1, opv.event_offset_s + rel));
+                                    if (Math.abs(oel.currentTime - targetT) > 0.35) {
+                                      oel.currentTime = targetT;
+                                    }
+                                  }
+                                }
                               }
                             }}
                           />
