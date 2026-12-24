@@ -603,8 +603,9 @@ export default function AppDelivery() {
   const userRole = useAuthStore((s) => s.userInfo?.role);
   const isSuper = userRole === "super_admin";
   const canCalibrateCam = userRole === "admin" || userRole === "super_admin";
-  const [camCal, setCamCal] = useState<{ open: boolean; saving: boolean; sessionKey: string; groupCams: number[]; mapping: Record<string, number> }>({
-    open: false, saving: false, sessionKey: "", groupCams: [], mapping: {},
+  type CamCalPreview = { raw_cam: string; filename: string; video_url: string; offset_s: number; event_offset_s: number; end_offset_s: number; health?: { verdict: string; dark_frames?: number; sampled?: number } | null };
+  const [camCal, setCamCal] = useState<{ open: boolean; saving: boolean; loading: boolean; sessionKey: string; groupCams: number[]; mapping: Record<string, number>; previews: CamCalPreview[] }>({
+    open: false, saving: false, loading: false, sessionKey: "", groupCams: [], mapping: {}, previews: [],
   });
   const openCamCalFor = (curCam: { session_key?: string; raw_cam?: string; cam_map?: Record<string, number> }) => {
     const skey = curCam.session_key || "";
@@ -615,7 +616,22 @@ export default function AppDelivery() {
     for (const c of grp) {
       base[String(c)] = curCam.cam_map?.[String(c)] ?? c;
     }
-    setCamCal({ open: true, saving: false, sessionKey: skey, groupCams: grp, mapping: base });
+    setCamCal({ open: true, saving: false, loading: true, sessionKey: skey, groupCams: grp, mapping: base, previews: [] });
+    const dt = curDay?.date || data?.date || "";
+    const st = vidModal.dog?.site || data?.site || "";
+    const ts = vidModal.ev?.start_ts ?? 0;
+    const dur = vidModal.ev?.duration_s ?? 5;
+    if (dt && st && ts) {
+      request.get<never, { cameras: CamCalPreview[] }>("/app-delivery/session-cam-previews", {
+        params: { date: dt, site: st, session_key: skey, start_ts: ts, duration_s: dur, group_cams: grp.join(",") },
+      }).then((r) => {
+        setCamCal((o) => (o.open && o.sessionKey === skey ? { ...o, loading: false, previews: r.cameras || [] } : o));
+      }).catch(() => {
+        setCamCal((o) => ({ ...o, loading: false }));
+      });
+    } else {
+      setCamCal((o) => ({ ...o, loading: false }));
+    }
   };
   const saveCamCal = async () => {
     const vals = Object.values(camCal.mapping);
@@ -4179,33 +4195,89 @@ export default function AppDelivery() {
       </Modal>
       {/* 全局机位核对校准（作用于当前小时场次，写入 session_cam_maps） */}
       <Modal
-        title={`机位核对校准（全局生效）`}
+        title={`机位核对校准（全局生效 · 同场次三路画面并排对比）`}
         open={camCal.open}
         onCancel={() => setCamCal((o) => ({ ...o, open: false }))}
         onOk={() => void saveCamCal()}
         okText="保存并刷新画面"
         confirmLoading={camCal.saving}
-        width={420}
+        width={960}
       >
-        <div style={{ fontSize: 12, color: token.colorTextSecondary, marginBottom: 12 }}>
+        <div style={{ fontSize: 12, color: token.colorTextSecondary, marginBottom: 10 }}>
           场次：<code>{camCal.sessionKey}</code>
+          {vidModal.dog && vidModal.ev && (
+            <> · 当前事件：<b>{vidModal.dog.dog_name}</b>（<code>{vidModal.ev.source_imu}</code> · {vidModal.ev.start_time.replace("T", " ").slice(11, 19)} · {vidModal.ev.duration_s}s）</>
+          )}
           <br />
-          调整后将写入全局 <code>session_cam_maps</code>，并同步重挂该小时所有样本与页面（App 交付 / 样本 / 标注 / 审核）。
+          下面同时播放同一时刻的三路原始画面，看清哪一路的狗狗动作与 IMU 对得上，在下方选择对应的实际笼位号；保存后写入全局 <code>session_cam_maps</code>。
         </div>
-        <Space direction="vertical" size={10} style={{ width: "100%" }}>
-          {camCal.groupCams.map((c) => (
-            <div key={c} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-              <span>文件名 <code>cam{c}</code> 实际拍的是：</span>
-              <Select
-                size="small"
-                style={{ width: 130 }}
-                value={camCal.mapping[String(c)] ?? c}
-                onChange={(v) => setCamCal((o) => ({ ...o, mapping: { ...o.mapping, [String(c)]: v } }))}
-                options={camCal.groupCams.map((r) => ({ value: r, label: `${r} 号笼` }))}
-              />
-            </div>
-          ))}
-        </Space>
+        {camCal.loading ? (
+          <div style={{ padding: "36px 0", textAlign: "center" }}><Spin tip="正在加载三路同刻画面..." /></div>
+        ) : (
+          <div style={{ display: "grid", gridTemplateColumns: `repeat(${Math.min(3, Math.max(1, camCal.groupCams.length))}, 1fr)`, gap: 12 }}>
+            {camCal.groupCams.map((c) => {
+              const pv = camCal.previews.find((x) => x.raw_cam === `cam${c}`);
+              return (
+                <div
+                  key={c}
+                  style={{
+                    border: `1px solid ${token.colorBorderSecondary}`,
+                    borderRadius: 8,
+                    padding: 8,
+                    background: "rgba(0,0,0,0.22)",
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6, fontSize: 12 }}>
+                    <span>文件名 <code>cam{c}</code></span>
+                    {pv?.health && pv.health.verdict !== "ok" && (
+                      <Tag color="error" style={{ margin: 0, fontSize: 11 }}>
+                        {pv.health.verdict === "blank" ? "全黑/断联" : pv.health.verdict === "partial" ? "部分黑屏" : "损坏"}
+                      </Tag>
+                    )}
+                  </div>
+                  {pv ? (
+                    <video
+                      key={pv.video_url}
+                      src={pv.video_url}
+                      muted
+                      loop
+                      autoPlay
+                      controls
+                      playsInline
+                      style={{ width: "100%", height: 175, objectFit: "cover", borderRadius: 4, background: "#000", display: "block" }}
+                      onLoadedMetadata={(e) => {
+                        const el = e.currentTarget;
+                        if (pv.offset_s > 0 && Number.isFinite(el.duration) && pv.offset_s < el.duration) {
+                          el.currentTime = pv.offset_s;
+                        }
+                      }}
+                      onTimeUpdate={(e) => {
+                        const el = e.currentTarget;
+                        if (pv.end_offset_s > pv.offset_s && el.currentTime >= pv.end_offset_s) {
+                          el.currentTime = pv.offset_s;
+                        }
+                      }}
+                    />
+                  ) : (
+                    <div style={{ width: "100%", height: 175, borderRadius: 4, background: "#111", display: "flex", alignItems: "center", justifyContent: "center", color: "#888", fontSize: 12 }}>
+                      该时刻未找到 cam{c} 录像
+                    </div>
+                  )}
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 8, gap: 8 }}>
+                    <span style={{ fontSize: 12 }}>实际拍的是：</span>
+                    <Select
+                      size="small"
+                      style={{ width: 120 }}
+                      value={camCal.mapping[String(c)] ?? c}
+                      onChange={(v) => setCamCal((o) => ({ ...o, mapping: { ...o.mapping, [String(c)]: v } }))}
+                      options={camCal.groupCams.map((r) => ({ value: r, label: `${r} 号笼` }))}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </Modal>
     </div>
   );

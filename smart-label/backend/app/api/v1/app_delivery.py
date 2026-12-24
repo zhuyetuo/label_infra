@@ -1351,3 +1351,89 @@ async def day_video_health(
                     "error": m["error"],
                 })
     return ok({"date": date, "site": site, "counts": counts, "issues": items})
+
+
+@router.get("/session-cam-previews")
+async def session_cam_previews(
+    date: str = Query(...),
+    site: str = Query(...),
+    session_key: str = Query(...),
+    start_ts: float = Query(...),
+    duration_s: float = Query(5.0),
+    group_cams: str = Query(""),
+    db: AsyncSession = Depends(get_db),
+):
+    """返回指定 session_key 内同采集机各路原始 camN 在当前时刻的短片段播放地址（用于机位核对校准弹窗并排看画面）。"""
+    import os as _os, asyncio as _aio
+    dpath = svc._day_dir_for(date, site)
+    if not dpath:
+        raise HTTPException(404, f"找不到目录：{date} / {site}")
+    want_cams = {f"cam{x.strip()}" for x in group_cams.split(",") if x.strip().isdigit()}
+    prefix = f"{session_key}_"
+    by_raw: dict[str, tuple[float, Path]] = {}
+    with _os.scandir(dpath) as it:
+        entries = [Path(e.path) for e in it if e.name.startswith(prefix) and e.name.lower().endswith(".mp4") and e.is_file()]
+    for f in entries:
+        m = _VID_TS_RE.search(f.name)
+        if not m:
+            continue
+        raw_cam = (m.group(4) or "").lower()
+        if want_cams and raw_cam not in want_cams:
+            continue
+        dt = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").replace(tzinfo=_TZ_CN)
+        v_start = dt.timestamp() + int(m.group(3)) / 1000.0
+        diff = start_ts - v_start
+        if -5.0 <= diff <= 3700.0 and raw_cam not in by_raw:
+            by_raw[raw_cam] = (diff, f)
+
+    items_raw = sorted(by_raw.items(), key=lambda kv: int(kv[0][3:]) if kv[0][3:].isdigit() else 999)
+    kf = await _aio.gather(*[
+        _keyframe_before(fp, max(0.0, df - CLIP_PRE_S)) for _, (df, fp) in items_raw
+    ])
+    health_map: dict[str, dict] = {}
+    if items_raw:
+        try:
+            from sqlalchemy import text as _text
+            rels = [f"data_raw/{dpath.name}/{fp.name}" for _, (_, fp) in items_raw]
+            ph = ",".join(f":r{i}" for i in range(len(rels)))
+            hrows = (await db.execute(
+                _text(f"SELECT path, verdict, dark_frames, sampled, error FROM video_checks WHERE path IN ({ph})"),
+                {f"r{i}": r for i, r in enumerate(rels)},
+            )).all()
+            for hr in hrows:
+                hm = hr._mapping
+                health_map[hm["path"]] = {
+                    "verdict": hm["verdict"],
+                    "dark_frames": hm["dark_frames"],
+                    "sampled": hm["sampled"],
+                    "error": hm["error"],
+                }
+        except Exception:
+            pass
+
+    exp = int(time.time()) + 1800
+    out_cams: list[dict] = []
+    for (raw_cam, (diff, fpath)), base in zip(items_raw, kf):
+        rel = f"data_raw/{dpath.name}/{fpath.name}"
+        if base is not None:
+            length = round(min(CLIP_MAX_S, max(diff - base, 0.0) + duration_s + CLIP_POST_S), 1)
+            ss = round(base, 3)
+            sig = _sign_video(f"{rel}#{ss}#{length}", exp)
+            qs = urlencode({"rel": rel, "ss": ss, "t": length, "exp": exp, "sig": sig})
+            url = f"/api/v1/app-delivery/video-clip?{qs}"
+        else:
+            base = 0.0
+            sig = _sign_video(rel, exp)
+            qs = urlencode({"rel": rel, "exp": exp, "sig": sig})
+            url = f"/api/v1/app-delivery/video-stream?{qs}"
+        d = diff - base
+        out_cams.append({
+            "raw_cam": raw_cam,
+            "filename": fpath.name,
+            "video_url": url,
+            "offset_s": round(max(0.0, d - 3.0), 1),
+            "event_offset_s": round(max(0.0, d), 1),
+            "end_offset_s": round(max(max(0.0, d - 3.0) + 2.0, d + duration_s + 3.0), 1),
+            "health": health_map.get(rel),
+        })
+    return ok({"session_key": session_key, "cameras": out_cams})
