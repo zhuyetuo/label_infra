@@ -616,6 +616,8 @@ export default function AppDelivery() {
     for (const c of grp) {
       base[String(c)] = curCam.cam_map?.[String(c)] ?? c;
     }
+    if (videoRef.current) videoRef.current.pause();
+    camCalWaveRef.current = null;
     setCamCal({ open: true, saving: false, loading: true, sessionKey: skey, groupCams: grp, mapping: base, previews: [] });
     const dt = curDay?.date || data?.date || "";
     const st = vidModal.dog?.site || data?.site || "";
@@ -664,6 +666,7 @@ export default function AppDelivery() {
       const otherKey = Object.keys(next).find((k) => Number(k) !== rawCamNum && next[k] === targetRoom);
       next[String(rawCamNum)] = targetRoom;
       if (otherKey) next[otherKey] = oldRoom;
+      if (camCalRefs.current[rawCamNum]) camCalWaveRef.current = camCalRefs.current[rawCamNum];
       return { ...o, mapping: next };
     });
   };
@@ -4311,7 +4314,7 @@ export default function AppDelivery() {
                   👉 只需找到画面动作和 IMU 波形对得上的那一路，点击它下面的 <b>「选这路为 {dogName}」</b>（系统会自动对调），再点右下角 <b>「保存并刷新画面」</b> 即可。
                 </div>
                 <Space size={6}>
-                  <Button size="small" type="primary" ghost onClick={playAllCamCal}>▶ 全部同时播放</Button>
+                  <Button size="small" type="primary" onClick={playAllCamCal}>▶ 全部同时播放</Button>
                   <Button size="small" onClick={pauseAllCamCal}>⏸ 全部暂停</Button>
                   <Segmented
                     size="small"
@@ -4357,18 +4360,26 @@ export default function AppDelivery() {
                         </div>
                         {pv ? (
                           <video
-                            ref={(el) => { camCalRefs.current[c] = el; if (isSelectedForDog || (!camCalWaveRef.current && targetRoom == null)) camCalWaveRef.current = el; }}
+                            ref={(el) => {
+                              camCalRefs.current[c] = el;
+                              if (el && (isSelectedForDog || !camCalWaveRef.current)) {
+                                camCalWaveRef.current = el;
+                              }
+                            }}
                             key={pv.video_url}
                             src={pv.video_url}
                             muted
                             loop
-                            autoPlay
+                            preload="auto"
                             playsInline
                             style={{ width: "100%", height: 185, objectFit: "cover", borderRadius: 4, background: "#000", display: "block", cursor: "pointer" }}
-                            onClick={(e) => {
-                              const el = e.currentTarget;
-                              if (el.paused) void el.play().catch(() => {});
-                              else el.pause();
+                            onClick={() => {
+                              const anyPlaying = camCal.groupCams.some((gc) => {
+                                const gel = camCalRefs.current[gc];
+                                return gel && !gel.paused;
+                              });
+                              if (anyPlaying) pauseAllCamCal();
+                              else playAllCamCal();
                             }}
                             onLoadedMetadata={(e) => {
                               const el = e.currentTarget;
@@ -4377,11 +4388,6 @@ export default function AppDelivery() {
                               if (_s0 > 0 && Number.isFinite(el.duration) && _s0 < el.duration) {
                                 el.currentTime = _s0;
                               }
-                              void el.play().catch(() => {});
-                            }}
-                            onCanPlay={(e) => {
-                              e.currentTarget.playbackRate = camCalSpeed;
-                              if (e.currentTarget.paused) void e.currentTarget.play().catch(() => {});
                             }}
                             onTimeUpdate={(e) => {
                               const el = e.currentTarget;

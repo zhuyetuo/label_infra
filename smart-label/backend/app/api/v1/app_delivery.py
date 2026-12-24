@@ -23,7 +23,7 @@ from app.services.media_resolver import PathTraversalError, resolve_nas_path
 from app.services.range_stream import stream_file
 
 open_router = APIRouter(prefix="/app-delivery", tags=["app-delivery"])
-_VID_TS_RE = re.compile(r"multicam_(\d{8})_(\d{6})(\d{3})_.*?(cam\d+)?_?imu(\d+)_raw\.mp4$", re.IGNORECASE)
+_VID_TS_RE = re.compile(r"multicam_(\d{8})_(\d{6})(\d{3})_.*?(cam\d+)?(?:_?imu(\d+))?_raw\.mp4$", re.IGNORECASE)
 _TZ_CN = timezone(timedelta(hours=8))
 
 
@@ -168,14 +168,16 @@ async def locate_video(
         entries = [Path(e.path) for e in it if e.name.lower().endswith(".mp4") and e.is_file()]
     for f in entries:
         m = _VID_TS_RE.search(f.name)
-        if not m:
+        if not m or not (m.group(4) or m.group(5)):
             continue
         dt = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").replace(tzinfo=_TZ_CN)
         v_start = dt.timestamp() + int(m.group(3)) / 1000.0
         diff = start_ts - v_start
         if -5.0 <= diff <= 3700.0:
             skey = f"multicam_{m.group(1)}_{m.group(2)}{m.group(3)}"
-            found.append((diff, v_start, f, (m.group(4) or "cam").lower(), f"IMU{m.group(5)}", skey))
+            imu_str = f"IMU{m.group(5)}" if m.group(5) else ""
+            # 同场次同 cam 优先保留带 _imu 的配对文件，其次才用未配对的 _camN_raw.mp4
+            found.append((diff, v_start, f, (m.group(4) or "cam").lower(), imu_str, skey))
 
     # 机位纠正（session → {文件名 cam 号: 实际几号间}）；未单独纠正且日期 >= 默认生效日时自动继承默认机位
     maps: dict[str, dict] = {}
@@ -237,9 +239,9 @@ async def locate_video(
     for diff, v_start, f, cam, imu_tag, skey in found:
         real = _real(cam, skey)  # 下面统一按「实际拍的房间」当机位
         entry = (diff, v_start, f, real, imu_tag)
-        if real not in by_cam or diff < by_cam[real][0]:
+        if real not in by_cam or diff < by_cam[real][0] or (not by_cam[real][4] and imu_tag):
             by_cam[real] = entry
-        if imu_tag not in by_imu or diff < by_imu[imu_tag][0]:
+        if imu_tag and (imu_tag not in by_imu or diff < by_imu[imu_tag][0]):
             by_imu[imu_tag] = entry
 
     if not by_cam:
@@ -252,6 +254,14 @@ async def locate_video(
             if ci in by_imu:
                 hit = by_imu[ci]
                 break
+    if not hit and site == "bolangwang" and room is not None:
+        same_grp = ("cam4", "cam5", "cam6") if room in (4, 5, 6) else ("cam1", "cam2", "cam3")
+        for gc in (*same_grp, "cam7"):
+            if gc in by_cam:
+                hit = by_cam[gc]
+                break
+        if not hit:
+            raise HTTPException(404, f"该时刻 {room} 号笼所在采集机无对应录像（其它采集机有录像，但不跨机器串笼显示）")
     if not hit:
         hit = sorted(by_cam.values(), key=lambda x: x[3])[0]
 
@@ -1344,7 +1354,7 @@ async def day_video_health(
             m = r._mapping
             fname = m["path"].rsplit("/", 1)[-1]
             mv = _VID_TS_RE.search(fname)
-            if not mv:
+            if not mv or not (mv.group(4) or mv.group(5)):
                 continue
             skey = f"multicam_{mv.group(1)}_{mv.group(2)}{mv.group(3)}"
             skeys.add(skey)
@@ -1415,7 +1425,7 @@ async def session_cam_previews(
         entries = [Path(e.path) for e in it if e.name.startswith(prefix) and e.name.lower().endswith(".mp4") and e.is_file()]
     for f in entries:
         m = _VID_TS_RE.search(f.name)
-        if not m:
+        if not m or not (m.group(4) or m.group(5)):
             continue
         raw_cam = (m.group(4) or "").lower()
         if want_cams and raw_cam not in want_cams:
