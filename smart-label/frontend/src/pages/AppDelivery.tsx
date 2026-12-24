@@ -2506,7 +2506,7 @@ export default function AppDelivery() {
               <div>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginBottom: 12 }}>
                   {cardBox("整体准确率", gAll, `已核对 ${dayRows.length} 天 · 完成 ${gAll.dogsDone}/${gAll.dogs} 狗次`)}
-                  {cardBox("博朗旺狗场", gBlw, "含奥迪 / 小七 / 小黄 / 大黑 / 平安 / 富贵 / 旺财1 / 小白1")}
+                  {cardBox("佛山狗场-博朗旺", gBlw, "含奥迪 / 小七 / 小黄 / 大黑 / 平安 / 富贵 / 旺财1 / 小白1")}
                   {cardBox("公司影棚", gYp, "含 bibi / 巴利 / lulu / 小满")}
                   {cardBox("小型犬（小）", gSmall, "bibi / 小满")}
                   {cardBox("中大型犬（中 / 大）", gMidLarge, `中 ${pctStr(gMid)} (${gMid.t}/${gMid.t + gMid.f}) · 大 ${pctStr(gLarge)} (${gLarge.t}/${gLarge.t + gLarge.f})`)}
@@ -2553,7 +2553,7 @@ export default function AppDelivery() {
                         ),
                       },
                       { title: "当天整体", key: "all", width: 140, render: (_: unknown, r) => renderCell(r.all) },
-                      { title: "博朗旺", key: "blw", width: 140, render: (_: unknown, r) => renderCell(r.blw, true) },
+                      { title: "佛山狗场-博朗旺", key: "blw", width: 150, render: (_: unknown, r) => renderCell(r.blw, true) },
                       { title: "影棚", key: "yp", width: 140, render: (_: unknown, r) => renderCell(r.yp, true) },
                       { title: "小型犬", key: "sm", width: 135, render: (_: unknown, r) => renderCell(r.small, true) },
                       { title: "中大狗", key: "ml", width: 135, render: (_: unknown, r) => renderCell(r.midLarge, true) },
