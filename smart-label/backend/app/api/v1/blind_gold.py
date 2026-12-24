@@ -325,12 +325,13 @@ def _locate_slot_videos(date_str: str, site: str, hour: int, cam_maps: dict[str,
             "start_ts": round(vs, 1),
             "is_preferred": bool(preferred_room is not None and real_cam_num == preferred_room),
         })
-    seen_fn: set[str] = set()
+    seen_key: set[tuple[str, str]] = set()
     uniq: list[dict[str, Any]] = []
     for it in found:
-        if it["filename"] in seen_fn:
+        k = (it["real_cam"], datetime.fromtimestamp(it["start_ts"], _TZ_CN).strftime("%H:%M"))
+        if k in seen_key:
             continue
-        seen_fn.add(it["filename"])
+        seen_key.add(k)
         uniq.append(it)
     uniq.sort(key=lambda x: (0 if x["is_preferred"] else 1, x["real_cam_num"] or 99, x["start_ts"]))
     cam_counts: dict[str, int] = {}

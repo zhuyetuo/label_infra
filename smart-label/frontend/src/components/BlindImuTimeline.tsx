@@ -13,7 +13,7 @@ const fmtSec = (s: number) => {
   return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
 };
 
-/** 视频剪辑式交互 IMU 波形时间轴（纯物理振动能量，零 AI 预测） */
+/** 视频剪辑式交互 IMU 波形时间轴（支持滚轮缩放、拖拽起止、纯物理振动能量） */
 export default function BlindImuTimeline({
   energy,
   duration,
@@ -28,6 +28,7 @@ export default function BlindImuTimeline({
   onSelectSeg,
   onTrimSeg,
   onCommitTrim,
+  onWheelZoom,
   label,
 }: {
   energy: number[];
@@ -43,17 +44,18 @@ export default function BlindImuTimeline({
   onSelectSeg: (id: string) => void;
   onTrimSeg: (id: string, edge: "start" | "end", newT: number) => void;
   onCommitTrim: () => void;
+  onWheelZoom?: (deltaY: number) => void;
   label: string;
 }) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const dragRef = useRef<{ mode: "scrub" | "start" | "end"; segId?: string } | null>(null);
-  const [width, setWidth] = useState(800);
+  const [width, setWidth] = useState(1200);
 
   useEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
-    const upd = () => setWidth(Math.max(200, el.clientWidth));
+    const upd = () => setWidth(Math.max(240, el.clientWidth));
     upd();
     const ro = new ResizeObserver(upd);
     ro.observe(el);
@@ -84,17 +86,23 @@ export default function BlindImuTimeline({
     if (!ctx) return;
     ctx.scale(dpr, dpr);
 
-    ctx.fillStyle = "#14161c";
+    ctx.fillStyle = "#12141a";
     ctx.fillRect(0, 0, width, height);
 
-    const padBottom = 16;
+    const padBottom = 18;
     const plotH = height - padBottom;
     const xOf = (t: number) => ((t - winStart) / actualSpan) * width;
 
-    const step = actualSpan <= 60 ? 5 : actualSpan <= 180 ? 15 : actualSpan <= 600 ? 60 : 300;
-    ctx.strokeStyle = "rgba(255,255,255,0.06)";
-    ctx.fillStyle = "rgba(255,255,255,0.45)";
-    ctx.font = "10px monospace";
+    // Grid & time ruler
+    const step =
+      actualSpan <= 20 ? 2 :
+      actualSpan <= 60 ? 5 :
+      actualSpan <= 180 ? 15 :
+      actualSpan <= 360 ? 30 :
+      actualSpan <= 600 ? 60 : 300;
+    ctx.strokeStyle = "rgba(255,255,255,0.07)";
+    ctx.fillStyle = "rgba(255,255,255,0.5)";
+    ctx.font = "11px monospace";
     const firstTick = Math.ceil(winStart / step) * step;
     for (let t = firstTick; t <= winEnd; t += step) {
       const x = xOf(t);
@@ -102,23 +110,79 @@ export default function BlindImuTimeline({
       ctx.moveTo(x, 0);
       ctx.lineTo(x, plotH);
       ctx.stroke();
-      ctx.fillText(fmtSec(t), Math.min(width - 34, Math.max(2, x + 2)), height - 4);
+      ctx.fillText(fmtSec(t), Math.min(width - 38, Math.max(2, x + 3)), height - 4);
     }
 
+    // Waveform rendering: smooth area+line curve when zoomed (<=300s), crisp heat bars when global
     if (energy.length > 0) {
-      const barW = Math.max(1, width / actualSpan);
       const i0 = Math.max(0, Math.floor(winStart));
       const i1 = Math.min(energy.length - 1, Math.ceil(winEnd));
-      for (let i = i0; i <= i1; i++) {
-        const v = energy[i];
-        if (v <= 0) continue;
-        const norm = Math.min(1, v / scaleMax);
-        const h = Math.max(1.5, norm * (plotH - 6));
-        const x = xOf(i);
-        if (norm >= 0.72) ctx.fillStyle = "rgba(255, 120, 117, 0.85)";
-        else if (norm >= 0.42) ctx.fillStyle = "rgba(250, 173, 20, 0.72)";
-        else ctx.fillStyle = "rgba(64, 169, 255, 0.48)";
-        ctx.fillRect(x, plotH - h, barW >= 2 ? barW - 0.5 : Math.max(1, barW), h);
+      if (actualSpan <= 300) {
+        // Horizontal guide lines
+        ctx.strokeStyle = "rgba(255,255,255,0.04)";
+        for (const frac of [0.25, 0.5, 0.75]) {
+          const gy = plotH * (1 - frac);
+          ctx.beginPath();
+          ctx.moveTo(0, gy);
+          ctx.lineTo(width, gy);
+          ctx.stroke();
+        }
+        // Smooth filled waveform envelope
+        const grad = ctx.createLinearGradient(0, 0, 0, plotH);
+        grad.addColorStop(0, "rgba(255, 120, 117, 0.75)");
+        grad.addColorStop(0.45, "rgba(250, 173, 20, 0.55)");
+        grad.addColorStop(1, "rgba(64, 169, 255, 0.16)");
+
+        ctx.beginPath();
+        ctx.moveTo(xOf(i0 + 0.5), plotH);
+        for (let i = i0; i <= i1; i++) {
+          const norm = Math.min(1, energy[i] / scaleMax);
+          ctx.lineTo(xOf(i + 0.5), plotH - norm * (plotH - 8));
+        }
+        ctx.lineTo(xOf(i1 + 0.5), plotH);
+        ctx.closePath();
+        ctx.fillStyle = grad;
+        ctx.fill();
+
+        // Crisp top line
+        ctx.beginPath();
+        for (let i = i0; i <= i1; i++) {
+          const norm = Math.min(1, energy[i] / scaleMax);
+          const x = xOf(i + 0.5);
+          const y = plotH - norm * (plotH - 8);
+          if (i === i0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.strokeStyle = "rgba(255, 214, 102, 0.92)";
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+
+        // Subtle second dots when deeply zoomed (<=60s)
+        if (actualSpan <= 60) {
+          for (let i = i0; i <= i1; i++) {
+            const norm = Math.min(1, energy[i] / scaleMax);
+            if (norm < 0.05) continue;
+            const x = xOf(i + 0.5);
+            const y = plotH - norm * (plotH - 8);
+            ctx.fillStyle = norm >= 0.72 ? "#ff7875" : norm >= 0.42 ? "#ffc53d" : "#69b1ff";
+            ctx.beginPath();
+            ctx.arc(x, y, 2.5, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      } else {
+        const barW = Math.max(1, width / actualSpan);
+        for (let i = i0; i <= i1; i++) {
+          const v = energy[i];
+          if (v <= 0) continue;
+          const norm = Math.min(1, v / scaleMax);
+          const h = Math.max(1.5, norm * (plotH - 6));
+          const x = xOf(i);
+          if (norm >= 0.72) ctx.fillStyle = "rgba(255, 120, 117, 0.88)";
+          else if (norm >= 0.42) ctx.fillStyle = "rgba(250, 173, 20, 0.76)";
+          else ctx.fillStyle = "rgba(64, 169, 255, 0.48)";
+          ctx.fillRect(x, plotH - h, barW >= 2 ? barW - 0.5 : Math.max(1, barW), h);
+        }
       }
     } else {
       ctx.fillStyle = "rgba(255,255,255,0.28)";
@@ -126,6 +190,7 @@ export default function BlindImuTimeline({
       ctx.fillText("暂无该小时原始 IMU 波形（仍可点击/拖动进度条盲标）", 12, plotH / 2 + 4);
     }
 
+    // Pending markStart
     if (markStart != null && markStart >= winStart && markStart <= winEnd) {
       const mx = xOf(markStart);
       ctx.strokeStyle = "#ff4d4f";
@@ -135,27 +200,29 @@ export default function BlindImuTimeline({
       ctx.lineTo(mx, plotH);
       ctx.stroke();
       ctx.fillStyle = "#ff4d4f";
-      ctx.fillRect(mx - 3, 0, 6, 8);
+      ctx.fillRect(mx - 4, 0, 8, 8);
     }
 
+    // Marked segments with trim handles
     for (const seg of segments) {
       if (seg.end_s < winStart || seg.start_s > winEnd) continue;
       const sx = Math.max(0, xOf(seg.start_s));
       const ex = Math.min(width, xOf(seg.end_s));
-      const sw = Math.max(3, ex - sx);
+      const sw = Math.max(4, ex - sx);
       const isAct = seg.id === activeSegId;
-      ctx.fillStyle = isAct ? "rgba(82, 196, 26, 0.36)" : "rgba(82, 196, 26, 0.22)";
+      ctx.fillStyle = isAct ? "rgba(82, 196, 26, 0.34)" : "rgba(82, 196, 26, 0.2)";
       ctx.fillRect(sx, 0, sw, plotH);
       ctx.strokeStyle = isAct ? "#73d13d" : "rgba(82,196,26,0.75)";
       ctx.lineWidth = isAct ? 2 : 1;
       ctx.strokeRect(sx, 0.5, sw, plotH - 1);
-      if (isAct || actualSpan <= 180) {
+      if (isAct || actualSpan <= 300) {
         ctx.fillStyle = "#73d13d";
-        ctx.fillRect(sx - 2, 0, 4, plotH);
-        ctx.fillRect(ex - 2, 0, 4, plotH);
+        ctx.fillRect(sx - 2, 0, 5, plotH);
+        ctx.fillRect(ex - 3, 0, 5, plotH);
       }
     }
 
+    // Yellow playhead
     const px = xOf(currentTime);
     if (px >= -2 && px <= width + 2) {
       ctx.strokeStyle = "#fadb14";
@@ -165,14 +232,14 @@ export default function BlindImuTimeline({
       ctx.lineTo(px, plotH);
       ctx.stroke();
       ctx.fillStyle = "#fadb14";
-      ctx.fillRect(px - 5, 0, 10, 7);
+      ctx.fillRect(px - 6, 0, 12, 8);
     }
 
-    ctx.fillStyle = "rgba(0,0,0,0.55)";
-    ctx.fillRect(6, 5, Math.min(width - 12, label.length * 7.5 + 16), 16);
-    ctx.fillStyle = "rgba(255,255,255,0.82)";
+    ctx.fillStyle = "rgba(0,0,0,0.58)";
+    ctx.fillRect(6, 5, Math.min(width - 12, label.length * 7.6 + 18), 18);
+    ctx.fillStyle = "rgba(255,255,255,0.86)";
     ctx.font = "11px sans-serif";
-    ctx.fillText(label, 12, 17);
+    ctx.fillText(label, 12, 18);
   }, [width, height, energy, scaleMax, winStart, winEnd, actualSpan, currentTime, segments, activeSegId, markStart, label]);
 
   const timeFromClientX = (clientX: number) => {
@@ -189,19 +256,19 @@ export default function BlindImuTimeline({
       if (seg.end_s < winStart || seg.start_s > winEnd) continue;
       const sx = ((seg.start_s - winStart) / actualSpan) * rect.width;
       const ex = ((seg.end_s - winStart) / actualSpan) * rect.width;
-      if (Math.abs(x - sx) <= 7) {
+      if (Math.abs(x - sx) <= 8) {
         dragRef.current = { mode: "start", segId: seg.id };
         onSelectSeg(seg.id);
         e.currentTarget.setPointerCapture(e.pointerId);
         return;
       }
-      if (Math.abs(x - ex) <= 7) {
+      if (Math.abs(x - ex) <= 8) {
         dragRef.current = { mode: "end", segId: seg.id };
         onSelectSeg(seg.id);
         e.currentTarget.setPointerCapture(e.pointerId);
         return;
       }
-      if (x > sx + 7 && x < ex - 7) {
+      if (x > sx + 8 && x < ex - 8) {
         onSelectSeg(seg.id);
       }
     }
@@ -231,7 +298,15 @@ export default function BlindImuTimeline({
   };
 
   return (
-    <div ref={wrapRef} style={{ width: "100%", borderRadius: 6, overflow: "hidden", border: "1px solid rgba(255,255,255,0.1)" }}>
+    <div
+      ref={wrapRef}
+      style={{ width: "100%", borderRadius: 6, overflow: "hidden", border: "1px solid rgba(255,255,255,0.12)" }}
+      onWheel={(e) => {
+        if (!onWheelZoom) return;
+        e.preventDefault();
+        onWheelZoom(e.deltaY);
+      }}
+    >
       <canvas
         ref={canvasRef}
         style={{ display: "block", cursor: "crosshair", touchAction: "none" }}

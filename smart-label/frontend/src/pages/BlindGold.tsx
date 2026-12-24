@@ -538,8 +538,9 @@ export default function BlindGold() {
       <Modal
         open={!!openSlot}
         onCancel={() => { setOpenSlot(null); setMarkStart(null); }}
-        width="min(1160px, 97vw)"
-        style={{ top: 14 }}
+        width="100vw"
+        style={{ top: 0, maxWidth: "100vw", paddingBottom: 0, margin: 0 }}
+        styles={{ body: { height: "calc(100vh - 54px)", display: "flex", flexDirection: "column", padding: "10px 16px", overflow: "auto" } }}
         footer={null}
         destroyOnClose
         title={
@@ -593,13 +594,13 @@ export default function BlindGold() {
         ) : !activeVid ? (
           <Alert type="warning" showIcon message="该时段未找到对应录像文件，请检查机位或更换其他盲标时段。" />
         ) : (
-          <div style={{ background: "#000", borderRadius: 8, overflow: "hidden" }}>
+          <div style={{ background: "#000", borderRadius: 8, overflow: "hidden", flex: 1, minHeight: 260, display: "flex", alignItems: "center", justifyContent: "center" }}>
             <video
               ref={videoRef}
               key={activeVid.url}
               src={activeVid.url}
               controls
-              style={{ width: "100%", maxHeight: "44vh", display: "block" }}
+              style={{ width: "100%", height: "100%", maxHeight: "52vh", objectFit: "contain", display: "block" }}
               onLoadedMetadata={() => {
                 if (videoRef.current) {
                   videoRef.current.playbackRate = speed;
@@ -632,13 +633,17 @@ export default function BlindGold() {
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
             <Space size={6}>
               <Text type="secondary" style={{ fontSize: 12 }}>局部精调视野：</Text>
-              <Segmented size="small" value={zoomSpan} onChange={(v) => setZoomSpan(Number(v))}
+              <Button size="small" onClick={() => setZoomSpan((z) => Math.max(10, Math.round(z / 1.6)))}>放大 +</Button>
+              <Button size="small" onClick={() => setZoomSpan((z) => Math.min(600, Math.round(z * 1.6)))}>缩小 -</Button>
+              <Segmented size="small" value={[10, 30, 60, 120, 300].includes(zoomSpan) ? zoomSpan : 0} onChange={(v) => Number(v) > 0 && setZoomSpan(Number(v))}
                 options={[
+                  { value: 10, label: "10秒" },
                   { value: 30, label: "30秒" },
+                  { value: 60, label: "1分钟" },
                   { value: 120, label: "2分钟" },
                   { value: 300, label: "5分钟" },
                 ]} />
-              <Text type="secondary" style={{ fontSize: 11 }}>（拖绿色片段左右边缘可直接微调起止）</Text>
+              <Text type="secondary" style={{ fontSize: 11 }}>（在波形上滚轮缩放 · 拖边缘微调起止）</Text>
             </Space>
             {draftSegs.some((x) => x.id === activeSegId) && (() => {
               const seg = draftSegs.find((x) => x.id === activeSegId)!;
@@ -669,12 +674,13 @@ export default function BlindGold() {
             markStart={markStart}
             winStart={Math.max(0, Math.min(Math.max(0, duration - zoomSpan), curTime - zoomSpan / 2))}
             winSpan={zoomSpan}
-            height={88}
+            height={148}
             onSeek={seekTo}
             onSelectSeg={setActiveSegId}
             onTrimSeg={trimSeg}
             onCommitTrim={() => void saveSegments(draftSegsRef.current, openSlot?.completed || false)}
-            label={`局部精调（${fmtSec(Math.max(0, Math.min(Math.max(0, duration - zoomSpan), curTime - zoomSpan / 2)))} – ${fmtSec(Math.min(duration, Math.max(0, Math.min(Math.max(0, duration - zoomSpan), curTime - zoomSpan / 2)) + zoomSpan))}）· 拖边缘微调起止`}
+            onWheelZoom={(dy) => setZoomSpan((z) => Math.max(10, Math.min(600, Math.round(dy < 0 ? z * 0.72 : z * 1.38))))}
+            label={`局部精调（视野 ${zoomSpan}s：${fmtSec(Math.max(0, Math.min(Math.max(0, duration - zoomSpan), curTime - zoomSpan / 2)))} – ${fmtSec(Math.min(duration, Math.max(0, Math.min(Math.max(0, duration - zoomSpan), curTime - zoomSpan / 2)) + zoomSpan))}）· 滚轮放大/缩小 · 拖边缘精调`}
           />
         </div>
 
