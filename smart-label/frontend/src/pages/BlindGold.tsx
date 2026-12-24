@@ -624,11 +624,13 @@ export default function BlindGold() {
           next.delete("cam");
           setSearchParams(next, { replace: true });
         }}
-        width="100vw"
-        style={{ top: 0, maxWidth: "100vw", paddingBottom: 0, margin: 0 }}
+        width="100%"
+        style={{ top: 0, maxWidth: "100%", width: "100%", height: "100%", padding: 0, margin: 0 }}
         styles={{
-          header: { marginBottom: 4, padding: "6px 12px" },
-          body: { height: "calc(100vh - 44px)", display: "flex", flexDirection: "column", padding: "4px 12px 6px", overflow: "hidden" },
+          wrapper: { overflow: "hidden" },
+          content: { width: "100%", height: "100vh", borderRadius: 0, padding: 0, display: "flex", flexDirection: "column", overflow: "hidden", boxSizing: "border-box" },
+          header: { margin: 0, padding: "6px 12px", flexShrink: 0, borderBottom: "1px solid rgba(255,255,255,0.08)" },
+          body: { flex: 1, minHeight: 0, width: "100%", display: "flex", flexDirection: "column", padding: "4px 12px 6px", overflow: "hidden", boxSizing: "border-box" },
         }}
         footer={null}
         destroyOnClose
