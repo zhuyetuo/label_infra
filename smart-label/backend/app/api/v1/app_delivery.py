@@ -339,7 +339,7 @@ async def locate_video(
             "event_offset_s": round(max(0.0, d), 1),
             "end_offset_s": end_offset_s,
             "clip_base_s": round(base, 2),  # 片段开头在原始小时文件里的秒数（显示用）
-            "health": _health_by_rel.get(rel),
+            "health": _health_by_rel.get(rel) or ({"verdict": "broken", "error": "缺少 moov 索引或无法解析（可能因中断未正常封尾）"} if base == 0.0 and kf_by_path.get(fpath) is None else None),
         }
 
     def _cam_sort_key(c: str):
@@ -1465,7 +1465,8 @@ async def session_cam_previews(
     out_cams: list[dict] = []
     for (raw_cam, (diff, fpath)), base in zip(items_raw, kf):
         rel = f"data_raw/{dpath.name}/{fpath.name}"
-        if base is not None:
+        _had_kf = base is not None
+        if _had_kf:
             length = round(min(CLIP_MAX_S, max(diff - base, 0.0) + duration_s + CLIP_POST_S), 1)
             ss = round(base, 3)
             sig = _sign_video(f"{rel}#{ss}#{length}", exp)
@@ -1484,6 +1485,6 @@ async def session_cam_previews(
             "offset_s": round(max(0.0, d - 3.0), 1),
             "event_offset_s": round(max(0.0, d), 1),
             "end_offset_s": round(max(max(0.0, d - 3.0) + 2.0, d + duration_s + 3.0), 1),
-            "health": health_map.get(rel),
+            "health": health_map.get(rel) or ({"verdict": "broken", "error": "缺少 moov 索引或无法解析（可能因中断未正常封尾）"} if not _had_kf else None),
         })
     return ok({"session_key": session_key, "cameras": out_cams})
