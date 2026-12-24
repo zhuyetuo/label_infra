@@ -633,6 +633,49 @@ export default function AppDelivery() {
       setCamCal((o) => ({ ...o, loading: false }));
     }
   };
+  const camCalRefs = useRef<Record<number, HTMLVideoElement | null>>({});
+  const CAGE_LABEL: Record<number, string> = {
+    1: "1号笼（奥迪）", 2: "2号笼（大黑/小黄）", 3: "3号笼（平安）",
+    4: "4号笼（富贵）", 5: "5号笼（旺财1）", 6: "6号笼（小白1）",
+  };
+  const currentRoomOfDog = (imuStr?: string) => {
+    const n = Number((imuStr || "").replace(/\D+/g, ""));
+    if (n === 9 || n === 10) return 1;
+    if (n === 11 || n === 12) return 2;
+    if (n === 13 || n === 14) return 3;
+    if (n === 15 || n === 16) return 4;
+    if (n === 17 || n === 18) return 5;
+    if (n === 19 || n === 20) return 6;
+    return null;
+  };
+  const pickCamForCurrentDog = (rawCamNum: number, targetRoom: number) => {
+    setCamCal((o) => {
+      const next = { ...o.mapping };
+      const oldRoom = next[String(rawCamNum)] ?? rawCamNum;
+      const otherKey = Object.keys(next).find((k) => Number(k) !== rawCamNum && next[k] === targetRoom);
+      next[String(rawCamNum)] = targetRoom;
+      if (otherKey) next[otherKey] = oldRoom;
+      return { ...o, mapping: next };
+    });
+  };
+  const playAllCamCal = () => {
+    for (const c of camCal.groupCams) {
+      const el = camCalRefs.current[c];
+      const pv = camCal.previews.find((x) => x.raw_cam === `cam${c}`);
+      if (el) {
+        if (pv && pv.offset_s > 0 && Number.isFinite(el.duration) && (el.currentTime < pv.offset_s || el.currentTime >= pv.end_offset_s)) {
+          el.currentTime = pv.offset_s;
+        }
+        void el.play().catch(() => {});
+      }
+    }
+  };
+  const pauseAllCamCal = () => {
+    for (const c of camCal.groupCams) {
+      const el = camCalRefs.current[c];
+      if (el) el.pause();
+    }
+  };
   const saveCamCal = async () => {
     const vals = Object.values(camCal.mapping);
     if (new Set(vals).size !== vals.length) {
@@ -4195,89 +4238,124 @@ export default function AppDelivery() {
       </Modal>
       {/* 全局机位核对校准（作用于当前小时场次，写入 session_cam_maps） */}
       <Modal
-        title={`机位核对校准（全局生效 · 同场次三路画面并排对比）`}
+        title={`机位核对校准（全局生效 · 看画面点选对应狗狗即可）`}
         open={camCal.open}
-        onCancel={() => setCamCal((o) => ({ ...o, open: false }))}
-        onOk={() => void saveCamCal()}
+        onCancel={() => { pauseAllCamCal(); setCamCal((o) => ({ ...o, open: false })); }}
+        onOk={() => { pauseAllCamCal(); void saveCamCal(); }}
         okText="保存并刷新画面"
         confirmLoading={camCal.saving}
-        width={960}
+        width={980}
       >
-        <div style={{ fontSize: 12, color: token.colorTextSecondary, marginBottom: 10 }}>
-          场次：<code>{camCal.sessionKey}</code>
-          {vidModal.dog && vidModal.ev && (
-            <> · 当前事件：<b>{vidModal.dog.dog_name}</b>（<code>{vidModal.ev.source_imu}</code> · {vidModal.ev.start_time.replace("T", " ").slice(11, 19)} · {vidModal.ev.duration_s}s）</>
-          )}
-          <br />
-          下面同时播放同一时刻的三路原始画面，看清哪一路的狗狗动作与 IMU 对得上，在下方选择对应的实际笼位号；保存后写入全局 <code>session_cam_maps</code>。
-        </div>
-        {camCal.loading ? (
-          <div style={{ padding: "36px 0", textAlign: "center" }}><Spin tip="正在加载三路同刻画面..." /></div>
-        ) : (
-          <div style={{ display: "grid", gridTemplateColumns: `repeat(${Math.min(3, Math.max(1, camCal.groupCams.length))}, 1fr)`, gap: 12 }}>
-            {camCal.groupCams.map((c) => {
-              const pv = camCal.previews.find((x) => x.raw_cam === `cam${c}`);
-              return (
-                <div
-                  key={c}
-                  style={{
-                    border: `1px solid ${token.colorBorderSecondary}`,
-                    borderRadius: 8,
-                    padding: 8,
-                    background: "rgba(0,0,0,0.22)",
-                  }}
-                >
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6, fontSize: 12 }}>
-                    <span>文件名 <code>cam{c}</code></span>
-                    {pv?.health && pv.health.verdict !== "ok" && (
-                      <Tag color="error" style={{ margin: 0, fontSize: 11 }}>
-                        {pv.health.verdict === "blank" ? "全黑/断联" : pv.health.verdict === "partial" ? "部分黑屏" : "损坏"}
-                      </Tag>
-                    )}
-                  </div>
-                  {pv ? (
-                    <video
-                      key={pv.video_url}
-                      src={pv.video_url}
-                      muted
-                      loop
-                      autoPlay
-                      controls
-                      playsInline
-                      style={{ width: "100%", height: 175, objectFit: "cover", borderRadius: 4, background: "#000", display: "block" }}
-                      onLoadedMetadata={(e) => {
-                        const el = e.currentTarget;
-                        if (pv.offset_s > 0 && Number.isFinite(el.duration) && pv.offset_s < el.duration) {
-                          el.currentTime = pv.offset_s;
-                        }
-                      }}
-                      onTimeUpdate={(e) => {
-                        const el = e.currentTarget;
-                        if (pv.end_offset_s > pv.offset_s && el.currentTime >= pv.end_offset_s) {
-                          el.currentTime = pv.offset_s;
-                        }
-                      }}
-                    />
-                  ) : (
-                    <div style={{ width: "100%", height: 175, borderRadius: 4, background: "#111", display: "flex", alignItems: "center", justifyContent: "center", color: "#888", fontSize: 12 }}>
-                      该时刻未找到 cam{c} 录像
-                    </div>
+        {(() => {
+          const targetRoom = currentRoomOfDog(vidModal.ev?.source_imu);
+          const dogName = vidModal.dog?.dog_name || "当前狗";
+          return (
+            <>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
+                <div style={{ fontSize: 12, color: token.colorTextSecondary }}>
+                  场次：<code>{camCal.sessionKey}</code>
+                  {vidModal.dog && vidModal.ev && (
+                    <> · 正在核对：<b>{dogName}</b>{targetRoom ? `（${targetRoom}号笼）` : ""} · <code>{vidModal.ev.source_imu}</code> · {vidModal.ev.start_time.replace("T", " ").slice(11, 19)} · {vidModal.ev.duration_s}s</>
                   )}
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 8, gap: 8 }}>
-                    <span style={{ fontSize: 12 }}>实际拍的是：</span>
-                    <Select
-                      size="small"
-                      style={{ width: 120 }}
-                      value={camCal.mapping[String(c)] ?? c}
-                      onChange={(v) => setCamCal((o) => ({ ...o, mapping: { ...o.mapping, [String(c)]: v } }))}
-                      options={camCal.groupCams.map((r) => ({ value: r, label: `${r} 号笼` }))}
-                    />
-                  </div>
+                  <br />
+                  👉 只需找到画面动作和 IMU 波形对得上的那一路，点击它下面的 <b>「选这路为 {dogName}」</b>（系统会自动对调），再点右下角 <b>「保存并刷新画面」</b> 即可。
                 </div>
-              );
-            })}
-          </div>
-        )}
+                <Space size={6}>
+                  <Button size="small" type="primary" ghost onClick={playAllCamCal}>▶ 全部同时播放</Button>
+                  <Button size="small" onClick={pauseAllCamCal}>⏸ 全部暂停</Button>
+                </Space>
+              </div>
+              {camCal.loading ? (
+                <div style={{ padding: "36px 0", textAlign: "center" }}><Spin tip="正在加载三路同刻画面..." /></div>
+              ) : (
+                <div style={{ display: "grid", gridTemplateColumns: `repeat(${Math.min(3, Math.max(1, camCal.groupCams.length))}, 1fr)`, gap: 12 }}>
+                  {camCal.groupCams.map((c) => {
+                    const pv = camCal.previews.find((x) => x.raw_cam === `cam${c}`);
+                    const mappedRoom = camCal.mapping[String(c)] ?? c;
+                    const isSelectedForDog = targetRoom != null && mappedRoom === targetRoom;
+                    return (
+                      <div
+                        key={c}
+                        style={{
+                          border: isSelectedForDog ? "2px solid #52c41a" : `1px solid ${token.colorBorderSecondary}`,
+                          borderRadius: 8,
+                          padding: 8,
+                          background: isSelectedForDog ? "rgba(82,196,26,0.08)" : "rgba(0,0,0,0.22)",
+                        }}
+                      >
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6, fontSize: 12 }}>
+                          <span>
+                            文件名 <code>cam{c}</code>
+                            {isSelectedForDog && <Tag color="success" style={{ marginLeft: 6, fontSize: 11 }}>当前已选为 {dogName}</Tag>}
+                          </span>
+                          {pv?.health && pv.health.verdict !== "ok" && (
+                            <Tag color="error" style={{ margin: 0, fontSize: 11 }}>
+                              {pv.health.verdict === "blank" ? "全黑/断联" : pv.health.verdict === "partial" ? "部分黑屏" : "损坏"}
+                            </Tag>
+                          )}
+                        </div>
+                        {pv ? (
+                          <video
+                            ref={(el) => { camCalRefs.current[c] = el; }}
+                            key={pv.video_url}
+                            src={pv.video_url}
+                            muted
+                            loop
+                            autoPlay
+                            controls
+                            playsInline
+                            style={{ width: "100%", height: 185, objectFit: "cover", borderRadius: 4, background: "#000", display: "block" }}
+                            onLoadedMetadata={(e) => {
+                              const el = e.currentTarget;
+                              if (pv.offset_s > 0 && Number.isFinite(el.duration) && pv.offset_s < el.duration) {
+                                el.currentTime = pv.offset_s;
+                              }
+                              void el.play().catch(() => {});
+                            }}
+                            onCanPlay={(e) => {
+                              if (e.currentTarget.paused) void e.currentTarget.play().catch(() => {});
+                            }}
+                            onTimeUpdate={(e) => {
+                              const el = e.currentTarget;
+                              if (pv.end_offset_s > pv.offset_s && el.currentTime >= pv.end_offset_s) {
+                                el.currentTime = pv.offset_s;
+                              }
+                            }}
+                          />
+                        ) : (
+                          <div style={{ width: "100%", height: 185, borderRadius: 4, background: "#111", display: "flex", alignItems: "center", justifyContent: "center", color: "#888", fontSize: 12 }}>
+                            该时刻未找到 cam{c} 录像
+                          </div>
+                        )}
+                        {targetRoom != null && (
+                          <Button
+                            size="small"
+                            block
+                            type={isSelectedForDog ? "primary" : "default"}
+                            style={{ marginTop: 8, ...(isSelectedForDog ? { background: "#52c41a", borderColor: "#52c41a" } : {}) }}
+                            onClick={() => pickCamForCurrentDog(c, targetRoom)}
+                          >
+                            {isSelectedForDog ? `✅ 已绑定为 ${dogName}（${targetRoom}号笼）` : `选这路为 ${dogName}（${targetRoom}号笼）`}
+                          </Button>
+                        )}
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 6, gap: 8 }}>
+                          <span style={{ fontSize: 11, color: token.colorTextSecondary }}>微调对应笼位：</span>
+                          <Select
+                            size="small"
+                            style={{ width: 150 }}
+                            value={mappedRoom}
+                            onChange={(v) => setCamCal((o) => ({ ...o, mapping: { ...o.mapping, [String(c)]: v } }))}
+                            options={camCal.groupCams.map((r) => ({ value: r, label: CAGE_LABEL[r] || `${r} 号笼` }))}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          );
+        })()}
       </Modal>
     </div>
   );
