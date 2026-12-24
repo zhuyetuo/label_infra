@@ -200,7 +200,8 @@ def _read_slot_imu_envelope(date_str: str, site: str, hour: int, imu_nums: list[
         try:
             dt = datetime.strptime(mv.group(1) + mv.group(2), "%Y%m%d%H%M%S").replace(tzinfo=_TZ_CN)
             fs = dt.timestamp() + int(mv.group(3)) / 1000.0
-            if fs > we - 120 or fs + 3900 < ws + 120:
+            overlap = max(0.0, min(we, fs + 3600.0) - max(ws, fs))
+            if overlap < 300:
                 continue
         except Exception:
             continue
@@ -209,12 +210,12 @@ def _read_slot_imu_envelope(date_str: str, site: str, hour: int, imu_nums: list[
         except Exception:
             sz = 0
         if sz > 1000:
-            cands.append((sz, fp, inum))
+            cands.append((overlap, sz, fp, inum))
     if not cands:
         return {"has_data": False, "imu_nums": imu_nums, "filename": None, "energy": [], "gyro_energy": []}
 
-    cands.sort(key=lambda x: -x[0])
-    _, chosen_fp, chosen_num = cands[0]
+    cands.sort(key=lambda x: (-x[0], -x[1]))
+    _, _, chosen_fp, chosen_num = cands[0]
 
     n_sec = 3600
     ax_min = [1e9] * n_sec; ax_max = [-1e9] * n_sec
