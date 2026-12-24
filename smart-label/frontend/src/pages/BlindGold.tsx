@@ -8,6 +8,7 @@ import {
 } from "@ant-design/icons";
 import { useNavigate } from "react-router-dom";
 import request from "@/utils/request";
+import BlindImuTimeline from "@/components/BlindImuTimeline";
 
 const { Text } = Typography;
 
@@ -39,6 +40,15 @@ interface SlotVideo {
   real_cam_num: number | null;
   start_ts: number;
   is_preferred: boolean;
+  label?: string;
+}
+
+interface ImuEnvelope {
+  has_data: boolean;
+  imu_nums: number[];
+  chosen_imu?: string;
+  filename?: string | null;
+  energy: number[];
 }
 
 interface EvalRow {
@@ -59,11 +69,14 @@ const SITE_ZH: Record<string, string> = {
   yingpeng: "公司影棚",
 };
 
-const fmtSec = (s: number) => {
-  const sec = Math.max(0, Math.floor(s));
+const fmtSec = (s: number, withDec = false) => {
+  const val = Math.max(0, s);
+  const sec = Math.floor(val);
   const m = Math.floor(sec / 60);
   const r = sec % 60;
-  return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+  const base = `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+  if (!withDec) return base;
+  return `${base}.${Math.floor((val - sec) * 10)}`;
 };
 
 const WEEKDAYS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
@@ -84,11 +97,34 @@ export default function BlindGold() {
   const [videos, setVideos] = useState<SlotVideo[]>([]);
   const [activeVidIdx, setActiveVidIdx] = useState(0);
   const [vidLoading, setVidLoading] = useState(false);
+  const [imuEnv, setImuEnv] = useState<ImuEnvelope | null>(null);
   const [draftSegs, setDraftSegs] = useState<BlindSegment[]>([]);
+  const draftSegsRef = useRef<BlindSegment[]>([]);
+  useEffect(() => { draftSegsRef.current = draftSegs; }, [draftSegs]);
+  const [activeSegId, setActiveSegId] = useState<string | null>(null);
   const [markStart, setMarkStart] = useState<number | null>(null);
   const [speed, setSpeed] = useState<number>(4);
+  const [zoomSpan, setZoomSpan] = useState<number>(120);
+  const [duration, setDuration] = useState<number>(3600);
+  const [curTime, setCurTime] = useState<number>(0);
   const [saving, setSaving] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  const loadSlotImu = useCallback(async (slotId: string, vidStartTs?: number) => {
+    try {
+      const qs = vidStartTs ? `?video_start_ts=${vidStartTs}` : "";
+      const r = await request.get<never, ImuEnvelope>(`/blind-gold/slots/${encodeURIComponent(slotId)}/imu${qs}`);
+      setImuEnv(r);
+    } catch {
+      setImuEnv(null);
+    }
+  }, []);
+
+  const seekTo = useCallback((t: number) => {
+    const clamped = Math.min(duration, Math.max(0, t));
+    setCurTime(clamped);
+    if (videoRef.current) videoRef.current.currentTime = clamped;
+  }, [duration]);
 
   // 真 P/R 评测弹窗
   const [evalOpen, setEvalOpen] = useState(false);
@@ -159,13 +195,20 @@ export default function BlindGold() {
     setDraftSegs(slot.segments || []);
     setMarkStart(null);
     setVideos([]);
+    setImuEnv(null);
+    setActiveSegId(slot.segments?.[0]?.id || null);
     setActiveVidIdx(0);
+    setCurTime(0);
+    setDuration(3600);
     setVidLoading(true);
     try {
       const r = await request.get<never, { slot: BlindSlot; videos: SlotVideo[] }>(`/blind-gold/slots/${encodeURIComponent(slot.id)}`);
       setOpenSlot(r.slot);
       setDraftSegs(r.slot.segments || []);
-      setVideos(r.videos || []);
+      setActiveSegId(r.slot.segments?.[0]?.id || null);
+      const vs = r.videos || [];
+      setVideos(vs);
+      void loadSlotImu(r.slot.id, vs[0]?.start_ts);
     } catch {
       message.error("加载录像失败");
     } finally {
@@ -222,13 +265,51 @@ export default function BlindGold() {
     const end = v.currentTime;
     const st = Math.min(markStart, end);
     const ed = Math.max(markStart, end, st + 0.5);
-    const seg: BlindSegment = { id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, start_s: Number(st.toFixed(2)), end_s: Number(ed.toFixed(2)) };
-    const next = [...draftSegs, seg].sort((a, b) => a.start_s - b.start_s);
+    const id = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const seg: BlindSegment = { id, start_s: Number(st.toFixed(2)), end_s: Number(ed.toFixed(2)) };
+    const next = [...draftSegsRef.current, seg].sort((a, b) => a.start_s - b.start_s);
     setDraftSegs(next);
+    setActiveSegId(id);
     setMarkStart(null);
-    message.success(`已记录抓挠段 ${fmtSec(seg.start_s)} – ${fmtSec(seg.end_s)}`);
+    message.success(`已记录抓挠段 ${fmtSec(seg.start_s, true)} – ${fmtSec(seg.end_s, true)}`);
     void saveSegments(next, openSlot?.completed || false);
-  }, [markStart, draftSegs, saveSegments, openSlot]);
+  }, [markStart, saveSegments, openSlot]);
+
+  const trimSeg = useCallback((id: string, edge: "start" | "end", newT: number) => {
+    setDraftSegs((old) =>
+      old.map((sg) => {
+        if (sg.id !== id) return sg;
+        if (edge === "start") return { ...sg, start_s: Number(Math.min(newT, sg.end_s - 0.5).toFixed(2)) };
+        return { ...sg, end_s: Number(Math.max(newT, sg.start_s + 0.5).toFixed(2)) };
+      }),
+    );
+  }, []);
+
+  const nudgeActive = (edge: "start" | "end", delta: number) => {
+    if (!activeSegId) return;
+    const cur = draftSegsRef.current.find((sg) => sg.id === activeSegId);
+    if (!cur) return;
+    const target = Math.min(duration, Math.max(0, (edge === "start" ? cur.start_s : cur.end_s) + delta));
+    const next = draftSegsRef.current.map((sg) => {
+      if (sg.id !== activeSegId) return sg;
+      if (edge === "start") return { ...sg, start_s: Number(Math.min(target, sg.end_s - 0.5).toFixed(2)) };
+      return { ...sg, end_s: Number(Math.max(target, sg.start_s + 0.5).toFixed(2)) };
+    });
+    setDraftSegs(next);
+    seekTo(target);
+    void saveSegments(next, openSlot?.completed || false);
+  };
+
+  useEffect(() => {
+    if (!openSlot) return;
+    let raf = 0;
+    const tick = () => {
+      if (videoRef.current) setCurTime(videoRef.current.currentTime);
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [openSlot]);
 
   useEffect(() => {
     if (videoRef.current) videoRef.current.playbackRate = speed;
@@ -457,8 +538,8 @@ export default function BlindGold() {
       <Modal
         open={!!openSlot}
         onCancel={() => { setOpenSlot(null); setMarkStart(null); }}
-        width="min(1080px, 96vw)"
-        style={{ top: 20 }}
+        width="min(1160px, 97vw)"
+        style={{ top: 14 }}
         footer={null}
         destroyOnClose
         title={
@@ -469,7 +550,8 @@ export default function BlindGold() {
               <Tag color="blue" style={{ margin: 0 }}>
                 {openSlot.date} {String(openSlot.hour).padStart(2, "0")}:00–{String(openSlot.hour + 1).padStart(2, "0")}:00
               </Tag>
-              <Tag color="default" style={{ margin: 0 }}>零 AI 提示模式</Tag>
+              {imuEnv?.chosen_imu && <Tag color="cyan" style={{ margin: 0 }}>{imuEnv.chosen_imu} 原始振动波形</Tag>}
+              <Tag color="default" style={{ margin: 0 }}>零 AI 提示</Tag>
             </Space>
           )
         }
@@ -482,8 +564,13 @@ export default function BlindGold() {
             {videos.length > 1 && (
               <>
                 <Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>机位：</Text>
-                <Segmented size="small" value={activeVidIdx} onChange={(v) => setActiveVidIdx(Number(v))}
-                  options={videos.map((v, i) => ({ value: i, label: `${v.real_cam}${v.is_preferred ? "★" : ""}` }))} />
+                <Segmented size="small" value={activeVidIdx}
+                  onChange={(v) => {
+                    const idx = Number(v);
+                    setActiveVidIdx(idx);
+                    if (openSlot && videos[idx]) void loadSlotImu(openSlot.id, videos[idx].start_ts);
+                  }}
+                  options={videos.map((v, i) => ({ value: i, label: v.label || `${v.real_cam}${v.is_preferred ? "★" : ""}` }))} />
               </>
             )}
           </Space>
@@ -512,13 +599,86 @@ export default function BlindGold() {
               key={activeVid.url}
               src={activeVid.url}
               controls
-              style={{ width: "100%", maxHeight: "56vh", display: "block" }}
-              onLoadedMetadata={() => { if (videoRef.current) videoRef.current.playbackRate = speed; }}
+              style={{ width: "100%", maxHeight: "44vh", display: "block" }}
+              onLoadedMetadata={() => {
+                if (videoRef.current) {
+                  videoRef.current.playbackRate = speed;
+                  if (Number.isFinite(videoRef.current.duration) && videoRef.current.duration > 10) {
+                    setDuration(videoRef.current.duration);
+                  }
+                }
+              }}
             />
           </div>
         )}
 
-        <div style={{ marginTop: 12, display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, flexWrap: "wrap" }}>
+        <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 6 }}>
+          <BlindImuTimeline
+            energy={imuEnv?.energy || []}
+            duration={duration}
+            currentTime={curTime}
+            segments={draftSegs}
+            activeSegId={activeSegId}
+            markStart={markStart}
+            winStart={0}
+            winSpan={duration}
+            height={68}
+            onSeek={seekTo}
+            onSelectSeg={setActiveSegId}
+            onTrimSeg={trimSeg}
+            onCommitTrim={() => void saveSegments(draftSegsRef.current, openSlot?.completed || false)}
+            label="全局 60 分钟 · 点击波峰直接跳转（红/橙 = 振动剧烈，零 AI 预测）"
+          />
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+            <Space size={6}>
+              <Text type="secondary" style={{ fontSize: 12 }}>局部精调视野：</Text>
+              <Segmented size="small" value={zoomSpan} onChange={(v) => setZoomSpan(Number(v))}
+                options={[
+                  { value: 30, label: "30秒" },
+                  { value: 120, label: "2分钟" },
+                  { value: 300, label: "5分钟" },
+                ]} />
+              <Text type="secondary" style={{ fontSize: 11 }}>（拖绿色片段左右边缘可直接微调起止）</Text>
+            </Space>
+            {draftSegs.some((x) => x.id === activeSegId) && (() => {
+              const seg = draftSegs.find((x) => x.id === activeSegId)!;
+              return (
+                <Space size={4} wrap>
+                  <Tag color="green" style={{ margin: 0 }}>
+                    当前 {fmtSec(seg.start_s, true)}–{fmtSec(seg.end_s, true)}
+                  </Tag>
+                  <Button size="small" onClick={() => nudgeActive("start", -1)}>起点-1s</Button>
+                  <Button size="small" onClick={() => nudgeActive("start", -0.2)}>-0.2s</Button>
+                  <Button size="small" onClick={() => nudgeActive("start", 0.2)}>+0.2s</Button>
+                  <Button size="small" onClick={() => nudgeActive("start", 1)}>+1s</Button>
+                  <Text type="secondary">|</Text>
+                  <Button size="small" onClick={() => nudgeActive("end", -1)}>终点-1s</Button>
+                  <Button size="small" onClick={() => nudgeActive("end", -0.2)}>-0.2s</Button>
+                  <Button size="small" onClick={() => nudgeActive("end", 0.2)}>+0.2s</Button>
+                  <Button size="small" onClick={() => nudgeActive("end", 1)}>+1s</Button>
+                </Space>
+              );
+            })()}
+          </div>
+          <BlindImuTimeline
+            energy={imuEnv?.energy || []}
+            duration={duration}
+            currentTime={curTime}
+            segments={draftSegs}
+            activeSegId={activeSegId}
+            markStart={markStart}
+            winStart={Math.max(0, Math.min(Math.max(0, duration - zoomSpan), curTime - zoomSpan / 2))}
+            winSpan={zoomSpan}
+            height={88}
+            onSeek={seekTo}
+            onSelectSeg={setActiveSegId}
+            onTrimSeg={trimSeg}
+            onCommitTrim={() => void saveSegments(draftSegsRef.current, openSlot?.completed || false)}
+            label={`局部精调（${fmtSec(Math.max(0, Math.min(Math.max(0, duration - zoomSpan), curTime - zoomSpan / 2)))} – ${fmtSec(Math.min(duration, Math.max(0, Math.min(Math.max(0, duration - zoomSpan), curTime - zoomSpan / 2)) + zoomSpan))}）· 拖边缘微调起止`}
+          />
+        </div>
+
+        <div style={{ marginTop: 10, display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, flexWrap: "wrap" }}>
           <div style={{ flex: 1, minWidth: 300 }}>
             <Text strong style={{ fontSize: 13 }}>已标真抓挠（{draftSegs.length} 段）</Text>
             <Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>空格播放/暂停 · S 开始 · E 结束（自动保存）</Text>
@@ -528,14 +688,14 @@ export default function BlindGold() {
               ) : draftSegs.map((sg, i) => (
                 <Tag
                   key={sg.id}
+                  color={sg.id === activeSegId ? "green" : "default"}
                   closable
                   onClose={(e) => { e.preventDefault(); removeSeg(sg.id); }}
                   style={{ cursor: "pointer", margin: 0, padding: "2px 8px" }}
                   onClick={() => {
-                    if (videoRef.current) {
-                      videoRef.current.currentTime = Math.max(0, sg.start_s - 1);
-                      void videoRef.current.play();
-                    }
+                    setActiveSegId(sg.id);
+                    seekTo(Math.max(0, sg.start_s - 1));
+                    if (videoRef.current) void videoRef.current.play();
                   }}
                 >
                   #{i + 1} {fmtSec(sg.start_s)}–{fmtSec(sg.end_s)}（{(sg.end_s - sg.start_s).toFixed(1)}s）

@@ -144,6 +144,149 @@ def _find_dog_room_hint(date_str: str, site: str, dog_name: str, hour: int) -> i
     return None
 
 
+def _find_dog_imu_nums(date_str: str, site: str, dog_name: str, hour: int) -> list[int]:
+    """查找狗狗该小时使用的 IMU 编号列表（仅用于读原始物理波形，不返回任何 AI 预测）。"""
+    ws, we = _slot_window_ts(date_str, hour)
+    nums: set[int] = set()
+    pat = f"{date_str}_{site}_*_bridge_short*.json"
+    for fp in sorted(_CACHE_DIR.glob(pat)):
+        try:
+            d = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        for dog in (d.get("dogs") or []):
+            if dog.get("dog_name") != dog_name:
+                continue
+            for e in (dog.get("events") or []):
+                si = e.get("source_imu")
+                if not si:
+                    continue
+                ts = e.get("start_ts") or 0
+                if ws <= ts <= we:
+                    for m in _IMU_ROOM_RE.findall(si):
+                        nums.add(int(m))
+            if not nums:
+                for e in (dog.get("events") or []):
+                    si = e.get("source_imu")
+                    if si:
+                        for m in _IMU_ROOM_RE.findall(si):
+                            nums.add(int(m))
+            if nums:
+                return sorted(nums)
+    return sorted(nums)
+
+
+def _read_slot_imu_envelope(date_str: str, site: str, hour: int, imu_nums: list[int], video_start_ts: float | None = None) -> dict[str, Any]:
+    """读取该小时原始 IMU CSV，计算每秒动态加速度峰峰值（纯物理振动能量，零 AI 预测）。"""
+    dpath = svc._day_dir_for(date_str, site)
+    if not dpath or not dpath.exists() or not imu_nums:
+        return {"has_data": False, "imu_nums": imu_nums, "filename": None, "energy": [], "gyro_energy": []}
+
+    ws, we = _slot_window_ts(date_str, hour)
+    base_ts = video_start_ts if (video_start_ts is not None and abs(video_start_ts - ws) < 1800) else ws
+    cands: list[tuple[int, Path, int]] = []
+    imu_re = re.compile(r"imu(\d+)_raw\.csv$", re.I)
+    for fp in sorted(dpath.glob("*_raw.csv")):
+        mi = imu_re.search(fp.name)
+        if not mi:
+            continue
+        inum = int(mi.group(1))
+        if inum not in imu_nums:
+            continue
+        mv = _VID_TS_RE.search(fp.name)
+        if mv:
+            try:
+                dt = datetime.strptime(mv.group(1) + mv.group(2), "%Y%m%d%H%M%S").replace(tzinfo=_TZ_CN)
+                fs = dt.timestamp() + int(mv.group(3)) / 1000.0
+                if fs > we - 120 or fs + 3900 < ws + 120:
+                    continue
+            except Exception:
+                pass
+        try:
+            sz = fp.stat().st_size
+        except Exception:
+            sz = 0
+        if sz > 1000:
+            cands.append((sz, fp, inum))
+    if not cands:
+        return {"has_data": False, "imu_nums": imu_nums, "filename": None, "energy": [], "gyro_energy": []}
+
+    cands.sort(key=lambda x: -x[0])
+    _, chosen_fp, chosen_num = cands[0]
+
+    n_sec = 3600
+    ax_min = [1e9] * n_sec; ax_max = [-1e9] * n_sec
+    ay_min = [1e9] * n_sec; ay_max = [-1e9] * n_sec
+    az_min = [1e9] * n_sec; az_max = [-1e9] * n_sec
+    g_max = [0.0] * n_sec
+    has_cnt = 0
+
+    try:
+        with open(chosen_fp, "r", encoding="utf-8", errors="ignore") as f:
+            f.readline()
+            for line in f:
+                if len(line) < 25:
+                    continue
+                parts = line.split(",")
+                if len(parts) < 4:
+                    continue
+                tstr = parts[0].strip()
+                try:
+                    ms = float(tstr[19:]) if len(tstr) > 19 and tstr[19] == "." else 0.0
+                    ts_approx = datetime(
+                        int(tstr[0:4]), int(tstr[5:7]), int(tstr[8:10]),
+                        int(tstr[11:13]), int(tstr[14:16]), int(tstr[17:19]), tzinfo=_TZ_CN
+                    ).timestamp() + ms
+                    sec = int(ts_approx - base_ts)
+                except Exception:
+                    continue
+                if sec < 0 or sec >= n_sec:
+                    continue
+                try:
+                    ax = float(parts[1]); ay = float(parts[2]); az = float(parts[3])
+                except Exception:
+                    continue
+                if ax == 0.0 and ay == 0.0 and az == 0.0:
+                    continue
+                if ax < ax_min[sec]: ax_min[sec] = ax
+                if ax > ax_max[sec]: ax_max[sec] = ax
+                if ay < ay_min[sec]: ay_min[sec] = ay
+                if ay > ay_max[sec]: ay_max[sec] = ay
+                if az < az_min[sec]: az_min[sec] = az
+                if az > az_max[sec]: az_max[sec] = az
+                if len(parts) >= 7:
+                    try:
+                        gm = abs(float(parts[4])) + abs(float(parts[5])) + abs(float(parts[6]))
+                        if gm > g_max[sec]:
+                            g_max[sec] = gm
+                    except Exception:
+                        pass
+                has_cnt += 1
+    except Exception:
+        return {"has_data": False, "imu_nums": imu_nums, "filename": chosen_fp.name, "energy": [], "gyro_energy": []}
+
+    energy = []
+    gyro_e = []
+    for i in range(n_sec):
+        if ax_max[i] > -1e8:
+            ptp = (ax_max[i] - ax_min[i]) + (ay_max[i] - ay_min[i]) + (az_max[i] - az_min[i])
+            energy.append(round(ptp, 3))
+            gyro_e.append(round(g_max[i], 1))
+        else:
+            energy.append(0.0)
+            gyro_e.append(0.0)
+    return {
+        "has_data": has_cnt > 0,
+        "imu_nums": imu_nums,
+        "chosen_imu": f"IMU{chosen_num}",
+        "filename": chosen_fp.name,
+        "base_ts": round(base_ts, 3),
+        "sample_count": has_cnt,
+        "energy": energy,
+        "gyro_energy": gyro_e,
+    }
+
+
 def _locate_slot_videos(date_str: str, site: str, hour: int, cam_maps: dict[str, dict], preferred_room: int | None) -> list[dict[str, Any]]:
     dpath = svc._day_dir_for(date_str, site)
     if not dpath or not dpath.exists():
@@ -179,8 +322,22 @@ def _locate_slot_videos(date_str: str, site: str, hour: int, cam_maps: dict[str,
             "start_ts": round(vs, 1),
             "is_preferred": bool(preferred_room is not None and real_cam_num == preferred_room),
         })
-    found.sort(key=lambda x: (0 if x["is_preferred"] else 1, x["real_cam_num"] or 99, x["start_ts"]))
-    return found
+    seen_fn: set[str] = set()
+    uniq: list[dict[str, Any]] = []
+    for it in found:
+        if it["filename"] in seen_fn:
+            continue
+        seen_fn.add(it["filename"])
+        uniq.append(it)
+    uniq.sort(key=lambda x: (0 if x["is_preferred"] else 1, x["real_cam_num"] or 99, x["start_ts"]))
+    cam_counts: dict[str, int] = {}
+    for it in uniq:
+        cam_counts[it["real_cam"]] = cam_counts.get(it["real_cam"], 0) + 1
+    for it in uniq:
+        hhmm = datetime.fromtimestamp(it["start_ts"], _TZ_CN).strftime("%H:%M")
+        star = "★" if it["is_preferred"] else ""
+        it["label"] = f"{it['real_cam']}{star}({hhmm})" if cam_counts[it["real_cam"]] > 1 else f"{it['real_cam']}{star}"
+    return uniq
 
 
 @router.get("/slots")
@@ -235,6 +392,23 @@ async def get_slot_detail(slot_id: str, db: AsyncSession = Depends(get_db), _use
         "preferred_room": pref_room,
         "videos": videos,
     })
+
+
+@router.get("/slots/{slot_id}/imu")
+async def get_slot_imu(
+    slot_id: str,
+    video_start_ts: float | None = Query(default=None),
+    _user=Depends(get_current_user),
+):
+    slots = await asyncio.to_thread(_load_slots_sync)
+    slot = next((x for x in slots if x.get("id") == slot_id), None)
+    if not slot:
+        raise HTTPException(404, "未找到该盲标时段")
+    imu_nums = await asyncio.to_thread(_find_dog_imu_nums, slot["date"], slot["site"], slot["dog_name"], int(slot["hour"]))
+    env = await asyncio.to_thread(
+        _read_slot_imu_envelope, slot["date"], slot["site"], int(slot["hour"]), imu_nums, video_start_ts
+    )
+    return ok(env)
 
 
 class BlindSegmentIn(BaseModel):
