@@ -1605,7 +1605,7 @@ export default function AppDelivery() {
   }, [vidModal.open, vidModal.dog, vidModal.ev, revTags, revNote, customTags]);
 
   useEffect(() => {
-    void loadDays(false);
+    void loadDays(Boolean(selectedDate));
     void fetchBatchStatus();
     void loadCustomTags();
   }, []);
