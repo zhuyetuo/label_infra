@@ -253,11 +253,27 @@ export default function DeviceDebug() {
   const [witBat, setWitBat] = useState<WitBatteryInfo | null>(null);
   interface WitCurvePt { ts: number; t: string; volts: number; pct: number | null; raw: number | null; hz: number }
   interface WitSrvStatus {
-    online: boolean; device_name: string; mac: string; connected: boolean; hz: number;
+    online: boolean; enabled?: boolean; device_name: string; mac: string; connected: boolean; hz: number;
     battery_pct: number | null; battery_volts: number | null; battery_raw: number | null;
     uptime_s: number; samples: number[][]; curve: WitCurvePt[]; curve_count: number;
   }
   const [witSrv, setWitSrv] = useState<WitSrvStatus | null>(null);
+  const [witCtrlBusy, setWitCtrlBusy] = useState(false);
+  const toggleWitRelay = async (enabled: boolean) => {
+    setWitCtrlBusy(true);
+    try {
+      const r = await fetch("/api/v1/collector/wit-debug/control", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      });
+      if (r.ok) {
+        setWitSrv((old) => (old ? { ...old, enabled, connected: enabled ? old.connected : false, hz: enabled ? old.hz : 0 } : old));
+      }
+    } finally {
+      setWitCtrlBusy(false);
+    }
+  };
   useEffect(() => {
     if (kind !== "wit_srv") return;
     let alive = true;
@@ -740,14 +756,26 @@ export default function DeviceDebug() {
           </Space>
               ) : kind === "wit_srv" ? (
           <Space size={8} wrap>
-            {witSrv?.online && witSrv.connected ? (
-              <Tag color="success" style={{ margin: 0, padding: "3px 10px", fontSize: 13 }}>
-                ● Win 后台推流在线（{witSrv.device_name || "WT901"} · {witSrv.hz.toFixed(1)}Hz）
-              </Tag>
+            {witSrv?.enabled === false ? (
+              <>
+                <Button type="primary" loading={witCtrlBusy} onClick={() => void toggleWitRelay(true)}>连接蓝牙</Button>
+                <Tag color="default" style={{ margin: 0, padding: "3px 10px", fontSize: 13 }}>
+                  ○ 后台蓝牙已断开（可用官方软件连接调采样率）
+                </Tag>
+              </>
             ) : (
-              <Tag color="processing" style={{ margin: 0, padding: "3px 10px", fontSize: 13 }}>
-                ◌ 等待本机 Windows 后台推流连接 WitMotion...
-              </Tag>
+              <>
+                <Button danger loading={witCtrlBusy} onClick={() => void toggleWitRelay(false)}>断开蓝牙</Button>
+                {witSrv?.online && witSrv.connected ? (
+                  <Tag color="success" style={{ margin: 0, padding: "3px 10px", fontSize: 13 }}>
+                    ● Win 后台推流在线（{witSrv.device_name || "WT901"} · {witSrv.hz.toFixed(1)}Hz）
+                  </Tag>
+                ) : (
+                  <Tag color="processing" style={{ margin: 0, padding: "3px 10px", fontSize: 13 }}>
+                    ◌ 等待本机 Windows 后台推流连接 WitMotion...
+                  </Tag>
+                )}
+              </>
             )}
             {witSrv?.battery_volts != null && (
               <Tag color={witSrv.battery_pct != null && witSrv.battery_pct <= 20 ? "error" : "blue"} style={{ margin: 0, padding: "3px 10px", fontSize: 13 }}>

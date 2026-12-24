@@ -419,7 +419,7 @@ async def wit_debug_push(body: WitDebugPushIn):
             except Exception:
                 pass
     _save_wit_state(st)
-    return ok({"server_ts": now})
+    return ok({"server_ts": now, "enabled": bool(st.get("enabled", True))})
 
 
 @open_router.get("/wit-debug/status")
@@ -459,6 +459,7 @@ async def wit_debug_status(since_hours: float = 48.0):
             pass
     return ok({
         "online": online,
+        "enabled": bool(st.get("enabled", True)),
         "device_name": st.get("device_name", ""),
         "mac": st.get("mac", ""),
         "connected": bool(online and st.get("connected")),
@@ -472,6 +473,21 @@ async def wit_debug_status(since_hours: float = 48.0):
         "curve": curve,
         "curve_count": len(curve),
     })
+
+
+class WitDebugCtrlIn(BaseModel):
+    enabled: bool
+
+
+@open_router.post("/wit-debug/control")
+async def wit_debug_control(body: WitDebugCtrlIn):
+    st = _load_wit_state()
+    st["enabled"] = bool(body.enabled)
+    if not body.enabled:
+        st["connected"] = False
+        st["hz"] = 0.0
+    _save_wit_state(st)
+    return ok({"enabled": bool(st["enabled"])})
 
 
 @open_router.get("/wit-debug/csv")
