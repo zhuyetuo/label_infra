@@ -600,7 +600,44 @@ export default function AppDelivery() {
   const [batchExporting, setBatchExporting] = useState<boolean>(false);
   const prevBatchRunningRef = useRef<boolean>(false);
 
-  const isSuper = useAuthStore((s) => s.userInfo?.role) === "super_admin";
+  const userRole = useAuthStore((s) => s.userInfo?.role);
+  const isSuper = userRole === "super_admin";
+  const canCalibrateCam = userRole === "admin" || userRole === "super_admin";
+  const [camCal, setCamCal] = useState<{ open: boolean; saving: boolean; sessionKey: string; groupCams: number[]; mapping: Record<string, number> }>({
+    open: false, saving: false, sessionKey: "", groupCams: [], mapping: {},
+  });
+  const openCamCalFor = (curCam: { session_key?: string; raw_cam?: string; cam_map?: Record<string, number> }) => {
+    const skey = curCam.session_key || "";
+    if (!skey) { message.warning("当前视频未解析到场次 session_key"); return; }
+    const rawNum = Number((curCam.raw_cam || "").replace("cam", ""));
+    const grp = rawNum >= 4 && rawNum <= 6 ? [4, 5, 6] : rawNum >= 1 && rawNum <= 3 ? [1, 2, 3] : [rawNum || 1];
+    const base: Record<string, number> = {};
+    for (const c of grp) {
+      base[String(c)] = curCam.cam_map?.[String(c)] ?? c;
+    }
+    setCamCal({ open: true, saving: false, sessionKey: skey, groupCams: grp, mapping: base });
+  };
+  const saveCamCal = async () => {
+    const vals = Object.values(camCal.mapping);
+    if (new Set(vals).size !== vals.length) {
+      message.warning("不同文件名机位不能指向同一个房间，请调整后保存");
+      return;
+    }
+    setCamCal((o) => ({ ...o, saving: true }));
+    try {
+      const payload: Record<number, number> = {};
+      for (const [k, v] of Object.entries(camCal.mapping)) payload[Number(k)] = Number(v);
+      await request.put(`/cam-map/sessions/${encodeURIComponent(camCal.sessionKey)}`, { mapping: payload });
+      message.success(`已全局保存机位校准（${camCal.sessionKey}），正在刷新画面...`);
+      setCamCal((o) => ({ ...o, open: false, saving: false }));
+      if (vidModal.dog && vidModal.ev) {
+        void openVideoFor(vidModal.dog, vidModal.ev, vidModal.list);
+      }
+    } catch (e) {
+      message.error(`保存校准失败：${errMsg(e)}`);
+      setCamCal((o) => ({ ...o, saving: false }));
+    }
+  };
   const [hiddenClips, setHiddenClips] = useState<{ key: string; date: string; site: string; dog_name: string; start_ts: number; start_time?: string; duration_s: number; reason?: string; hidden_at?: string; hidden_by?: string }[]>([]);
   const [hiddenModalOpen, setHiddenModalOpen] = useState<boolean>(false);
   const [dayHealth, setDayHealth] = useState<{ counts: { blank: number; partial: number; broken: number; ok: number }; issues: { site: string; filename: string; verdict: string; dark_frames?: number; sampled?: number }[] } | null>(null);
@@ -3367,6 +3404,22 @@ export default function AppDelivery() {
                   </Button>
                 );
               })()}
+              {canCalibrateCam && vidModal.info && (() => {
+                const cams = vidModal.info.cameras && vidModal.info.cameras.length > 0 ? vidModal.info.cameras : [vidModal.info];
+                const curC = (cams.find((x) => x.camera === vidModal.activeCam) || cams[0]) as { session_key?: string; raw_cam?: string; cam_map?: Record<string, number> } | undefined;
+                if (!curC?.session_key) return null;
+                return (
+                  <Tooltip title="如果当前画面不是这只狗的笼位，点此直接校准本小时场次的机位映射（写入全局机位核对表，立即生效）">
+                    <Button
+                      size="small"
+                      style={{ fontSize: 11, height: 22, padding: "0 8px" }}
+                      onClick={() => openCamCalFor(curC)}
+                    >
+                      🎯 校准机位
+                    </Button>
+                  </Tooltip>
+                );
+              })()}
             </Space>
           ) : "视频复核"
         }
@@ -4123,6 +4176,36 @@ export default function AppDelivery() {
             ]}
           />
         )}
+      </Modal>
+      {/* 全局机位核对校准（作用于当前小时场次，写入 session_cam_maps） */}
+      <Modal
+        title={`机位核对校准（全局生效）`}
+        open={camCal.open}
+        onCancel={() => setCamCal((o) => ({ ...o, open: false }))}
+        onOk={() => void saveCamCal()}
+        okText="保存并刷新画面"
+        confirmLoading={camCal.saving}
+        width={420}
+      >
+        <div style={{ fontSize: 12, color: token.colorTextSecondary, marginBottom: 12 }}>
+          场次：<code>{camCal.sessionKey}</code>
+          <br />
+          调整后将写入全局 <code>session_cam_maps</code>，并同步重挂该小时所有样本与页面（App 交付 / 样本 / 标注 / 审核）。
+        </div>
+        <Space direction="vertical" size={10} style={{ width: "100%" }}>
+          {camCal.groupCams.map((c) => (
+            <div key={c} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+              <span>文件名 <code>cam{c}</code> 实际拍的是：</span>
+              <Select
+                size="small"
+                style={{ width: 130 }}
+                value={camCal.mapping[String(c)] ?? c}
+                onChange={(v) => setCamCal((o) => ({ ...o, mapping: { ...o.mapping, [String(c)]: v } }))}
+                options={camCal.groupCams.map((r) => ({ value: r, label: `${r} 号笼` }))}
+              />
+            </div>
+          ))}
+        </Space>
       </Modal>
     </div>
   );

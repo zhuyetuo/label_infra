@@ -313,10 +313,17 @@ async def locate_video(
         d = diff - base  # 下面的偏移都是相对片段开头
         offset_s = round(max(0.0, d - 3.0), 1)
         end_offset_s = round(max(offset_s + 2.0, d + duration_s + 3.0), 1)
+        _fm = _VID_TS_RE.search(fpath.name)
+        _skey = f"multicam_{_fm.group(1)}_{_fm.group(2)}{_fm.group(3)}" if _fm else ""
+        _raw_cam = (_fm.group(4) or "").lower() if _fm else ""
+        _cmap = _skey_map_cache.get(_skey) if _skey else None
         return {
             "video_url": url,
             "filename": fpath.name,
             "camera": cam,  # 实际拍的房间（已按机位纠正换算），不是文件名里的 cam 号
+            "raw_cam": _raw_cam,
+            "session_key": _skey,
+            "cam_map": {str(k): int(v) for k, v in _cmap.items()} if isinstance(_cmap, dict) else {},
             "imu": matched_imu,
             "offset_s": offset_s,
             "event_offset_s": round(max(0.0, d), 1),
