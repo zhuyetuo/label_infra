@@ -1147,14 +1147,26 @@ async def get_reviews_summary(
     model: str = Query("v11_micro_kd61_b045"),
     gap_mode: str = Query("bridge_short"),
     slice_checkpoints: bool = Query(True),
+    db: AsyncSession = Depends(get_db),
 ):
     import asyncio, time as _t
+    from sqlalchemy import text as _text
     ck = (model, gap_mode, bool(slice_checkpoints))
     now_m = _t.monotonic()
     hit = _REVIEWS_SUMMARY_CACHE.get(ck)
     if hit and (now_m - hit[0]) < _REVIEWS_SUMMARY_TTL_S:
         return ok(hit[1])
     res = await asyncio.to_thread(_compute_reviews_summary_sync, model, gap_mode, slice_checkpoints)
+    # 附带 dogs 表的体型（小/中/大），用于准确率总览按体型分组
+    dog_sizes: dict[str, str] = {}
+    try:
+        rows = (await db.execute(_text("SELECT name, size FROM dogs WHERE name IS NOT NULL AND size IS NOT NULL"))).all()
+        for nm, sz in rows:
+            if nm and sz:
+                dog_sizes[str(nm).strip()] = str(sz).strip()
+    except Exception:
+        pass
+    res = {**res, "dog_sizes": dog_sizes}
     if len(_REVIEWS_SUMMARY_CACHE) > 64:
         _REVIEWS_SUMMARY_CACHE.clear()
     _REVIEWS_SUMMARY_CACHE[ck] = (now_m, res)

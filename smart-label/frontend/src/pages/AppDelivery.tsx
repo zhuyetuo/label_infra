@@ -191,6 +191,7 @@ interface DogReviewSummaryStat {
 }
 
 interface ReviewsSummaryPayload {
+  dog_sizes?: Record<string, string>;
   by_date: Record<string, {
     date: string;
     total_items_saved: number;
@@ -590,7 +591,7 @@ export default function AppDelivery() {
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
 
   // 热力日历视图模式：按月 | 全部
-  const [calMode, setCalMode] = useState<"month" | "all">("month");
+  const [calMode, setCalMode] = useState<"month" | "all" | "accuracy">("month");
   const [activeMonth, setActiveMonth] = useState<string>("");
 
   // 批量推理 & 批量导出状态
@@ -2075,10 +2076,11 @@ export default function AppDelivery() {
             <Segmented
               size="small"
               value={calMode}
-              onChange={(v) => setCalMode(v as "month" | "all")}
+              onChange={(v) => setCalMode(v as "month" | "all" | "accuracy")}
               options={[
                 { label: "按月", value: "month" },
                 { label: `全部 (${visibleDays.length}天)`, value: "all" },
+                { label: "准确率", value: "accuracy" },
               ]}
             />
             <Segmented size="small" value={siteFilter} onChange={(v) => handleSiteChange(String(v))} options={siteOptions} />
@@ -2232,6 +2234,11 @@ export default function AppDelivery() {
             {calMode === "all" && (
               <Text type="secondary" style={{ fontSize: 12 }}>
                 全部 {calData.allDatesDesc.length} 天（点击任意日期展开选狗与预览）
+              </Text>
+            )}
+            {calMode === "accuracy" && (
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                准确率 = 真抓挠 ÷ (真抓挠 + 误报)，不含「不确定」片段；点击任意日期行可跳转查看明细
               </Text>
             )}
           </Space>
@@ -2399,6 +2406,163 @@ export default function AppDelivery() {
               </Tooltip>
             );
           };
+
+          if (calMode === "accuracy") {
+            const FALLBACK_SIZE: Record<string, string> = {
+              bibi: "小", 小满: "小",
+              平安: "中", 久久: "中", 小白1: "中", 富贵: "中", 小黄: "中", 大黑: "中", lulu: "中",
+              奥迪: "大", 小七: "大", 旺财1: "大", 小七1: "大", 巴利: "大",
+            };
+            const sizeOf = (dn: string) => reviewsSummary.dog_sizes?.[dn] || FALLBACK_SIZE[dn] || "中";
+            type Acc = { t: number; f: number; u: number; rev: number; tot: number; dogs: number; dogsDone: number };
+            const mk = (): Acc => ({ t: 0, f: 0, u: 0, rev: 0, tot: 0, dogs: 0, dogsDone: 0 });
+            const add = (a: Acc, st: { true_scratches?: number; false_scratches?: number; unsure_scratches?: number; reviewed_scratches?: number; total_scratches?: number; done?: boolean }) => {
+              a.t += st.true_scratches || 0;
+              a.f += st.false_scratches || 0;
+              a.u += st.unsure_scratches || 0;
+              a.rev += st.reviewed_scratches || 0;
+              a.tot += st.total_scratches || 0;
+              a.dogs += 1;
+              if (st.done) a.dogsDone += 1;
+            };
+            const pctStr = (a: Acc) => {
+              const denom = a.t + a.f;
+              return denom > 0 ? `${((a.t / denom) * 100).toFixed(1)}%` : "—";
+            };
+            const pctNum = (a: Acc) => {
+              const denom = a.t + a.f;
+              return denom > 0 ? (a.t / denom) * 100 : null;
+            };
+            const pctColor = (v: number | null) =>
+              v == null ? token.colorTextTertiary : v >= 90 ? "#52c41a" : v >= 80 ? "#faad14" : "#ff4d4f";
+
+            const gAll = mk(), gBlw = mk(), gYp = mk(), gSmall = mk(), gMidLarge = mk(), gMid = mk(), gLarge = mk();
+            const dayRows: {
+              date: string; all: Acc; blw: Acc; yp: Acc; small: Acc; midLarge: Acc;
+            }[] = [];
+
+            const revDates = Object.keys(reviewsSummary.by_date || {}).sort((a, b) => (a < b ? 1 : -1));
+            for (const dt of revDates) {
+              const dogsObj = reviewsSummary.by_date[dt]?.dogs || {};
+              const dAll = mk(), dBlw = mk(), dYp = mk(), dSmall = mk(), dMidLarge = mk();
+              for (const st of Object.values(dogsObj)) {
+                if (siteFilter !== "__all" && st.site !== siteFilter) continue;
+                if ((st.reviewed_scratches || 0) === 0 && (st.total_scratches || 0) === 0 && !st.done) continue;
+                add(dAll, st);
+                add(gAll, st);
+                if (st.site === "bolangwang") { add(dBlw, st); add(gBlw, st); }
+                else if (st.site === "yingpeng") { add(dYp, st); add(gYp, st); }
+                const sz = sizeOf(st.dog_name);
+                if (sz === "小") { add(dSmall, st); add(gSmall, st); }
+                else {
+                  add(dMidLarge, st); add(gMidLarge, st);
+                  if (sz === "中") add(gMid, st);
+                  else add(gLarge, st);
+                }
+              }
+              if (dAll.rev > 0 || dAll.dogsDone > 0) {
+                dayRows.push({ date: dt, all: dAll, blw: dBlw, yp: dYp, small: dSmall, midLarge: dMidLarge });
+              }
+            }
+
+            const renderCell = (a: Acc, compact = false) => {
+              const v = pctNum(a);
+              if (a.t + a.f === 0) {
+                return a.u > 0
+                  ? <span style={{ fontSize: 11, color: token.colorTextTertiary }}>全不确定 ({a.u})</span>
+                  : <span style={{ fontSize: 11, color: token.colorTextTertiary }}>—</span>;
+              }
+              return (
+                <div style={{ lineHeight: 1.25 }}>
+                  <span style={{ fontWeight: 700, fontSize: compact ? 13 : 14, color: pctColor(v) }}>{pctStr(a)}</span>
+                  <div style={{ fontSize: 11, color: token.colorTextSecondary }}>
+                    真 {a.t} / 误 {a.f}{a.u > 0 ? ` · 不确定 ${a.u}` : ""}
+                  </div>
+                </div>
+              );
+            };
+
+            const cardBox = (title: string, a: Acc, extra?: string) => (
+              <div style={{
+                padding: "10px 12px",
+                borderRadius: 8,
+                border: `1px solid ${token.colorBorderSecondary}`,
+                background: "rgba(255,255,255,0.02)",
+                flex: "1 1 180px",
+                minWidth: 165,
+              }}>
+                <div style={{ fontSize: 12, color: token.colorTextSecondary, marginBottom: 4 }}>{title}</div>
+                <div style={{ fontSize: 22, fontWeight: 700, color: pctColor(pctNum(a)), lineHeight: 1.2 }}>
+                  {pctStr(a)}
+                </div>
+                <div style={{ fontSize: 11, color: token.colorTextSecondary, marginTop: 4 }}>
+                  真 {a.t} / 误 {a.f}（共 {a.t + a.f}）{a.u > 0 ? ` · 不确定 ${a.u}` : ""}
+                </div>
+                {extra && <div style={{ fontSize: 11, color: token.colorTextTertiary, marginTop: 2 }}>{extra}</div>}
+              </div>
+            );
+
+            return (
+              <div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginBottom: 12 }}>
+                  {cardBox("整体准确率", gAll, `已核对 ${dayRows.length} 天 · 完成 ${gAll.dogsDone}/${gAll.dogs} 狗次`)}
+                  {cardBox("博朗旺狗场", gBlw, "含奥迪 / 小七 / 小黄 / 大黑 / 平安 / 富贵 / 旺财1 / 小白1")}
+                  {cardBox("公司影棚", gYp, "含 bibi / 巴利 / lulu / 小满")}
+                  {cardBox("小型犬（小）", gSmall, "bibi / 小满")}
+                  {cardBox("中大型犬（中 / 大）", gMidLarge, `中 ${pctStr(gMid)} (${gMid.t}/${gMid.t + gMid.f}) · 大 ${pctStr(gLarge)} (${gLarge.t}/${gLarge.t + gLarge.f})`)}
+                </div>
+                {dayRows.length === 0 ? (
+                  <div style={{ padding: "24px 0", textAlign: "center", color: token.colorTextSecondary }}>
+                    当前模型下暂无人工复核记录
+                  </div>
+                ) : (
+                  <Table
+                    size="small"
+                    rowKey="date"
+                    pagination={false}
+                    scroll={{ x: 760 }}
+                    dataSource={dayRows}
+                    columns={[
+                      {
+                        title: "日期",
+                        dataIndex: "date",
+                        width: 110,
+                        render: (dt: string) => (
+                          <Button
+                            size="small"
+                            type="link"
+                            style={{ padding: 0, fontWeight: 600 }}
+                            onClick={() => {
+                              const card = calData.byDate.get(dt);
+                              if (card) pickDay(card);
+                            }}
+                          >
+                            {dt}
+                          </Button>
+                        ),
+                      },
+                      {
+                        title: "核对进度",
+                        key: "prog",
+                        width: 110,
+                        render: (_: unknown, r) => (
+                          <span style={{ fontSize: 12 }}>
+                            {r.all.rev}/{r.all.tot} 条
+                            <div style={{ fontSize: 11, color: token.colorTextTertiary }}>{r.all.dogsDone}/{r.all.dogs} 狗完成</div>
+                          </span>
+                        ),
+                      },
+                      { title: "当天整体", key: "all", width: 140, render: (_: unknown, r) => renderCell(r.all) },
+                      { title: "博朗旺", key: "blw", width: 140, render: (_: unknown, r) => renderCell(r.blw, true) },
+                      { title: "影棚", key: "yp", width: 140, render: (_: unknown, r) => renderCell(r.yp, true) },
+                      { title: "小型犬", key: "sm", width: 135, render: (_: unknown, r) => renderCell(r.small, true) },
+                      { title: "中大狗", key: "ml", width: 135, render: (_: unknown, r) => renderCell(r.midLarge, true) },
+                    ]}
+                  />
+                )}
+              </div>
+            );
+          }
 
           if (calMode === "month") {
             return (
