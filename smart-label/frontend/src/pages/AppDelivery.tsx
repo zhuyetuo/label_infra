@@ -724,26 +724,39 @@ export default function AppDelivery() {
   const [hiddenClips, setHiddenClips] = useState<{ key: string; date: string; site: string; dog_name: string; start_ts: number; start_time?: string; duration_s: number; reason?: string; hidden_at?: string; hidden_by?: string }[]>([]);
   const [hiddenModalOpen, setHiddenModalOpen] = useState<boolean>(false);
   type DayHealthIssue = { site: string; filename: string; verdict: string; dark_frames?: number; sampled?: number; start_ts?: number; end_ts?: number; raw_cam?: string; real_cam?: string; error?: string | null };
-  const [dayHealth, setDayHealth] = useState<{ counts: { blank: number; partial: number; broken: number; ok: number }; issues: DayHealthIssue[] } | null>(null);
+  type DayHealthCov = { site: string; real_cam: string; start_ts: number; end_ts: number; verdict: string };
+  const [dayHealth, setDayHealth] = useState<{ counts: { blank: number; partial: number; broken: number; ok: number }; issues: DayHealthIssue[]; coverage?: DayHealthCov[] } | null>(null);
   useEffect(() => {
     if (!selectedDate) { setDayHealth(null); return; }
     let dead = false;
-    request.get<never, { counts: { blank: number; partial: number; broken: number; ok: number }; issues: DayHealthIssue[] }>(
+    request.get<never, { counts: { blank: number; partial: number; broken: number; ok: number }; issues: DayHealthIssue[]; coverage?: DayHealthCov[] }>(
       `/app-delivery/day-video-health?date=${encodeURIComponent(selectedDate)}&site=${encodeURIComponent(siteFilter || "__all")}`
     ).then((r) => { if (!dead) setDayHealth(r); }).catch(() => { if (!dead) setDayHealth(null); });
     return () => { dead = true; };
   }, [selectedDate, siteFilter]);
   const videoIssueOf = (site: string, imuStr: string | undefined, startTs: number): DayHealthIssue | undefined => {
-    if (!dayHealth?.issues?.length) return undefined;
+    if (!dayHealth) return undefined;
     const room = currentRoomOfDog(imuStr);
     if (room == null) return undefined;
     const targetCam = `cam${room}`;
-    return dayHealth.issues.find((it) =>
+    const hit = dayHealth.issues?.find((it) =>
       it.site === site &&
       it.real_cam === targetCam &&
       it.start_ts != null && it.end_ts != null &&
       startTs >= it.start_ts - 2 && startTs <= it.end_ts + 2
     );
+    if (hit) return hit;
+    if (dayHealth.coverage && dayHealth.coverage.length > 0) {
+      const covered = dayHealth.coverage.some((c) =>
+        c.site === site &&
+        c.real_cam === targetCam &&
+        startTs >= c.start_ts - 2 && startTs <= c.end_ts + 2
+      );
+      if (!covered) {
+        return { site, filename: "", verdict: "missing", real_cam: targetCam, start_ts: startTs, end_ts: startTs };
+      }
+    }
+    return undefined;
   };
   const loadHiddenClips = async () => {
     try {
@@ -3623,18 +3636,20 @@ export default function AppDelivery() {
                               </Button>
                               {iss && (
                                 <Tooltip title={
-                                  iss.verdict === "blank"
-                                    ? `全黑/断联（采样 ${iss.dark_frames ?? "?"}/${iss.sampled ?? "?"} 帧全黑）：${iss.filename}`
+                                  iss.verdict === "missing"
+                                    ? `该时段确实没有录制到视频（${iss.real_cam || "未知机位"}）`
+                                    : iss.verdict === "blank"
+                                    ? `已录制但画面全黑/断联（采样 ${iss.dark_frames ?? "?"}/${iss.sampled ?? "?"} 帧全黑）：${iss.filename}`
                                     : iss.verdict === "partial"
                                     ? `该小时部分黑屏（采样 ${iss.dark_frames ?? "?"}/${iss.sampled ?? "?"} 帧全黑）：${iss.filename}`
                                     : `文件损坏（${iss.error || "无法解码"}）：${iss.filename}`
                                 }>
                                   <Tag
-                                    color={iss.verdict === "partial" ? "warning" : "error"}
+                                    color={iss.verdict === "missing" ? "default" : iss.verdict === "partial" ? "warning" : iss.verdict === "broken" ? "magenta" : "error"}
                                     style={{ margin: 0, fontSize: 10, lineHeight: "16px", padding: "0 4px", cursor: "pointer" }}
                                     onClick={() => void openVideoFor(dog, r, videoList)}
                                   >
-                                    {iss.verdict === "partial" ? "部分黑" : iss.verdict === "broken" ? "损坏" : "无画面"}
+                                    {iss.verdict === "missing" ? "未录制" : iss.verdict === "partial" ? "部分黑" : iss.verdict === "broken" ? "损坏" : "黑屏"}
                                   </Tag>
                                 </Tooltip>
                               )}
