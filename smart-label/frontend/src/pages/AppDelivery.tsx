@@ -713,15 +713,28 @@ export default function AppDelivery() {
   };
   const [hiddenClips, setHiddenClips] = useState<{ key: string; date: string; site: string; dog_name: string; start_ts: number; start_time?: string; duration_s: number; reason?: string; hidden_at?: string; hidden_by?: string }[]>([]);
   const [hiddenModalOpen, setHiddenModalOpen] = useState<boolean>(false);
-  const [dayHealth, setDayHealth] = useState<{ counts: { blank: number; partial: number; broken: number; ok: number }; issues: { site: string; filename: string; verdict: string; dark_frames?: number; sampled?: number }[] } | null>(null);
+  type DayHealthIssue = { site: string; filename: string; verdict: string; dark_frames?: number; sampled?: number; start_ts?: number; end_ts?: number; raw_cam?: string; real_cam?: string; error?: string | null };
+  const [dayHealth, setDayHealth] = useState<{ counts: { blank: number; partial: number; broken: number; ok: number }; issues: DayHealthIssue[] } | null>(null);
   useEffect(() => {
     if (!selectedDate) { setDayHealth(null); return; }
     let dead = false;
-    request.get<never, { counts: { blank: number; partial: number; broken: number; ok: number }; issues: { site: string; filename: string; verdict: string; dark_frames?: number; sampled?: number }[] }>(
+    request.get<never, { counts: { blank: number; partial: number; broken: number; ok: number }; issues: DayHealthIssue[] }>(
       `/app-delivery/day-video-health?date=${encodeURIComponent(selectedDate)}&site=${encodeURIComponent(siteFilter || "__all")}`
     ).then((r) => { if (!dead) setDayHealth(r); }).catch(() => { if (!dead) setDayHealth(null); });
     return () => { dead = true; };
   }, [selectedDate, siteFilter]);
+  const videoIssueOf = (site: string, imuStr: string | undefined, startTs: number): DayHealthIssue | undefined => {
+    if (!dayHealth?.issues?.length) return undefined;
+    const room = currentRoomOfDog(imuStr);
+    if (room == null) return undefined;
+    const targetCam = `cam${room}`;
+    return dayHealth.issues.find((it) =>
+      it.site === site &&
+      it.real_cam === targetCam &&
+      it.start_ts != null && it.end_ts != null &&
+      startTs >= it.start_ts - 2 && startTs <= it.end_ts + 2
+    );
+  };
   const loadHiddenClips = async () => {
     try {
       const r = await request.get<never, { items: typeof hiddenClips }>("/app-delivery/hidden-clips");
@@ -3388,13 +3401,36 @@ export default function AppDelivery() {
                         },
                       },
                       {
-                        title: "视频复核", key: "vid", width: 92,
-                        render: (_: unknown, r) => r.class_id === NODATA_CLS ? null : (
-                          <Button size="small" type="link" icon={<VideoCameraOutlined />} style={{ padding: 0 }}
-                            onClick={() => void openVideoFor(dog, r, videoList)}>
-                            看视频
-                          </Button>
-                        ),
+                        title: "视频复核", key: "vid", width: 120,
+                        render: (_: unknown, r) => {
+                          if (r.class_id === NODATA_CLS) return null;
+                          const iss = videoIssueOf(dog.site || data.site || "", r.source_imu, r.start_ts);
+                          return (
+                            <Space size={4}>
+                              <Button size="small" type="link" icon={<VideoCameraOutlined />} style={{ padding: 0 }}
+                                onClick={() => void openVideoFor(dog, r, videoList)}>
+                                看视频
+                              </Button>
+                              {iss && (
+                                <Tooltip title={
+                                  iss.verdict === "blank"
+                                    ? `全黑/断联（采样 ${iss.dark_frames ?? "?"}/${iss.sampled ?? "?"} 帧全黑）：${iss.filename}`
+                                    : iss.verdict === "partial"
+                                    ? `该小时部分黑屏（采样 ${iss.dark_frames ?? "?"}/${iss.sampled ?? "?"} 帧全黑）：${iss.filename}`
+                                    : `文件损坏（${iss.error || "无法解码"}）：${iss.filename}`
+                                }>
+                                  <Tag
+                                    color={iss.verdict === "partial" ? "warning" : "error"}
+                                    style={{ margin: 0, fontSize: 10, lineHeight: "16px", padding: "0 4px", cursor: "pointer" }}
+                                    onClick={() => void openVideoFor(dog, r, videoList)}
+                                  >
+                                    {iss.verdict === "partial" ? "部分黑" : iss.verdict === "broken" ? "损坏" : "无画面"}
+                                  </Tag>
+                                </Tooltip>
+                              )}
+                            </Space>
+                          );
+                        },
                       },
                     ]}
                   />

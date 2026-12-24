@@ -1319,13 +1319,16 @@ async def day_video_health(
     site: str = Query(...),
     db: AsyncSession = Depends(get_db),
 ):
-    """查询某天某场地在 video_checks 中已检测出的黑屏/部分黑屏/损坏小时录像列表。"""
-    from sqlalchemy import text as _text
+    """查询某天某场地在 video_checks 中已检测出的黑屏/部分黑屏/损坏小时录像列表（带起止时间戳与真实机位映射）。"""
+    import json as _j
+    from sqlalchemy import text as _text, select as _select
+    from app.models.session_cam_map import SessionCamMap
     sites = [s for s in ("bolangwang", "yingpeng") if site == "__all" or site == s]
     if not sites:
         sites = [site]
     items: list[dict] = []
     counts: dict[str, int] = {"blank": 0, "partial": 0, "broken": 0, "ok": 0}
+
     for st in sites:
         dpath = svc._day_dir_for(date, st)
         if not dpath:
@@ -1335,20 +1338,57 @@ async def day_video_health(
             _text("SELECT path, verdict, dark_frames, sampled, duration_sec, error FROM video_checks WHERE path LIKE :p ORDER BY path"),
             {"p": pat},
         )).all()
+        skeys = set()
+        parsed = []
         for r in rows:
             m = r._mapping
+            fname = m["path"].rsplit("/", 1)[-1]
+            mv = _VID_TS_RE.search(fname)
+            if not mv:
+                continue
+            skey = f"multicam_{mv.group(1)}_{mv.group(2)}{mv.group(3)}"
+            skeys.add(skey)
+            dt = datetime.strptime(mv.group(1) + mv.group(2), "%Y%m%d%H%M%S").replace(tzinfo=_TZ_CN)
+            v_start = dt.timestamp() + int(mv.group(3)) / 1000.0
+            dur = float(m["duration_sec"] or 3600.0)
+            raw_cam = (mv.group(4) or "").lower()
+            parsed.append((m, fname, skey, v_start, v_start + dur, raw_cam))
+
+        cam_maps: dict[str, dict] = {}
+        if skeys:
+            mrows = (await db.execute(
+                _select(SessionCamMap.session_key, SessionCamMap.mapping)
+                .where(SessionCamMap.session_key.in_(skeys))
+            )).all()
+            for sk, mp in mrows:
+                if isinstance(mp, str):
+                    try:
+                        mp = _j.loads(mp)
+                    except Exception:
+                        mp = {}
+                cam_maps[sk] = mp if isinstance(mp, dict) else {}
+
+        for m, fname, skey, vs, ve, raw_cam in parsed:
             v = str(m["verdict"] or "")
             if v in counts:
                 counts[v] += 1
             if v and v != "ok":
+                rc_num = raw_cam[3:] if raw_cam.startswith("cam") else ""
+                mp = cam_maps.get(skey) or {}
+                mapped = mp.get(rc_num, mp.get(int(rc_num)) if rc_num.isdigit() else None)
+                real_cam = f"cam{mapped}" if mapped is not None else raw_cam
                 items.append({
                     "site": st,
-                    "filename": m["path"].rsplit("/", 1)[-1],
+                    "filename": fname,
                     "verdict": v,
                     "dark_frames": m["dark_frames"],
                     "sampled": m["sampled"],
                     "duration_sec": m["duration_sec"],
                     "error": m["error"],
+                    "start_ts": round(vs, 1),
+                    "end_ts": round(ve, 1),
+                    "raw_cam": raw_cam,
+                    "real_cam": real_cam,
                 })
     return ok({"date": date, "site": site, "counts": counts, "issues": items})
 
