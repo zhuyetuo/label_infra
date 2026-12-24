@@ -502,7 +502,8 @@ export default function AppDelivery() {
     const g = searchParams.get("gap");
     return g === "strict" || g === "smooth_demo" ? g : "bridge_short";
   });
-  const [edgeModel, setEdgeModel] = useState<string>(() => searchParams.get("model") || "v11_micro_kd61_b045");
+  const DEFAULT_MODEL = "srv:edge_m2m_16s_3ax_ssl_best@viterbi_strict";
+  const [edgeModel, setEdgeModel] = useState<string>(() => searchParams.get("model") || DEFAULT_MODEL);
   const PROD_MODEL = "v11_micro_kd61_b045";
   const isTestModel = edgeModel !== PROD_MODEL;
   const [cmpOpen, setCmpOpen] = useState<Record<string, boolean>>({});
@@ -1257,7 +1258,7 @@ export default function AppDelivery() {
     if (selectedDate) next.set("date", selectedDate);
     if (siteFilter && siteFilter !== "__all") next.set("site", siteFilter);
     if (activeDog) next.set("dog", activeDog);
-    if (edgeModel && edgeModel !== "v11_micro_kd61_b045") next.set("model", edgeModel);
+    if (edgeModel && edgeModel !== DEFAULT_MODEL) next.set("model", edgeModel);
     if (gapMode !== "bridge_short") next.set("gap", gapMode);
     const openSeq = vidModal.open && vidModal.ev ? vidModal.ev.seq : pendingSeqRef.current;
     if (openSeq != null && Number.isFinite(openSeq)) next.set("seq", String(openSeq));
