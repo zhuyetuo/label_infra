@@ -4299,7 +4299,7 @@ export default function AppDelivery() {
                         </div>
                         {pv ? (
                           <video
-                            ref={(el) => { camCalRefs.current[c] = el; }}
+                            ref={(el) => { camCalRefs.current[c] = el; if (isSelectedForDog || (!camCalWaveRef.current && targetRoom == null)) camCalWaveRef.current = el; }}
                             key={pv.video_url}
                             src={pv.video_url}
                             muted
