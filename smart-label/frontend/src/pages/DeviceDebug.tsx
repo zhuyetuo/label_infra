@@ -57,7 +57,9 @@ export default function DeviceDebug() {
   const [status, setStatus] = useState<"idle" | "connecting" | "connected">("idle");
   const [devName, setDevName] = useState<string>("");
   const [autoAck, setAutoAck] = useState(true);
-  const [showGyro, setShowGyro] = useState(false);
+  const [axisMode, setAxisMode] = useState<"3ax" | "6ax" | "gyro">("3ax");
+  const [hasGyro, setHasGyro] = useState(false);
+  const showGyro = axisMode === "gyro";
   const [log, setLog] = useState<string[]>([]);
   const [behav, setBehav] = useState<{ cls: number; conf: number; at: number } | null>(null);
   const [info5515, setInfo5515] = useState<Pc5515Info | null>(null);
@@ -672,30 +674,70 @@ export default function DeviceDebug() {
       const pts = byDev
         ? samples.current.filter((s) => s.dev != null && s.dev >= lastS.dev! - PLOT_S * 1000)
         : samples.current.filter((s) => s.host >= now - PLOT_S * 1000);
+      const gyroPresent = pts.some((s) => s.gx != null || s.gy != null || s.gz != null);
+      setHasGyro(gyroPresent);
       setSessView({ ...sess.current });
       if (u) {
         const xs = pts.map((s) => (byDev ? (s.dev! - lastS.dev!) / 1000 : (s.host - now) / 1000));
-        const g = showGyro;
-        u.setData([xs, pts.map((s) => (g ? s.gx ?? 0 : s.ax)), pts.map((s) => (g ? s.gy ?? 0 : s.ay)), pts.map((s) => (g ? s.gz ?? 0 : s.az))]);
+        if (axisMode === "6ax" && gyroPresent) {
+          u.setData([
+            xs,
+            pts.map((s) => s.ax),
+            pts.map((s) => s.ay),
+            pts.map((s) => s.az),
+            pts.map((s) => s.gx ?? 0),
+            pts.map((s) => s.gy ?? 0),
+            pts.map((s) => s.gz ?? 0),
+          ]);
+        } else {
+          const g = showGyro && gyroPresent;
+          u.setData([xs, pts.map((s) => (g ? s.gx ?? 0 : s.ax)), pts.map((s) => (g ? s.gy ?? 0 : s.ay)), pts.map((s) => (g ? s.gz ?? 0 : s.az))]);
+        }
       }
     }, 1000);
     return () => window.clearInterval(t);
-  }, [expectHz, kind, status, showGyro]);
+  }, [expectHz, kind, status, showGyro, axisMode]);
 
   useEffect(() => {
     if (!plotEl.current) return;
+    const is6 = axisMode === "6ax" && hasGyro;
     const u = new uPlot({
       width: plotEl.current.clientWidth || 800, height: 240, legend: { show: true },
-      scales: { x: { time: false, range: [-PLOT_S, 0] } },
-      axes: [{ stroke: token.colorTextSecondary, grid: { stroke: token.colorBorderSecondary } },
-        { stroke: token.colorTextSecondary, grid: { stroke: token.colorBorderSecondary } }],
-      series: [{ label: "秒" }, { label: "X", stroke: "#ff7875", width: 1.5 }, { label: "Y", stroke: "#95de64", width: 1.5 }, { label: "Z", stroke: "#69b1ff", width: 1.5 }],
-    }, [[], [], [], []], plotEl.current);
+      scales: is6
+        ? { x: { time: false, range: [-PLOT_S, 0] }, y: { auto: true }, gy: { auto: true } }
+        : { x: { time: false, range: [-PLOT_S, 0] } },
+      axes: is6
+        ? [
+            { stroke: token.colorTextSecondary, grid: { stroke: token.colorBorderSecondary } },
+            { scale: "y", stroke: token.colorTextSecondary, grid: { stroke: token.colorBorderSecondary }, size: 46 },
+            { scale: "gy", side: 1, stroke: "#ffa940", grid: { show: false }, size: 54 },
+          ]
+        : [
+            { stroke: token.colorTextSecondary, grid: { stroke: token.colorBorderSecondary } },
+            { stroke: token.colorTextSecondary, grid: { stroke: token.colorBorderSecondary } },
+          ],
+      series: is6
+        ? [
+            { label: "秒" },
+            { label: "AX", stroke: "#ff7875", width: 1.5, scale: "y" },
+            { label: "AY", stroke: "#95de64", width: 1.5, scale: "y" },
+            { label: "AZ", stroke: "#69b1ff", width: 1.5, scale: "y" },
+            { label: "GX", stroke: "#ffa940", width: 1.2, dash: [4, 3], scale: "gy" },
+            { label: "GY", stroke: "#b37feb", width: 1.2, dash: [4, 3], scale: "gy" },
+            { label: "GZ", stroke: "#36cfc9", width: 1.2, dash: [4, 3], scale: "gy" },
+          ]
+        : [
+            { label: "秒" },
+            { label: "X", stroke: "#ff7875", width: 1.5 },
+            { label: "Y", stroke: "#95de64", width: 1.5 },
+            { label: "Z", stroke: "#69b1ff", width: 1.5 },
+          ],
+    }, is6 ? [[], [], [], [], [], [], []] : [[], [], [], []], plotEl.current);
     plot.current = u;
     const ro = new ResizeObserver(() => u.setSize({ width: plotEl.current!.clientWidth, height: 240 }));
     ro.observe(plotEl.current);
     return () => { ro.disconnect(); u.destroy(); plot.current = null; };
-  }, [token.colorTextSecondary, token.colorBorderSecondary]);
+  }, [token.colorTextSecondary, token.colorBorderSecondary, axisMode, hasGyro]);
 
   const download = () => {
     const rows = rec.current ?? [];
@@ -911,10 +953,23 @@ export default function DeviceDebug() {
       <Row gutter={12}>
         <Col xs={24} xl={16} style={{ display: "flex", flexDirection: "column" }}>
           <Card size="small" title={`波形（最近 ${PLOT_S} 秒）`} style={{ flex: 1 }}
-            extra={kind === "wit" && <Checkbox checked={showGyro} onChange={(e) => setShowGyro(e.target.checked)}>看角速度</Checkbox>}>
+            extra={(hasGyro || kind === "wit" || kind === "wit_srv") && (
+              <Segmented size="small" value={axisMode} onChange={(v) => setAxisMode(v as "3ax" | "6ax" | "gyro")}
+                options={[
+                  { value: "3ax", label: "3轴加速度" },
+                  { value: "6ax", label: "6轴同显", disabled: !hasGyro },
+                  { value: "gyro", label: "3轴角速度", disabled: !hasGyro },
+                ]} />
+            )}>
             <div ref={plotEl} style={{ width: "100%" }} />
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              {kind === "pc" ? "加速度（g），来自 0x08 原始采样镜像" : showGyro ? "角速度（°/s）" : "加速度（g）"} · 已收 {count} 个样本
+              {kind === "pc"
+                ? "加速度（g），来自 0x08 原始采样镜像"
+                : axisMode === "6ax" && hasGyro
+                ? "左轴：加速度 AX/AY/AZ（g，实线） · 右轴：角速度 GX/GY/GZ（°/s，虚线）"
+                : showGyro && hasGyro
+                ? "角速度（°/s）"
+                : "加速度（g）"} · 已收 {count} 个样本
             </Typography.Text>
             {noRawHint && (
               <Alert type="info" showIcon style={{ marginTop: 8 }}
