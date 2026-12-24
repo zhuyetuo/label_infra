@@ -634,6 +634,7 @@ export default function AppDelivery() {
     }
   };
   const camCalRefs = useRef<Record<number, HTMLVideoElement | null>>({});
+  const camCalWaveRef = useRef<HTMLVideoElement | null>(null);
   const CAGE_LABEL: Record<number, string> = {
     1: "1号笼（奥迪）", 2: "2号笼（大黑/小黄）", 3: "3号笼（平安）",
     4: "4号笼（富贵）", 5: "5号笼（旺财1）", 6: "6号笼（小白1）",
@@ -4355,6 +4356,39 @@ export default function AppDelivery() {
                   })}
                 </div>
               )}
+              {vidModal.ev && vidModal.dog && (() => {
+                const _selKey = targetRoom != null
+                  ? Object.keys(camCal.mapping).find((k) => camCal.mapping[k] === targetRoom)
+                  : undefined;
+                const _pv = (_selKey ? camCal.previews.find((x) => x.raw_cam === `cam${_selKey}`) : undefined) || camCal.previews[0];
+                const _evT0 = vidModal.ev.start_ts;
+                const _evDur = vidModal.ev.duration_s;
+                const _ws = _pv ? Math.max(_evT0 - 3, _evT0 - _pv.event_offset_s) : _evT0 - 3;
+                const _we = _pv ? _evT0 + _evDur + 3 : _evT0 + _evDur + 3;
+                const _t0 = _pv ? _evT0 - _pv.event_offset_s : _evT0 - 3;
+                if (_selKey && camCalRefs.current[Number(_selKey)]) {
+                  camCalWaveRef.current = camCalRefs.current[Number(_selKey)];
+                } else if (_pv) {
+                  const _n = Number(_pv.raw_cam.replace("cam", ""));
+                  camCalWaveRef.current = camCalRefs.current[_n] || null;
+                }
+                return (
+                  <div style={{ marginTop: 12, paddingTop: 10, borderTop: `1px solid ${token.colorBorderSecondary}` }}>
+                    <DeliveryImuWave
+                      date={vidModal.ev.start_time?.slice(0, 10) || data?.date || ""}
+                      site={vidModal.dog.site || data?.site || ""}
+                      imu={vidModal.ev.source_imu || ""}
+                      winStartTs={_ws}
+                      winEndTs={_we}
+                      evStartTs={_evT0}
+                      evDurS={_evDur}
+                      videoT0={_t0}
+                      videoRef={camCalWaveRef}
+                      color={CLS_COLORS[vidModal.ev.class_id]}
+                    />
+                  </div>
+                );
+              })()}
             </>
           );
         })()}
