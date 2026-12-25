@@ -1234,6 +1234,74 @@ async def get_reviews_summary(
         return ok(out)
 
 
+
+
+_MODEL_SHORT_LABEL = {
+    "v11_micro_kd61_b045": "正式v11",
+    "srv:edge_m2m_16s_3ax_mlgate_d48@viterbi_strict": "MLG-d48",
+    "srv:edge_m2m_16s_3ax_mlgate_d32@viterbi_strict": "MLG-d32",
+    "srv:edge_m2m_16s_3ax_ssl_best@viterbi_strict": "SSL-d48",
+    "srv:edge_m2m_16s_3ax_ssl_d32@viterbi_strict": "SSL-d32",
+    "srv:srv_m2m_16s_6ax_mstcnpp@viterbi_strict": "6ax-MS",
+    "srv:srv_m2m_16s_6ax_ens@viterbi_strict": "6ax-ENS",
+}
+_PENDING_BY_MODEL_CACHE: list = [0.0, None]
+_PENDING_BY_MODEL_REFRESHING: list = [False]
+
+
+def _compute_pending_by_model_sync(gap_mode: str = "bridge_short", slice_checkpoints: bool = True) -> dict:
+    by_date: dict[str, list[dict]] = {}
+    for m in svc.ALL_AUTO_DAILY_MODELS:
+        res = _compute_reviews_summary_sync(m, gap_mode, slice_checkpoints)
+        lbl = _MODEL_SHORT_LABEL.get(m, m.replace("srv:", "").split("@")[0])
+        for ds, dobj in (res.get("by_date") or {}).items():
+            dogs = (dobj or {}).get("dogs") or {}
+            tot = sum(int(v.get("total_scratches") or 0) for v in dogs.values())
+            rev = sum(int(v.get("reviewed_scratches") or 0) for v in dogs.values())
+            pend = max(0, tot - rev)
+            if tot > 0 and pend > 0:
+                by_date.setdefault(ds, []).append({
+                    "model": m,
+                    "label": lbl,
+                    "pending": pend,
+                    "total": tot,
+                })
+    for ds in by_date:
+        by_date[ds].sort(key=lambda x: x["pending"], reverse=True)
+    return {"by_date": by_date}
+
+
+async def _refresh_pending_by_model_bg() -> None:
+    import asyncio, time as _t
+    try:
+        out = await asyncio.to_thread(_compute_pending_by_model_sync)
+        _PENDING_BY_MODEL_CACHE[0] = _t.monotonic()
+        _PENDING_BY_MODEL_CACHE[1] = out
+    except Exception:
+        pass
+    finally:
+        _PENDING_BY_MODEL_REFRESHING[0] = False
+
+
+@router.get("/reviews/pending-by-model")
+async def get_pending_by_model():
+    import asyncio, time as _t
+    now_m = _t.monotonic()
+    if _PENDING_BY_MODEL_CACHE[1] is not None:
+        age = now_m - _PENDING_BY_MODEL_CACHE[0]
+        if age < 180.0:
+            return ok(_PENDING_BY_MODEL_CACHE[1])
+        if age < 900.0:
+            if not _PENDING_BY_MODEL_REFRESHING[0]:
+                _PENDING_BY_MODEL_REFRESHING[0] = True
+                asyncio.create_task(_refresh_pending_by_model_bg())
+            return ok(_PENDING_BY_MODEL_CACHE[1])
+    out = await asyncio.to_thread(_compute_pending_by_model_sync)
+    _PENDING_BY_MODEL_CACHE[0] = _t.monotonic()
+    _PENDING_BY_MODEL_CACHE[1] = out
+    return ok(out)
+
+
 # 自定义快捷标签（持久化到 NAS 共享目录，跨浏览器/刷新永久保留）
 _CUSTOM_TAGS_FILE = REVIEWS_DIR / "_custom_tags.json"
 

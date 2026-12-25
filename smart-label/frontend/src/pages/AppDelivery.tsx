@@ -629,6 +629,7 @@ export default function AppDelivery() {
   const [autoDailySaving, setAutoDailySaving] = useState<boolean>(false);
   const prevAutoDailyRunningRef = useRef<boolean>(false);
   const loadDaysReqRef = useRef<number>(0);
+  const [pendingByModel, setPendingByModel] = useState<Record<string, { model: string; label: string; pending: number; total: number }[]>>({});
 
   const userRole = useAuthStore((s) => s.userInfo?.role);
   const isSuper = userRole === "super_admin";
@@ -1842,6 +1843,7 @@ export default function AppDelivery() {
     void loadDays(Boolean(selectedDate));
     void fetchBatchStatus();
     void fetchAutoDaily();
+    void request.get<never, { by_date: typeof pendingByModel }>("/app-delivery/reviews/pending-by-model").then((r) => setPendingByModel(r?.by_date || {})).catch(() => {});
     void loadCustomTags();
   }, []);
 
@@ -2626,6 +2628,21 @@ export default function AppDelivery() {
                       </>
                     )}
                     {tipLines.map((ln, i) => <div key={i}>{ln}</div>)}
+                    {isAll && (() => {
+                      const list = pendingByModel[dt] || [];
+                      if (list.length === 0) {
+                        return (
+                          <div style={{ marginTop: 4, paddingTop: 4, borderTop: "1px solid rgba(255,255,255,0.16)", color: "#95de64" }}>
+                            全部已推理模型均已核完 ✓
+                          </div>
+                        );
+                      }
+                      return (
+                        <div style={{ marginTop: 4, paddingTop: 4, borderTop: "1px solid rgba(255,255,255,0.16)", color: "#ffd591" }}>
+                          待核模型（{list.length}）：{list.map((m) => `${m.label}(剩${m.pending})`).join("、")}
+                        </div>
+                      );
+                    })()}
                   </div>
                 }
               >
