@@ -491,6 +491,219 @@ function Timeline24h({
   );
 }
 
+
+interface TriStageContext {
+  winStartTs: number;
+  winEndTs: number;
+  prePadS: number;
+  postPadS: number;
+  stage1StartTs: number;
+  stage2StartTs: number;
+  stage3StartTs: number;
+  stage1Title: string;
+  stage1Sub: string;
+  stage2Title: string;
+  stage2Sub: string;
+  stage3Title: string;
+  stage3Sub: string;
+  stage3Color: string;
+  zones: Array<{ startTs: number; endTs: number; fill: string; border?: string; label?: string; textColor?: string }>;
+}
+
+function buildTriStageContext(
+  allEvents: DeliveryEvent[],
+  ev: DeliveryEvent,
+  mode: "std" | "wide",
+): TriStageContext {
+  const preSpan = mode === "wide" ? 60 : 20;
+  const postSpan = mode === "wide" ? 60 : 25;
+  const evs = [...allEvents].sort((a, b) => a.start_ts - b.start_ts);
+  const idx = evs.findIndex((e) => e.seq === ev.seq);
+
+  // 1) 向前找同一次痒醒簇的最早抓挠 & 前序睡眠段
+  let firstScStart = ev.start_ts;
+  let preSleepEnd: number | null = null;
+  let preSleepTotalS = 0;
+  if (idx >= 0) {
+    for (let j = idx - 1; j >= 0; j--) {
+      const pe = evs[j];
+      const peEnd = pe.start_ts + pe.duration_s;
+      if (firstScStart - peEnd > 180) break;
+      if (pe.class_id === 3 && firstScStart - peEnd <= 25 && preSleepEnd === null) {
+        firstScStart = pe.start_ts;
+        continue;
+      }
+      if (pe.sleep) {
+        if (preSleepEnd === null) preSleepEnd = peEnd;
+        preSleepTotalS += pe.duration_s;
+      } else if (preSleepEnd !== null && pe.duration_s > 60) {
+        break;
+      }
+    }
+  }
+
+  // 2) 向后合并同一次痒醒簇内 ≤25s 紧邻的连续抓挠（例如 #882 挠4s → 动13s → #884 再挠5s）
+  let lastScEnd = ev.start_ts + ev.duration_s;
+  let clusterScCnt = 1;
+  let clusterScDur = ev.duration_s;
+  const clusterSeqs: number[] = [ev.seq];
+  if (idx >= 0) {
+    for (let j = idx - 1; j >= 0; j--) {
+      const pe = evs[j];
+      if (pe.start_ts + pe.duration_s < firstScStart) break;
+      if (pe.class_id === 3 && pe.seq !== ev.seq) {
+        clusterScCnt++;
+        clusterScDur += pe.duration_s;
+        clusterSeqs.unshift(pe.seq);
+      }
+    }
+    for (let j = idx + 1; j < evs.length; j++) {
+      const ne = evs[j];
+      if (ne.start_ts - lastScEnd > 25) break;
+      if (ne.sleep && ne.duration_s >= 20) break;
+      if (ne.class_id === 3) {
+        lastScEnd = ne.start_ts + ne.duration_s;
+        clusterScCnt++;
+        clusterScDur += ne.duration_s;
+        clusterSeqs.push(ne.seq);
+      }
+    }
+  }
+
+  // 计算三段合并播放起止时间：确保一定覆盖「睡前静息段 + 唤醒抬头过渡 + 抓挠全段 + 挠后状态段」
+  const anchorPre = preSleepEnd !== null ? Math.min(firstScStart, preSleepEnd) : firstScStart;
+  const winStartTs = Math.max(ev.start_ts - 160, anchorPre - preSpan);
+  const winEndTs = Math.min(ev.start_ts + ev.duration_s + 160, lastScEnd + postSpan);
+  const prePadS = Math.max(0, Math.ceil(ev.start_ts - winStartTs));
+  const postPadS = Math.max(0, Math.ceil(winEndTs - (ev.start_ts + ev.duration_s)));
+
+  // 3) 统计挠后 90s 内的真实去向（恢复睡眠 vs 安静趴卧 vs 彻底醒来活动）
+  let postSleepS = 0;
+  let postRestS = 0;
+  let postActS = 0;
+  let firstResumeSleepGap: number | null = null;
+  for (const ne of evs) {
+    const neEnd = ne.start_ts + ne.duration_s;
+    if (neEnd <= lastScEnd) continue;
+    if (ne.start_ts >= lastScEnd + Math.max(postSpan, 90)) break;
+    const ov = Math.max(0, Math.min(neEnd, lastScEnd + Math.max(postSpan, 90)) - Math.max(ne.start_ts, lastScEnd));
+    if (ne.sleep) {
+      postSleepS += ov;
+      if (firstResumeSleepGap === null && ne.duration_s >= 15) {
+        firstResumeSleepGap = Math.max(0, Math.round(ne.start_ts - lastScEnd));
+      }
+    } else if (ne.class_id === 1) {
+      postRestS += ov;
+    } else if (ne.class_id === 2) {
+      postActS += ov;
+    }
+  }
+
+  const shownPreS = Math.max(1, Math.round(firstScStart - winStartTs));
+  const stage1Title = preSleepTotalS >= 60
+    ? `🛌 ① 睡前状态：连续熟睡 ${(preSleepTotalS / 60).toFixed(1)}min`
+    : preSleepTotalS > 0
+      ? `🛌 ① 睡前状态：睡眠 ${Math.round(preSleepTotalS)}s`
+      : `😌 ① 挠前状态（前 ${shownPreS}s）`;
+  const stage1Sub = preSleepEnd !== null && firstScStart > preSleepEnd
+    ? `含睡末 ${Math.max(1, Math.round(preSleepEnd - winStartTs))}s + 抬头唤醒 ${Math.round(firstScStart - preSleepEnd)}s`
+    : `展示挠前 ${shownPreS}s 画面与呼吸波形`;
+
+  const stage2Title = clusterScCnt > 1
+    ? `🐾 ② 抓挠打断：连挠 ${clusterScCnt} 段（共 ${Math.round(clusterScDur)}s）`
+    : `🐾 ② 抓挠打断：#${ev.seq}（${Math.round(ev.duration_s)}s）`;
+  const stage2Sub = clusterScCnt > 1
+    ? `包含 ${clusterSeqs.map((s) => `#${s}`).join(" + ")}`
+    : `置信度 ${ev.confidence}% · 核对是否真爪挠`;
+
+  let stage3Title = "🏃 ③ 挠后去向：彻底醒来活动";
+  let stage3Sub = `挠后活动 ${Math.round(postActS)}s，未立即复睡`;
+  let stage3Color = "#faad14";
+  if (firstResumeSleepGap !== null || postSleepS >= 15) {
+    stage3Title = "🛌 ③ 挠后去向：重新入睡";
+    stage3Sub = firstResumeSleepGap && firstResumeSleepGap > 2
+      ? `动了 ${firstResumeSleepGap}s 后趴回继续睡觉`
+      : "挠完直接趴回继续睡觉";
+    stage3Color = "#95de64";
+  } else if (postRestS > postActS && postRestS >= 10) {
+    stage3Title = "😌 ③ 挠后去向：清醒趴卧休息";
+    stage3Sub = `安静休息 ${Math.round(postRestS)}s（未达深睡静息）`;
+    stage3Color = "#5cdbd3";
+  }
+
+  // 4) 生成波形底部真实事件分区色带
+  const rawZones: TriStageContext["zones"] = [];
+  for (const item of evs) {
+    const iEnd = item.start_ts + item.duration_s;
+    if (iEnd <= winStartTs) continue;
+    if (item.start_ts >= winEndTs) break;
+    const zs = Math.max(winStartTs, item.start_ts);
+    const ze = Math.min(winEndTs, iEnd);
+    if (ze <= zs) continue;
+    if (item.class_id === 3) {
+      rawZones.push({
+        startTs: zs,
+        endTs: ze,
+        fill: "rgba(255,77,79,0.28)",
+        border: "rgba(255,120,117,0.85)",
+        label: `🐾 抓挠 #${item.seq}`,
+        textColor: "#ffccc7",
+      });
+    } else if (item.sleep) {
+      rawZones.push({
+        startTs: zs,
+        endTs: ze,
+        fill: "rgba(146,84,222,0.22)",
+        label: "🛌 睡眠",
+        textColor: "#efdbff",
+      });
+    } else if (item.class_id === 2) {
+      rawZones.push({
+        startTs: zs,
+        endTs: ze,
+        fill: "rgba(250,173,20,0.12)",
+        label: "🏃 活动",
+        textColor: "#ffe58f",
+      });
+    } else if (item.class_id === 1) {
+      rawZones.push({
+        startTs: zs,
+        endTs: ze,
+        fill: "rgba(54,207,201,0.12)",
+        label: "😌 静息",
+        textColor: "#b5f5ec",
+      });
+    }
+  }
+  const zones: TriStageContext["zones"] = [];
+  for (const z of rawZones) {
+    const prev = zones[zones.length - 1];
+    if (prev && !z.border && !prev.border && prev.label === z.label && z.startTs - prev.endTs <= 1.5) {
+      prev.endTs = z.endTs;
+    } else {
+      zones.push({ ...z });
+    }
+  }
+
+  return {
+    winStartTs,
+    winEndTs,
+    prePadS,
+    postPadS,
+    stage1StartTs: winStartTs,
+    stage2StartTs: firstScStart,
+    stage3StartTs: lastScEnd,
+    stage1Title,
+    stage1Sub,
+    stage2Title,
+    stage2Sub,
+    stage3Title,
+    stage3Sub,
+    stage3Color,
+    zones,
+  };
+}
+
 export default function AppDelivery() {
   const { token } = theme.useToken();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -856,6 +1069,12 @@ export default function AppDelivery() {
   }>({ open: false, loading: false, dog: null, ev: null, list: [], idx: -1, activeCam: "", info: null, err: null });
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const videoWrapRef = useRef<HTMLDivElement | null>(null);
+  const [triCtxMode, setTriCtxMode] = useState<"off" | "std" | "wide">("off");
+  const triCtxModeRef = useRef<"off" | "std" | "wide">("off");
+  const updateTriCtxMode = (m: "off" | "std" | "wide") => {
+    triCtxModeRef.current = m;
+    setTriCtxMode(m);
+  };
   const [vidZoom, setVidZoom] = useState<number>(1);
   // 看视频默认循环本段（事件前后各 3s），关掉的话记住
   const [loopSeg, setLoopSeg] = useState(() => localStorage.getItem(LOOP_KEY) !== "0");
@@ -1217,10 +1436,10 @@ export default function AppDelivery() {
   // 点「下一条」/下一行看视频就不用再等（第一次播放慢主要是网速 + NAS 冷读）
   const locCacheRef = useRef(new Map<string, { at: number; pr: Promise<LocateInfo> }>());
   const blobUrlRef = useRef(new Map<string, string>());
-  const locateEv = (dog: DogDelivery, ev: DeliveryEvent): Promise<LocateInfo> => {
+  const locateEv = (dog: DogDelivery, ev: DeliveryEvent, prePadS = 0, postPadS = 0): Promise<LocateInfo> => {
     const date = ev.start_time?.slice(0, 10) || data?.date || "";
     const site = dog.site || data?.site || "";
-    const key = `${date}|${site}|${dog.dog_name}|${ev.start_ts}|${ev.duration_s}|${ev.source_imu || ""}`;
+    const key = `${date}|${site}|${dog.dog_name}|${ev.start_ts}|${ev.duration_s}|${ev.source_imu || ""}|${prePadS}|${postPadS}`;
     const hit = locCacheRef.current.get(key);
     // 视频链接签名 30 分钟过期，缓存只用 20 分钟内的
     let pr = hit && Date.now() - hit.at < 20 * 60 * 1000 ? hit.pr : undefined;
@@ -1233,6 +1452,8 @@ export default function AppDelivery() {
           duration_s: ev.duration_s,
           imu: ev.source_imu || "",
           fallback_imus: dog.source_imus.join(","),
+          ...(prePadS > 0 ? { pre_pad_s: prePadS } : {}),
+          ...(postPadS > 0 ? { post_pad_s: postPadS } : {}),
         },
         silent: true,
       } as never);
@@ -1276,13 +1497,28 @@ export default function AppDelivery() {
       .catch(() => {});
   };
 
-  const openVideoFor = async (dog: DogDelivery, ev: DeliveryEvent, filteredList: DeliveryEvent[], hasPayload = false) => {
+  const openVideoFor = async (
+    dog: DogDelivery,
+    ev: DeliveryEvent,
+    filteredList: DeliveryEvent[],
+    hasPayload = false,
+    ctxModeOverride?: "off" | "std" | "wide",
+  ) => {
     if (!data && !hasPayload) return;
+    const effMode = ctxModeOverride !== undefined
+      ? ctxModeOverride
+      : vidModal.open
+        ? triCtxModeRef.current
+        : "off";
+    if (effMode !== triCtxModeRef.current) {
+      updateTriCtxMode(effMode);
+    }
+    const tri = effMode !== "off" ? buildTriStageContext(dog.events || [], ev, effMode) : null;
     const idx = filteredList.findIndex((x) => x.seq === ev.seq);
     const sameDogOpen = vidModal.open && vidModal.dog?.dog_name === dog.dog_name && (vidModal.dog?.site || "") === (dog.site || "");
     setVidModal((old) => ({ open: true, loading: true, dog, ev, list: filteredList, idx, activeCam: sameDogOpen ? old.activeCam : "", info: null, err: null }));
     try {
-      const info = await locateEv(dog, ev);
+      const info = await locateEv(dog, ev, tri ? tri.prePadS : 0, tri ? tri.postPadS : 0);
       // 这条拿到后，预取下一条（和上一条）
       prefetchEv(dog, filteredList[idx + 1]);
       prefetchEv(dog, filteredList[idx - 1]);
@@ -1992,7 +2228,7 @@ export default function AppDelivery() {
   const openClipFromItch = async (
     dt: string,
     dogKey: string,
-    opts?: { seq?: number; filterSeqs?: number[] },
+    opts?: { seq?: number; filterSeqs?: number[]; triStage?: boolean },
   ) => {
     const card = calData.byDate.get(dt);
     if (!card) {
@@ -2035,7 +2271,7 @@ export default function AppDelivery() {
     const exactEv = opts?.seq != null ? scList.find((e) => e.seq === opts.seq) : undefined;
     const targetEv =
       exactEv ?? playPool.reduce((best, cur) => (cur.duration_s > best.duration_s ? cur : best), playPool[0]);
-    void openVideoFor(dog, targetEv, playPool, true);
+    void openVideoFor(dog, targetEv, playPool, true, opts?.triStage ? "std" : "off");
   };
 
   // 热力日历数据：按月（标准 7 列月历） / 全部（所有有数据的日期紧凑方块）
@@ -2696,7 +2932,9 @@ export default function AppDelivery() {
                 model={edgeModel}
                 siteFilter={siteFilter}
                 selectedDogKey={activeDog}
+                selectedDateKey={selectedDate}
                 onSelectDog={(dk) => setActiveDog(dk)}
+                onSelectDate={(dt) => setSelectedDate(dt)}
                 onPreviewClip={(dt, dogKey, opts) => {
                   void openClipFromItch(dt, dogKey, opts);
                 }}
@@ -4193,10 +4431,21 @@ export default function AppDelivery() {
         ) : vidModal.info ? (() => {
           const cams = vidModal.info.cameras && vidModal.info.cameras.length > 0 ? vidModal.info.cameras : [vidModal.info];
           const curCam = cams.find((c) => c.camera === vidModal.activeCam) ?? vidModal.info;
-          // 严格按事件起止：不带前后 3 s。事件跨出这个视频文件的话截到视频内
-          const segStart = Math.max(0, curCam.event_offset_s);
-          const segEnd = vidModal.ev ? curCam.event_offset_s + vidModal.ev.duration_s : curCam.end_offset_s;
-          const enhActive = enhMode !== "orig" && Boolean(enhInfo?.video_url) && enhInfo?.mode === enhMode;
+          const triCtx =
+            triCtxMode !== "off" && vidModal.dog && vidModal.ev
+              ? buildTriStageContext(vidModal.dog.events || [], vidModal.ev, triCtxMode)
+              : null;
+          const rawVideoT0 = vidModal.ev ? vidModal.ev.start_ts - curCam.event_offset_s : 0;
+          // 普通模式严格按事件起止；睡眠痒醒三段联看模式合并「①睡前状态 → ②抓挠打断 → ③挠后去向」连续播放
+          const segStart = triCtx
+            ? Math.max(0, triCtx.winStartTs - rawVideoT0)
+            : Math.max(0, curCam.event_offset_s);
+          const segEnd = triCtx
+            ? Math.max(segStart + 2, triCtx.winEndTs - rawVideoT0)
+            : vidModal.ev
+              ? curCam.event_offset_s + vidModal.ev.duration_s
+              : curCam.end_offset_s;
+          const enhActive = !triCtx && enhMode !== "orig" && Boolean(enhInfo?.video_url) && enhInfo?.mode === enhMode;
           const activeSegStart = enhActive ? 0 : segStart;
           const activeSegEnd = enhActive ? Math.max(1, segEnd - segStart) : segEnd;
           const activeVideoSrc = enhActive ? enhInfo!.video_url : (blobUrlRef.current.get(curCam.video_url) || curCam.video_url);
@@ -4283,6 +4532,25 @@ export default function AppDelivery() {
                 <Button size="small" onClick={() => { if (videoRef.current) videoRef.current.currentTime += 5; }}>
                   +5s
                 </Button>
+                <Tooltip title="切换单段抓挠 / 睡眠打断三段合并联看（同时查看①前序是否在睡觉 → ②中间抓挠 → ③挠完继续睡还是转活动）">
+                  <Segmented
+                    size="small"
+                    value={triCtxMode}
+                    onChange={(v) => {
+                      const nextM = v as "off" | "std" | "wide";
+                      if (vidModal.dog && vidModal.ev) {
+                        void openVideoFor(vidModal.dog, vidModal.ev, vidModal.list, true, nextM);
+                      } else {
+                        updateTriCtxMode(nextM);
+                      }
+                    }}
+                    options={[
+                      { label: "仅看本段", value: "off" },
+                      { label: "🛌 三段联看(前20s+后25s)", value: "std" },
+                      { label: "前后60s", value: "wide" },
+                    ]}
+                  />
+                </Tooltip>
                 <Tooltip title="针对夜间/昏暗/黑狗毛发画面，实时用伽马曲线提亮暗部细节且不爆白亮处">
                   <Segmented
                     size="small"
@@ -4439,12 +4707,82 @@ export default function AppDelivery() {
                   : "🔍 点击画面任意处局部放大 3×"}
               </div>
             </div>
+            {triCtx && (
+              <div
+                style={{
+                  marginTop: 8,
+                  padding: "6px 8px",
+                  borderRadius: 6,
+                  background: "rgba(255,255,255,0.03)",
+                  border: "1px solid rgba(255,133,192,0.28)",
+                  display: "grid",
+                  gridTemplateColumns: "1fr 1fr 1fr",
+                  gap: 6,
+                }}
+              >
+                <div
+                  onClick={() => {
+                    if (videoRef.current) {
+                      videoRef.current.currentTime = Math.max(0, triCtx.stage1StartTs - rawVideoT0);
+                      void videoRef.current.play().catch(() => {});
+                    }
+                  }}
+                  style={{
+                    cursor: "pointer",
+                    padding: "4px 8px",
+                    borderRadius: 5,
+                    background: "rgba(146,84,222,0.18)",
+                    borderLeft: "3px solid #b37feb",
+                  }}
+                >
+                  <div style={{ fontSize: 11.5, fontWeight: 700, color: "#efdbff" }}>{triCtx.stage1Title}</div>
+                  <div style={{ fontSize: 10.5, opacity: 0.78 }}>{triCtx.stage1Sub} · 点此跳睡前</div>
+                </div>
+                <div
+                  onClick={() => {
+                    if (videoRef.current) {
+                      videoRef.current.currentTime = Math.max(0, triCtx.stage2StartTs - rawVideoT0);
+                      void videoRef.current.play().catch(() => {});
+                    }
+                  }}
+                  style={{
+                    cursor: "pointer",
+                    padding: "4px 8px",
+                    borderRadius: 5,
+                    background: "rgba(255,77,79,0.20)",
+                    borderLeft: "3px solid #ff4d4f",
+                  }}
+                >
+                  <div style={{ fontSize: 11.5, fontWeight: 700, color: "#ffccc7" }}>{triCtx.stage2Title}</div>
+                  <div style={{ fontSize: 10.5, opacity: 0.82 }}>{triCtx.stage2Sub} · 点此跳抓挠</div>
+                </div>
+                <div
+                  onClick={() => {
+                    if (videoRef.current) {
+                      videoRef.current.currentTime = Math.max(0, triCtx.stage3StartTs - rawVideoT0);
+                      void videoRef.current.play().catch(() => {});
+                    }
+                  }}
+                  style={{
+                    cursor: "pointer",
+                    padding: "4px 8px",
+                    borderRadius: 5,
+                    background: "rgba(255,255,255,0.05)",
+                    borderLeft: `3px solid ${triCtx.stage3Color}`,
+                  }}
+                >
+                  <div style={{ fontSize: 11.5, fontWeight: 700, color: triCtx.stage3Color }}>{triCtx.stage3Title}</div>
+                  <div style={{ fontSize: 10.5, opacity: 0.82 }}>{triCtx.stage3Sub} · 点此跳挠后</div>
+                </div>
+              </div>
+            )}
             {vidModal.ev && (() => {
-              // 视频时间 -> unix 秒：事件开始那一刻在视频里是 event_offset_s。波形也只画事件本身
+              // 视频时间 -> unix 秒：普通模式只画事件本身；三段联看模式同步展开「前序睡眠 → 抓挠打断 → 挠后去向」完整波形并分区着色
               const t0 = vidModal.ev.start_ts - (enhActive ? 0 : curCam.event_offset_s);
-              const ws = vidModal.ev.start_ts;
-              // 长片段（静止/休息动不动几十分钟）波形最多看 15 分钟
-              const we = Math.min(ws + vidModal.ev.duration_s, ws + 900);
+              const ws = triCtx ? Math.max(rawVideoT0, triCtx.winStartTs) : vidModal.ev.start_ts;
+              const we = triCtx
+                ? Math.min(triCtx.winEndTs, ws + 900)
+                : Math.min(ws + vidModal.ev.duration_s, ws + 900);
               return (
                 <DeliveryImuWave
                   date={vidModal.ev.start_time?.slice(0, 10) || data?.date || ""}
@@ -4457,6 +4795,7 @@ export default function AppDelivery() {
                   videoT0={t0}
                   videoRef={videoRef}
                   color={CLS_COLORS[vidModal.ev.class_id]}
+                  zones={triCtx?.zones}
                 />
               );
             })()}

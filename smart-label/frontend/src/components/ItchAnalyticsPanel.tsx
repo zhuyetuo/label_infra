@@ -19,7 +19,7 @@ export interface ItchDailyRow {
   deep_night_interrupt_count?: number;
   hourly_sleep_interrupt_counts?: number[];
   sleep_spans?: [number, number][];
-  sleep_interrupt_marks?: [number, number, number, number][];
+  sleep_interrupt_marks?: [number, number, number, number, number?][];
   sleep_interrupt_seqs?: number[];
   hourly_counts?: number[];
   dur_buckets?: [number, number, number];
@@ -196,20 +196,26 @@ export default function ItchAnalyticsPanel({
   model,
   siteFilter,
   selectedDogKey,
+  selectedDateKey,
   onSelectDog,
+  onSelectDate,
   onPreviewClip,
   onJumpDayDog,
 }: {
   model: string;
   siteFilter: string;
   selectedDogKey?: string;
+  selectedDateKey?: string;
   onSelectDog?: (dogKey: string) => void;
-  onPreviewClip?: (date: string, dogKey: string, opts?: { seq?: number; filterSeqs?: number[] }) => void;
+  onSelectDate?: (date: string) => void;
+  onPreviewClip?: (date: string, dogKey: string, opts?: { seq?: number; filterSeqs?: number[]; triStage?: boolean }) => void;
   onJumpDayDog?: (date: string, dogKey: string) => void;
 }) {
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState<ItchAnalyticsResp | null>(null);
   const [selectedDog, setSelectedDog] = useState<string>(() => selectedDogKey || "");
+  const [pinnedDate, setPinnedDate] = useState<string>(() => selectedDateKey || "");
+  const [barScope, setBarScope] = useState<"day" | "all">("day");
   const [metric, setMetric] = useState<MetricKey>("rate_per_hour");
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [showSelfBase, setShowSelfBase] = useState(true);
@@ -301,12 +307,10 @@ export default function ItchAnalyticsPanel({
 
   const gb = data.group_baseline;
   const th = METRIC_THRESHOLDS[metric];
-  const focusRow: ItchDailyRow | null =
-    hoverIdx !== null && dogRows[hoverIdx]
-      ? dogRows[hoverIdx]
-      : dogRows.length > 0
-        ? dogRows[dogRows.length - 1]
-        : null;
+  const pinnedIdx = pinnedDate ? dogRows.findIndex((r) => r.date === pinnedDate) : -1;
+  const activeIdx = hoverIdx !== null && dogRows[hoverIdx] ? hoverIdx : pinnedIdx >= 0 ? pinnedIdx : dogRows.length - 1;
+  const focusRow: ItchDailyRow | null = activeIdx >= 0 && dogRows[activeIdx] ? dogRows[activeIdx] : null;
+  const pinnedRow: ItchDailyRow | null = pinnedIdx >= 0 ? dogRows[pinnedIdx] : null;
 
   // ── SVG 主趋势图坐标与动态基线序列（右侧独立标注栏 PR=108，曲线内缩 PAD_X=18 彻底杜绝文字与折线互相遮挡） ──
   const W = Math.max(480, chartSize.w);
@@ -416,13 +420,19 @@ export default function ItchAnalyticsPanel({
     return Math.min(98, 76 + ((Math.min(s, 900) - 315) / (900 - 315)) * 22);
   })();
 
-  // 24h 柱状图数据（悬停某天看该天，否则看该犬全周期累计；叠加睡眠打断高亮段）
+  // 24h 柱状图与时长结构数据：悬停某天或已点击锁定某天(且barScope==='day')时展示该天，切到'all'或未锁定时可看全周期累计
+  const dayScopedRow =
+    hoverIdx !== null && dogRows[hoverIdx]
+      ? dogRows[hoverIdx]
+      : barScope === "day" && pinnedRow
+        ? pinnedRow
+        : null;
   const hourlyArr =
-    (hoverIdx !== null && dogRows[hoverIdx]?.hourly_counts) ||
+    dayScopedRow?.hourly_counts ||
     activeBaseline?.hourly_counts ||
     new Array<number>(24).fill(0);
   const hourlyIntrArr =
-    (hoverIdx !== null && dogRows[hoverIdx]?.hourly_sleep_interrupt_counts) ||
+    dayScopedRow?.hourly_sleep_interrupt_counts ||
     activeBaseline?.hourly_sleep_interrupt_counts ||
     new Array<number>(24).fill(0);
   const maxHrCnt = Math.max(1, ...hourlyArr);
@@ -434,7 +444,7 @@ export default function ItchAnalyticsPanel({
   };
 
   const buckets: [number, number, number] =
-    (hoverIdx !== null && dogRows[hoverIdx]?.dur_buckets) ||
+    dayScopedRow?.dur_buckets ||
     activeBaseline?.dur_buckets ||
     [0, 0, 0];
   const bucketTot = Math.max(1, buckets[0] + buckets[1] + buckets[2]);
@@ -707,6 +717,33 @@ export default function ItchAnalyticsPanel({
                   <Space size={8} wrap align="center">
                     <Text strong style={{ fontSize: 14 }}>{activeBaseline.dog_name}</Text>
                     <span style={{ fontSize: 11.5, color: th.lineColor, fontWeight: 600 }}>● 当日{th.label}</span>
+                    {pinnedRow ? (
+                      <Tag
+                        color="magenta"
+                        closable
+                        onClose={() => setPinnedDate("")}
+                        style={{ margin: 0, fontWeight: 600 }}
+                      >
+                        📌 已锁定 {pinnedRow.date.slice(5)}
+                        <a
+                          style={{ marginLeft: 6, color: "#ffd666" }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onPreviewClip?.(
+                              pinnedRow.date,
+                              pinnedRow.dog_key,
+                              metric === "sleep_interrupt_count"
+                                ? { filterSeqs: pinnedRow.sleep_interrupt_seqs, triStage: true }
+                                : undefined,
+                            );
+                          }}
+                        >
+                          ▶ 播视频
+                        </a>
+                      </Tag>
+                    ) : (
+                      <span style={{ fontSize: 11, opacity: 0.58 }}>（单击圆点固定该天看右侧详情 · 双击/再点播视频）</span>
+                    )}
                     {hasSelfCurve && (
                       <Checkbox checked={showSelfBase} onChange={(e) => setShowSelfBase(e.target.checked)} style={{ fontSize: 11.5 }}>
                         <span style={{ color: "#91caff" }}>━ 动态个体基线</span>
@@ -850,34 +887,71 @@ export default function ItchAnalyticsPanel({
                     {areaPath && <path d={areaPath} fill="url(#itchAreaGrad)" />}
                     {dogRows.length > 1 && <path d={mainPath} fill="none" stroke={th.lineColor} strokeWidth={2.5} />}
 
-                    {/* 实测圆点与点击热区层 */}
+                    {/* 实测圆点与点击锁定/播放热区层（单击锁定日期以查看右侧24h详情，再次单击已锁定点或双击直接播视频） */}
                     {dogRows.map((r, i) => {
                       const x = xAt(i);
                       const y = yAt(vals[i]);
                       const pCol = pointColor(r);
                       const isHov = hoverIdx === i;
-                      const showDate = dogRows.length <= 18 || i % Math.ceil(dogRows.length / 13) === 0 || i === dogRows.length - 1;
+                      const isPin = pinnedIdx === i;
+                      const showDate =
+                        isPin || isHov || dogRows.length <= 18 || i % Math.ceil(dogRows.length / 13) === 0 || i === dogRows.length - 1;
+                      const fireVideo = () =>
+                        onPreviewClip
+                          ? onPreviewClip(
+                              r.date,
+                              r.dog_key,
+                              metric === "sleep_interrupt_count"
+                                ? { filterSeqs: r.sleep_interrupt_seqs, triStage: true }
+                                : undefined,
+                            )
+                          : onJumpDayDog?.(r.date, r.dog_key);
                       return (
                         <g
                           key={r.date}
                           style={{ cursor: "pointer" }}
                           onMouseEnter={() => setHoverIdx(i)}
                           onMouseLeave={() => setHoverIdx(null)}
-                          onClick={() =>
-                            onPreviewClip
-                              ? onPreviewClip(
-                                  r.date,
-                                  r.dog_key,
-                                  metric === "sleep_interrupt_count" ? { filterSeqs: r.sleep_interrupt_seqs } : undefined,
-                                )
-                              : onJumpDayDog?.(r.date, r.dog_key)
-                          }
+                          onClick={() => {
+                            if (pinnedDate === r.date) {
+                              fireVideo();
+                            } else {
+                              setPinnedDate(r.date);
+                              setBarScope("day");
+                              onSelectDate?.(r.date);
+                            }
+                          }}
+                          onDoubleClick={() => {
+                            setPinnedDate(r.date);
+                            onSelectDate?.(r.date);
+                            fireVideo();
+                          }}
                         >
-                          {isHov && <line x1={x} y1={PT} x2={x} y2={PT + ch} stroke="rgba(255,255,255,0.24)" strokeDasharray="2,2" />}
+                          {(isHov || isPin) && (
+                            <line
+                              x1={x}
+                              y1={PT}
+                              x2={x}
+                              y2={PT + ch}
+                              stroke={isPin ? "rgba(255,133,192,0.55)" : "rgba(255,255,255,0.24)"}
+                              strokeWidth={isPin ? 1.6 : 1}
+                              strokeDasharray={isPin ? "4,2" : "2,2"}
+                            />
+                          )}
                           <rect x={x - 16} y={PT} width={32} height={ch} fill="transparent" />
-                          <circle cx={x} cy={y} r={isHov ? 6 : 4.2} fill={pCol} stroke="#141414" strokeWidth={1.6} />
+                          {isPin && (
+                            <circle cx={x} cy={y} r={9} fill="rgba(255,133,192,0.20)" stroke="#ff85c0" strokeWidth={1.5} />
+                          )}
+                          <circle cx={x} cy={y} r={isHov || isPin ? 6 : 4.2} fill={pCol} stroke="#141414" strokeWidth={1.6} />
                           {showDate && (
-                            <text x={x} y={H - 8} textAnchor="middle" fontSize={10.5} fill={isHov ? "#fff" : "rgba(255,255,255,0.58)"}>
+                            <text
+                              x={x}
+                              y={H - 8}
+                              textAnchor="middle"
+                              fontSize={10.5}
+                              fontWeight={isPin ? 700 : 400}
+                              fill={isPin ? "#ff85c0" : isHov ? "#fff" : "rgba(255,255,255,0.58)"}
+                            >
                               {r.date.slice(5)}
                             </text>
                           )}
@@ -984,7 +1058,12 @@ export default function ItchAnalyticsPanel({
                         }}
                       >
                         <div style={{ fontWeight: 700, color: pointColor(hr) }}>
-                          {hr.date} · {hr.whistle_tier} → {hr.c_ref_level}（点击圆点直接弹窗播最长抓挠视频）
+                          {hr.date} · {hr.whistle_tier} → {hr.c_ref_level}
+                          <span style={{ fontWeight: 400, opacity: 0.85, marginLeft: 6 }}>
+                            {pinnedDate === hr.date
+                              ? "（📌 已固定该天 · 再点一下直接播视频）"
+                              : "（单击固定该天看右侧详情 · 双击直接播视频）"}
+                          </span>
                         </div>
                         <div>
                           纯爪抓挠实测：<b>{hr.rate_per_hour ?? "-"} 次/h</b> ｜ <b>{hr.scratch_count} 次</b>
@@ -1067,11 +1146,11 @@ export default function ItchAnalyticsPanel({
                       </Tooltip>
                     ))}
 
-                    {/* 红色高醒目瘙痒打断针（点击直接播放该条痒醒视频！） */}
-                    {(focusRow?.sleep_interrupt_marks ?? []).map(([mAt, durS, seq, preMin], idx) => (
+                    {/* 红色高醒目瘙痒打断针（点击三段联看：前序睡眠 → 抓挠打断 → 挠后去向！） */}
+                    {(focusRow?.sleep_interrupt_marks ?? []).map(([mAt, durS, seq, preMin, postResumed], idx) => (
                       <Tooltip
                         key={`intr-${seq}-${idx}`}
-                        title={`${fmtMinClock(mAt)} · 连续睡 ${preMin}min 后被 ${durS}s 抓挠打断（点击播放片段 #${seq}）`}
+                        title={`${fmtMinClock(mAt)} 三段联看：①睡前连睡 ${preMin}min → ②抓挠 ${durS}s (#${seq}) → ③${postResumed ? "挠后恢复入睡" : "挠后醒来活动"}（点击看合并视频）`}
                       >
                         <div
                           onClick={() =>
@@ -1079,6 +1158,7 @@ export default function ItchAnalyticsPanel({
                             onPreviewClip?.(focusRow.date, focusRow.dog_key, {
                               seq,
                               filterSeqs: focusRow.sleep_interrupt_seqs,
+                              triStage: true,
                             })
                           }
                           style={{
@@ -1135,13 +1215,31 @@ export default function ItchAnalyticsPanel({
                     flexDirection: "column",
                   }}
                 >
-                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, marginBottom: 2 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5, marginBottom: 2 }}>
                     <Text strong style={{ fontSize: 12 }}>
                       🌙 24h 昼夜与痒醒分布
                     </Text>
-                    <span style={{ opacity: 0.65, fontSize: 10.5 }}>
-                      {hoverIdx !== null && dogRows[hoverIdx] ? dogRows[hoverIdx].date.slice(5) : `累计 ${activeBaseline.days} 天`}
-                    </span>
+                    {pinnedRow && hoverIdx === null ? (
+                      <span style={{ fontSize: 10.5 }}>
+                        <a
+                          style={{ fontWeight: barScope === "day" ? 700 : 400, color: barScope === "day" ? "#ff85c0" : "rgba(255,255,255,0.55)" }}
+                          onClick={() => setBarScope("day")}
+                        >
+                          📌{pinnedRow.date.slice(5)}
+                        </a>
+                        <span style={{ opacity: 0.35, margin: "0 4px" }}>|</span>
+                        <a
+                          style={{ fontWeight: barScope === "all" ? 700 : 400, color: barScope === "all" ? "#69b1ff" : "rgba(255,255,255,0.55)" }}
+                          onClick={() => setBarScope("all")}
+                        >
+                          累计{activeBaseline.days}天
+                        </a>
+                      </span>
+                    ) : (
+                      <span style={{ opacity: 0.65, fontSize: 10.5 }}>
+                        {dayScopedRow ? dayScopedRow.date.slice(5) : `累计 ${activeBaseline.days} 天`}
+                      </span>
+                    )}
                   </div>
                   <div style={{ flex: 1, display: "flex", alignItems: "flex-end", gap: 2, paddingTop: 4, minHeight: 54 }}>
                     {hourlyArr.map((cnt, h) => {
@@ -1237,7 +1335,27 @@ export default function ItchAnalyticsPanel({
                 rowKey={(r) => `${r.date}_${r.dog_key}`}
                 dataSource={[...dogRows].reverse()}
                 pagination={false}
-                onRow={(r) => ({ onDoubleClick: () => (onPreviewClip ? onPreviewClip(r.date, r.dog_key) : onJumpDayDog?.(r.date, r.dog_key)), style: { cursor: "pointer" } })}
+                onRow={(r) => ({
+                  onClick: () => {
+                    setPinnedDate(r.date);
+                    setBarScope("day");
+                    onSelectDate?.(r.date);
+                  },
+                  onDoubleClick: () =>
+                    onPreviewClip
+                      ? onPreviewClip(
+                          r.date,
+                          r.dog_key,
+                          metric === "sleep_interrupt_count"
+                            ? { filterSeqs: r.sleep_interrupt_seqs, triStage: true }
+                            : undefined,
+                        )
+                      : onJumpDayDog?.(r.date, r.dog_key),
+                  style: {
+                    cursor: "pointer",
+                    background: pinnedDate === r.date ? "rgba(255,133,192,0.12)" : undefined,
+                  },
+                })}
                 columns={[
                   { title: "日期", dataIndex: "date", width: 72, render: (v: string) => v.slice(5) },
                   {
@@ -1332,7 +1450,7 @@ export default function ItchAnalyticsPanel({
                         <Tooltip title={`当日睡眠 ${sh}h，被抓挠打断 ${ic} 次（凌晨深睡0-5h ${r.deep_night_interrupt_count ?? 0} 次）。点击直接播放痒醒片段！`}>
                           <a
                             style={{ color: col, fontWeight: 700 }}
-                            onClick={() => onPreviewClip?.(r.date, r.dog_key, { filterSeqs: r.sleep_interrupt_seqs })}
+                            onClick={(e) => { e.stopPropagation(); setPinnedDate(r.date); onSelectDate?.(r.date); onPreviewClip?.(r.date, r.dog_key, { filterSeqs: r.sleep_interrupt_seqs, triStage: true }); }}
                           >
                             ▶ {ic}次 <span style={{ opacity: 0.68, fontWeight: 400, fontSize: 11 }}>({sh}h)</span>
                           </a>

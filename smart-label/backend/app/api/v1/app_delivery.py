@@ -122,6 +122,8 @@ async def locate_video(
     duration_s: float = 5.0,
     imu: str = "",
     fallback_imus: str = "",
+    pre_pad_s: float = Query(0.0, ge=0.0, le=300.0),
+    post_pad_s: float = Query(0.0, ge=0.0, le=300.0),
     db: AsyncSession = Depends(get_db),
     user=Depends(get_current_user),
 ):
@@ -276,8 +278,10 @@ async def locate_video(
         keep = {hit[3], "cam7"}
         use_items = [u for u in use_items if u is hit or u[3] in keep]
     import asyncio as _aio
+    _eff_pre_s = max(CLIP_PRE_S, float(pre_pad_s) + 8.0)
+    _eff_post_s = max(CLIP_POST_S, float(post_pad_s) + 8.0)
     kf = await _aio.gather(*[
-        _keyframe_before(it[2], max(0.0, it[0] - CLIP_PRE_S)) for it in use_items
+        _keyframe_before(it[2], max(0.0, it[0] - _eff_pre_s)) for it in use_items
     ])
     kf_by_path = {it[2]: k for it, k in zip(use_items, kf)}
 
@@ -310,7 +314,7 @@ async def locate_video(
         if base is not None:
             # 只发事件前后这一小段（索引放开头），浏览器一次请求 ~1MB 就能播，
             # 不用再为看几秒去拉整小时文件的索引和好几个 4MB 分段
-            length = round(min(CLIP_MAX_S, max(diff - base, 0.0) + duration_s + CLIP_POST_S), 1)
+            length = round(min(CLIP_MAX_S, max(diff - base, 0.0) + duration_s + _eff_post_s), 1)
             ss = round(base, 3)
             sig = _sign_video(f"{rel}#{ss}#{length}", exp)
             qs = urlencode({"rel": rel, "ss": ss, "t": length, "exp": exp, "sig": sig})
@@ -1937,10 +1941,23 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
                             hourly_sleep_intr[hr] += 1
                             if 0 <= hr < 5:
                                 deep_night_intr_cnt += 1
+                        # 检查抓挠结束后 90s 内是恢复真睡眠(1)还是彻底醒来活动(0)
+                        sc_end_ts = ts_f + dur_e
+                        resumed_sl = 0
+                        for af_ev in all_evs:
+                            af_s = float(af_ev.get("start_ts") or 0.0)
+                            af_d = float(af_ev.get("duration_s") or 0.0)
+                            if af_s + af_d <= sc_end_ts:
+                                continue
+                            if af_s - sc_end_ts > 90.0:
+                                break
+                            if af_ev.get("sleep") and af_d >= 20.0:
+                                resumed_sl = 1
+                                break
                         if day_start_ts > 0:
                             m_at = round(max(0.0, min(1440.0, (ts_f - day_start_ts) / 60.0)), 1)
                             pre_min = round(max(5.0, (min(ts_f, hit_sl[1]) - hit_sl[0]) / 60.0), 1)
-                            sleep_intr_marks.append([m_at, round(dur_e, 1), seq_i, pre_min])
+                            sleep_intr_marks.append([m_at, round(dur_e, 1), seq_i, pre_min, resumed_sl])
 
             sleep_s_val = float(summ.get("sleep_s") or 0.0)
             if sleep_s_val <= 0 and valid_sleep:
