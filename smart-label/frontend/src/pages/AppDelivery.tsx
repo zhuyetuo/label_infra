@@ -3172,53 +3172,72 @@ export default function AppDelivery() {
             const unsureSc = perDogStats.reduce((s, x) => s + x.stat.unsureScratches, 0);
             const zeroUnconfirmed = perDogStats.filter((x) => x.stat.totalScratches === 0 && !x.stat.done);
             const allDayConfirmed = totDogs > 0 && doneDogs >= totDogs;
+            const renderDogBtn = ({ dog: d, stat }: typeof perDogStats[number]) => {
+              const dKey = stat.dKey;
+              const isAct = dKey === (activeDog || `${data.dogs[0]?.site || data.site}::${data.dogs[0]?.dog_name}`);
+              const cage = bolangwangCageNum(d.site || data.site, d.source_imus);
+              return (
+                <Tooltip
+                  key={dKey}
+                  title={
+                    stat.done
+                      ? `✅ 已完全确认：抓挠 ${stat.reviewedScratches}/${stat.totalScratches}（真抓挠 ${stat.trueScratches} · 非抓挠 ${stat.falseScratches}${stat.unsureScratches > 0 ? ` · 不确定 ${stat.unsureScratches}` : ""}）`
+                      : `待确认 ${Math.max(0, stat.totalScratches - stat.reviewedScratches)} 条（已核 ${stat.reviewedScratches}/${stat.totalScratches}）`
+                  }
+                >
+                  <Button
+                    size="small"
+                    type={isAct ? "primary" : "default"}
+                    style={!isAct && stat.done ? { borderColor: "#52c41a", background: "rgba(82,196,26,0.10)" } : undefined}
+                    onClick={() => setActiveDog(dKey)}
+                  >
+                    <Space size={4}>
+                      <SitePill site={d.site || data.site} />
+                      {cage !== null && <span style={{ fontSize: 11, opacity: 0.85 }}>cam{cage}</span>}
+                      <span>{d.dog_name}</span>
+                      <span style={{ fontSize: 11, opacity: 0.85 }}>抓挠 {d.summary.scratch_count}次</span>
+                      {stat.done ? (
+                        <span style={{ fontSize: 10.5, fontWeight: 700, color: isAct ? "#d9f7be" : "#52c41a", marginLeft: 2 }}>
+                          ✓全确认
+                        </span>
+                      ) : stat.reviewedScratches > 0 ? (
+                        <span style={{ fontSize: 10.5, fontWeight: 600, color: "#ffd666", marginLeft: 2 }}>
+                          ({stat.reviewedScratches}/{stat.totalScratches})
+                        </span>
+                      ) : stat.totalScratches > 0 ? (
+                        <span style={{ fontSize: 10, opacity: 0.65, marginLeft: 1 }}>⏳</span>
+                      ) : null}
+                    </Space>
+                  </Button>
+                </Tooltip>
+              );
+            };
+            const blwDogs = perDogStats.filter((x) => (x.dog.site || data.site) === "bolangwang");
+            const ypDogs = perDogStats.filter((x) => (x.dog.site || data.site) === "yingpeng");
+            const otherDogs = perDogStats.filter((x) => {
+              const s = x.dog.site || data.site;
+              return s !== "bolangwang" && s !== "yingpeng";
+            });
             return (
-              <Card size="small" style={{ marginTop: 12 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-                  <Space size={8} wrap>
-                    <Text strong style={{ fontSize: 13 }}>切换查看狗狗：</Text>
-                    {perDogStats.map(({ dog: d, stat }) => {
-                      const dKey = stat.dKey;
-                      const isAct = dKey === (activeDog || `${data.dogs[0]?.site || data.site}::${data.dogs[0]?.dog_name}`);
-                      const cage = bolangwangCageNum(d.site || data.site, d.source_imus);
-                      return (
-                        <Tooltip
-                          key={dKey}
-                          title={
-                            stat.done
-                              ? `✅ 已完全确认：抓挠 ${stat.reviewedScratches}/${stat.totalScratches}（真抓挠 ${stat.trueScratches} · 非抓挠 ${stat.falseScratches}${stat.unsureScratches > 0 ? ` · 不确定 ${stat.unsureScratches}` : ""}）`
-                              : `待确认 ${Math.max(0, stat.totalScratches - stat.reviewedScratches)} 条（已核 ${stat.reviewedScratches}/${stat.totalScratches}）`
-                          }
-                        >
-                          <Button
-                            size="small"
-                            type={isAct ? "primary" : "default"}
-                            style={!isAct && stat.done ? { borderColor: "#52c41a", background: "rgba(82,196,26,0.10)" } : undefined}
-                            onClick={() => setActiveDog(dKey)}
-                          >
-                            <Space size={4}>
-                              <SitePill site={d.site || data.site} />
-                              {cage !== null && <span style={{ fontSize: 11, opacity: 0.85 }}>cam{cage}</span>}
-                              <span>{d.dog_name}</span>
-                              <span style={{ fontSize: 11, opacity: 0.85 }}>抓挠 {d.summary.scratch_count}次</span>
-                              {stat.done ? (
-                                <span style={{ fontSize: 10.5, fontWeight: 700, color: isAct ? "#d9f7be" : "#52c41a", marginLeft: 2 }}>
-                                  ✓全确认
-                                </span>
-                              ) : stat.reviewedScratches > 0 ? (
-                                <span style={{ fontSize: 10.5, fontWeight: 600, color: "#ffd666", marginLeft: 2 }}>
-                                  ({stat.reviewedScratches}/{stat.totalScratches})
-                                </span>
-                              ) : stat.totalScratches > 0 ? (
-                                <span style={{ fontSize: 10, opacity: 0.65, marginLeft: 1 }}>⏳</span>
-                              ) : null}
-                            </Space>
-                          </Button>
-                        </Tooltip>
-                      );
-                    })}
-                  </Space>
-                  <Space size={6} wrap>
+              <Card size="small" style={{ marginTop: 8 }} styles={{ body: { padding: "8px 12px" } }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                    <Space size={6} wrap align="center">
+                      {blwDogs.length > 0 ? (
+                        <>
+                          <span style={{ fontSize: 11.5, fontWeight: 700, color: "#69b1ff", borderLeft: "3px solid #1677ff", paddingLeft: 6, minWidth: 100 }}>
+                            佛山狗场-博朗旺
+                          </span>
+                          {blwDogs.map(renderDogBtn)}
+                        </>
+                      ) : (
+                        <>
+                          <Text strong style={{ fontSize: 13 }}>切换查看狗狗：</Text>
+                          {perDogStats.map(renderDogBtn)}
+                        </>
+                      )}
+                    </Space>
+                    <Space size={6} wrap>
                     {allDayConfirmed ? (
                       <Tag color="success" style={{ margin: 0, fontWeight: 700, fontSize: 12, padding: "2px 8px" }}>
                         🏅 本日 {doneDogs}/{totDogs} 犬已完全确认（真 {trueSc} · 非 {falseSc}{unsureSc > 0 ? ` · 不确定 ${unsureSc}` : ""}）
@@ -3254,6 +3273,21 @@ export default function AppDelivery() {
                       </Button>
                     )}
                   </Space>
+                  </div>
+                  {blwDogs.length > 0 && ypDogs.length > 0 && (
+                    <Space size={6} wrap align="center">
+                      <span style={{ fontSize: 11.5, fontWeight: 700, color: "#b37feb", borderLeft: "3px solid #722ed1", paddingLeft: 6, minWidth: 100 }}>
+                        影棚
+                      </span>
+                      {ypDogs.map(renderDogBtn)}
+                    </Space>
+                  )}
+                  {blwDogs.length > 0 && otherDogs.length > 0 && (
+                    <Space size={6} wrap align="center">
+                      <Text type="secondary" style={{ fontSize: 11.5, minWidth: 100 }}>其他场地</Text>
+                      {otherDogs.map(renderDogBtn)}
+                    </Space>
+                  )}
                 </div>
               </Card>
             );
