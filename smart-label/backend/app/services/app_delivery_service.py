@@ -1072,7 +1072,8 @@ def delivery_to_csv(payload: dict[str, Any], dog_name: str | None = None) -> str
     return buf.getvalue()
 
 
-# ── 批量多日后台推理任务 & 批量导出 ───────────────────────────────────────
+# ── 批量多日后台推理任务 & 批量导出（状态持久化到 NAS，跨容器/重启不丢） ───────
+BATCH_STATE_FILE = CACHE_DIR / "batch_state.json"
 _BATCH_STATE: dict[str, Any] = {
     "running": False,
     "status": "idle",   # idle | running | done | error
@@ -1086,8 +1087,40 @@ _BATCH_STATE: dict[str, Any] = {
 }
 
 
-def get_batch_status() -> dict[str, Any]:
+def _save_batch_state() -> None:
+    import os
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = BATCH_STATE_FILE.with_suffix(f".tmp.{os.getpid()}.{time.time_ns()}")
+        tmp.write_text(json.dumps(_BATCH_STATE, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, BATCH_STATE_FILE)
+    except Exception:
+        pass
+
+
+def _load_batch_state() -> dict[str, Any]:
+    if BATCH_STATE_FILE.is_file():
+        try:
+            raw = json.loads(BATCH_STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                merged = dict(_BATCH_STATE)
+                merged.update(raw)
+                return merged
+        except Exception:
+            pass
     return dict(_BATCH_STATE)
+
+
+def get_batch_status() -> dict[str, Any]:
+    st = _load_batch_state()
+    if st.get("running") and st.get("started_at"):
+        try:
+            if time.time() - float(st["started_at"]) > 6 * 3600:
+                st["running"] = False
+                st["status"] = "timeout"
+        except Exception:
+            pass
+    return st
 
 
 async def run_batch_generate_bg(
@@ -1112,8 +1145,19 @@ async def run_batch_generate_bg(
         "started_at": round(time.time(), 1),
         "finished_at": 0.0,
         "errors": [],
-        "params": {"start_date": start_date, "end_date": end_date, "site": site, "gap_mode": gap_mode},
+        "params": {
+            "start_date": start_date,
+            "end_date": end_date,
+            "site": site,
+            "dates": dates,
+            "model": model,
+            "gap_mode": gap_mode,
+            "dog_names": dog_names,
+            "slice_checkpoints": slice_checkpoints,
+            "force": force,
+        },
     })
+    _save_batch_state()
     try:
         async with SessionLocal() as db:
             all_days = await list_available_days(db, limit=90)
@@ -1125,13 +1169,16 @@ async def run_batch_generate_bg(
         ]
         targets.sort(key=lambda x: (x["date"], x["site"]))
         _BATCH_STATE["total"] = len(targets)
+        _save_batch_state()
         if not targets:
             _BATCH_STATE.update({"running": False, "status": "done", "current": "所选日期范围内没有可用原始数据", "finished_at": round(time.time(), 1)})
+            _save_batch_state()
             return
 
         for idx_i, item in enumerate(targets, 1):
             d_str, st_name = item["date"], item["site"]
             _BATCH_STATE["current"] = f"正在推理 {d_str} · {st_name} ({idx_i}/{len(targets)})..."
+            _save_batch_state()
             try:
                 async with SessionLocal() as db:
                     await generate_delivery(
@@ -1147,6 +1194,7 @@ async def run_batch_generate_bg(
             except Exception as exc:
                 _BATCH_STATE["errors"].append(f"{d_str} {st_name}: {exc}")
             _BATCH_STATE["done"] = idx_i
+            _save_batch_state()
 
         _BATCH_STATE.update({
             "running": False,
@@ -1154,6 +1202,7 @@ async def run_batch_generate_bg(
             "current": f"批量推理完成：{len(targets)} 个日期/场地（失败 {len(_BATCH_STATE['errors'])}）",
             "finished_at": round(time.time(), 1),
         })
+        _save_batch_state()
     except Exception as exc:
         _BATCH_STATE.update({
             "running": False,
@@ -1161,6 +1210,7 @@ async def run_batch_generate_bg(
             "current": f"批量推理异常：{exc}",
             "finished_at": round(time.time(), 1),
         })
+        _save_batch_state()
 
 
 async def collect_batch_export(
@@ -1455,3 +1505,25 @@ async def run_auto_daily_all_models(
             "last_summary": f"{t_date} 自动运行异常：{exc}",
             "last_errors": [str(exc)],
         })
+
+
+async def resume_pending_batch_if_any() -> bool:
+    """容器重启后若发现 batch_state.json 仍为 running（上次被重启中断），自动断点续跑。"""
+    st = _load_batch_state()
+    if not st.get("running"):
+        return False
+    p = st.get("params") or {}
+    if not p.get("start_date") or not p.get("end_date"):
+        return False
+    await run_batch_generate_bg(
+        start_date=str(p["start_date"]),
+        end_date=str(p["end_date"]),
+        site=str(p.get("site") or "__all"),
+        dates=p.get("dates"),
+        model=str(p.get("model") or "train82"),
+        gap_mode=str(p.get("gap_mode") or "bridge_short"),
+        dog_names=p.get("dog_names"),
+        slice_checkpoints=bool(p.get("slice_checkpoints", True)),
+        force=False,  # 续跑时强制跳过已缓存
+    )
+    return True

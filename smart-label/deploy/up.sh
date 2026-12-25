@@ -6,6 +6,8 @@
 #   bash up.sh -p           先 git pull 拉最新代码再滚动更新
 #   bash up.sh -y           后台有 AI 预标注 / 删项目在跑也不等那 10 秒，直接更新
 #   bash up.sh --mysql      连 MySQL 一起重启（改了 MySQL 配置才需要；会断十几秒，挑没人用的时候）
+#   bash up.sh --web-only   仅更新前端（不动 api / api_b / scheduler，绝不打断后台推理）
+#   bash up.sh --force-restart 忽略正在运行的 App 交付后台推理强行重启后端
 #   bash up.sh api frontend 老办法：只重建指定服务（直接 docker compose up -d --build，会断一下）
 #
 # ── 滚动更新：为什么别人感觉不到 ──────────────────────────────────────────
@@ -24,12 +26,16 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 PULL=0
 YES=0
 WITH_MYSQL=0
+WEB_ONLY=0
+FORCE_RESTART=0
 ARGS=()
 for a in "$@"; do
   case "$a" in
     -p|--pull) PULL=1 ;;
     -y|--yes) YES=1 ;;
     --mysql) WITH_MYSQL=1 ;;
+    --web-only) WEB_ONLY=1 ;;
+    --force-restart) FORCE_RESTART=1 ;;
     *) ARGS+=("$a") ;;
   esac
 done
@@ -43,6 +49,42 @@ fi
 [ -f .env ] && set -a && source .env && set +a
 API_PORT="${BACKEND_PORT:-8283}"
 WEB_PORT="${FRONTEND_PORT:-8284}"
+
+check_active_app_delivery() {
+  if [ "$FORCE_RESTART" = 1 ]; then
+    return 0
+  fi
+  local meta_dir="${NAS_ROOT:-/home/toky/ai_data}/_smart_label_meta/app_delivery"
+  python3 - "$meta_dir" <<'PYEOF'
+import json, sys, time
+from pathlib import Path
+d = Path(sys.argv[1])
+active = []
+for name, label in [("batch_state.json", "批量推理"), ("auto_daily_config.json", "每日自动全模型推理")]:
+    fp = d / name
+    if not fp.is_file():
+        continue
+    try:
+        st = json.loads(fp.read_text(encoding="utf-8"))
+        if st.get("running"):
+            started = float(st.get("started_at") or 0)
+            if started and (time.time() - started) > 6 * 3600:
+                continue
+            detail = st.get("current") or st.get("current_detail") or ""
+            active.append(f"  - {label}: {detail}")
+    except Exception:
+        pass
+if active:
+    print("=== ⏸ 检测到后台正在运行 App 交付推理，已阻止重启后端以免打断 ===")
+    for line in active:
+        print(line)
+    print("提示：")
+    print("  · 若只改了前端，请用：bash up.sh --web-only（完全不动后端）")
+    print("  · 若确实要强行重启（重启后会自动断点续跑），请加：--force-restart")
+    sys.exit(2)
+PYEOF
+}
+
 
 show_migrate_logs() {
   # 迁移是最常见的失败：多头、down_revision 指错、SQL 写错，
@@ -86,6 +128,25 @@ else
     echo "=== ⚠ 打包失败，线上还是旧版本，没动 ==="
     exit 1
   fi
+
+  if [ "$WEB_ONLY" = 1 ]; then
+    echo "▶ [仅更新前端模式] 更新前端文件（不重启 api / api_b / scheduler）..."
+    docker run --rm -v smart-label-web-dist:/dst smart-label-web:latest sh -c '
+      set -e
+      mkdir -p /dst/assets
+      cp -r /usr/share/nginx/html/assets/. /dst/assets/
+      for f in /usr/share/nginx/html/*; do
+        n=$(basename "$f"); [ "$n" = assets ] || [ "$n" = index.html ] || cp -r "$f" /dst/
+      done
+      cp /usr/share/nginx/html/index.html /dst/index.html.new && mv -f /dst/index.html.new /dst/index.html
+      find /dst/assets -type f -mtime +7 -delete'
+    docker compose exec -T frontend nginx -s reload >/dev/null 2>&1 || true
+    echo "✓ 前端已热更新，后端与后台推理完全未受影响"
+    exit 0
+  fi
+
+  # 重启后端前先确认没有 App 交付后台推理正在跑
+  check_active_app_delivery
 
   # 2) MySQL：平时只保证它在跑、不重建；--mysql 才按新配置重启
   if [ "$WITH_MYSQL" = 1 ]; then
