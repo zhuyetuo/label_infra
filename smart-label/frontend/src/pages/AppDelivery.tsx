@@ -218,6 +218,8 @@ const SCRATCH_QUICK_TAGS = [
   "起止精准",
   "前面偏长(含非抓挠)",
   "后面偏长",
+  "漏前抓挠(偏晚)",
+  "漏后抓挠(偏早)",
   "抓挠偏轻/短暂",
   "蹭痒/啃痒(算抓挠)",
 ];
@@ -513,11 +515,77 @@ interface TriStageContext {
 function buildTriStageContext(
   allEvents: DeliveryEvent[],
   ev: DeliveryEvent,
-  mode: "std" | "wide",
+  mode: "pad" | "std" | "wide",
 ): TriStageContext {
+  const evs = [...allEvents].sort((a, b) => a.start_ts - b.start_ts);
+  if (mode === "pad") {
+    const padS = 15;
+    const evEnd = ev.start_ts + ev.duration_s;
+    const winStartTs = ev.start_ts - padS;
+    const winEndTs = evEnd + padS;
+    const rawZones: TriStageContext["zones"] = [];
+    for (const item of evs) {
+      const iEnd = item.start_ts + item.duration_s;
+      if (iEnd <= winStartTs) continue;
+      if (item.start_ts >= winEndTs) break;
+      const zs = Math.max(winStartTs, item.start_ts);
+      const ze = Math.min(winEndTs, iEnd);
+      if (ze <= zs) continue;
+      if (item.seq === ev.seq) {
+        rawZones.push({
+          startTs: zs,
+          endTs: ze,
+          fill: "rgba(255,77,79,0.28)",
+          border: "rgba(255,120,117,0.92)",
+          label: `● 本段 #${ev.seq} (${Math.round(ev.duration_s)}s)`,
+          textColor: "#ffccc7",
+        });
+      } else if (item.class_id === 3) {
+        rawZones.push({
+          startTs: zs,
+          endTs: ze,
+          fill: "rgba(250,140,22,0.26)",
+          border: "rgba(255,187,102,0.85)",
+          label: `邻近抓挠 #${item.seq}`,
+          textColor: "#ffd591",
+        });
+      } else if (item.sleep) {
+        rawZones.push({ startTs: zs, endTs: ze, fill: "rgba(146,84,222,0.18)", label: "🛌睡眠", textColor: "#efdbff" });
+      } else if (item.class_id === 2) {
+        rawZones.push({ startTs: zs, endTs: ze, fill: "rgba(250,173,20,0.09)" });
+      } else if (item.class_id === 1) {
+        rawZones.push({ startTs: zs, endTs: ze, fill: "rgba(54,207,201,0.09)" });
+      }
+    }
+    const zones: TriStageContext["zones"] = [];
+    for (const z of rawZones) {
+      const prev = zones[zones.length - 1];
+      if (prev && !z.border && !prev.border && prev.label === z.label && z.startTs - prev.endTs <= 1.5) {
+        prev.endTs = z.endTs;
+      } else {
+        zones.push({ ...z });
+      }
+    }
+    return {
+      winStartTs,
+      winEndTs,
+      prePadS: padS,
+      postPadS: padS,
+      stage1StartTs: winStartTs,
+      stage2StartTs: ev.start_ts,
+      stage3StartTs: evEnd,
+      stage1Title: `◀ ① 前 ${padS}s 边界`,
+      stage1Sub: "查是否漏掉早起/邻近抓挠",
+      stage2Title: `● ② 本段 #${ev.seq} (${Math.round(ev.duration_s)}s)`,
+      stage2Sub: `置信度 ${ev.confidence}% · 核对起止`,
+      stage3Title: `③ 后 ${padS}s 边界 ▶`,
+      stage3Sub: "查是否漏掉尾段/复挠",
+      stage3Color: "#ffc53d",
+      zones,
+    };
+  }
   const preSpan = mode === "wide" ? 60 : 20;
   const postSpan = mode === "wide" ? 60 : 25;
-  const evs = [...allEvents].sort((a, b) => a.start_ts - b.start_ts);
   const idx = evs.findIndex((e) => e.seq === ev.seq);
 
   // 1) 向前找同一次痒醒簇的最早抓挠 & 前序睡眠段
@@ -1103,13 +1171,25 @@ export default function AppDelivery() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const videoWrapRef = useRef<HTMLDivElement | null>(null);
   const initCtxParam = searchParams.get("ctx");
-  const initTriMode: "off" | "std" | "wide" = initCtxParam === "std" || initCtxParam === "wide" ? initCtxParam : "off";
-  const [triCtxMode, setTriCtxMode] = useState<"off" | "std" | "wide">(initTriMode);
-  const triCtxModeRef = useRef<"off" | "std" | "wide">(initTriMode);
+  const savedCtxMode = (() => {
+    try {
+      const v = localStorage.getItem("ad_tri_ctx_mode");
+      return v === "off" || v === "pad" || v === "std" || v === "wide" ? v : "off";
+    } catch { return "off"; }
+  })();
+  const initTriMode: "off" | "pad" | "std" | "wide" =
+    initCtxParam === "off" || initCtxParam === "pad" || initCtxParam === "std" || initCtxParam === "wide"
+      ? initCtxParam
+      : savedCtxMode;
+  const [triCtxMode, setTriCtxMode] = useState<"off" | "pad" | "std" | "wide">(initTriMode);
+  const triCtxModeRef = useRef<"off" | "pad" | "std" | "wide">(initTriMode);
   const pendingCamRef = useRef<string>(searchParams.get("cam") || "");
-  const updateTriCtxMode = (m: "off" | "std" | "wide") => {
+  const updateTriCtxMode = (m: "off" | "pad" | "std" | "wide", persist = true) => {
     triCtxModeRef.current = m;
     setTriCtxMode(m);
+    if (persist) {
+      try { localStorage.setItem("ad_tri_ctx_mode", m); } catch {}
+    }
   };
   const [vidZoom, setVidZoom] = useState<number>(1);
   // 看视频默认循环本段（事件前后各 3s），关掉的话记住
@@ -1503,7 +1583,9 @@ export default function AppDelivery() {
   };
   const prefetchEv = (dog: DogDelivery, ev: DeliveryEvent | undefined) => {
     if (!ev || !data) return;
-    locateEv(dog, ev)
+    const pMode = triCtxModeRef.current;
+    const pTri = pMode !== "off" ? buildTriStageContext(dog.events || [], ev, pMode) : null;
+    locateEv(dog, ev, pTri ? pTri.prePadS : 0, pTri ? pTri.postPadS : 0)
       .then((info) => {
         const u = info.video_url;
         if (u.includes("/video-clip") && !blobUrlRef.current.has(u)) {
@@ -1538,16 +1620,14 @@ export default function AppDelivery() {
     ev: DeliveryEvent,
     filteredList: DeliveryEvent[],
     hasPayload = false,
-    ctxModeOverride?: "off" | "std" | "wide",
+    ctxModeOverride?: "off" | "pad" | "std" | "wide",
   ) => {
     if (!data && !hasPayload) return;
     const effMode = ctxModeOverride !== undefined
       ? ctxModeOverride
-      : vidModal.open
-        ? triCtxModeRef.current
-        : "off";
+      : triCtxModeRef.current;
     if (effMode !== triCtxModeRef.current) {
-      updateTriCtxMode(effMode);
+      updateTriCtxMode(effMode, ctxModeOverride !== "std");
     }
     const tri = effMode !== "off" ? buildTriStageContext(dog.events || [], ev, effMode) : null;
     const idx = filteredList.findIndex((x) => x.seq === ev.seq);
@@ -2525,9 +2605,9 @@ export default function AppDelivery() {
           <Text strong style={{ fontSize: 14, whiteSpace: "nowrap" }}>App 交付</Text>
           <Segmented
             size="small"
-            value={calMode}
+            value={calMode === "all" ? "month" : calMode}
             onChange={(v) => {
-              const nv = v as "month" | "all" | "accuracy" | "itch";
+              const nv = v as "month" | "accuracy" | "itch";
               calModeRef.current = nv;
               setCalMode(nv);
               if (nv !== "itch" && !selectedDate && visibleDays.length > 0) {
@@ -2537,7 +2617,6 @@ export default function AppDelivery() {
             }}
             options={[
               { label: "日历复核", value: "month" },
-              { label: `全部 (${visibleDays.length}天)`, value: "all" },
               { label: "准确率", value: "accuracy" },
               { label: "瘙痒分析", value: "itch" },
             ]}
@@ -2702,27 +2781,58 @@ export default function AppDelivery() {
       >
         <div style={{ display: (calMode === "itch" || calMode === "accuracy") ? "none" : "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: (calMode === "month" && !!data && !calExpanded) ? 0 : 6 }}>
           <Space size={6} wrap>
-            {calMode === "month" && calData.months.length > 0 && (() => {
+            {(calMode === "month" || calMode === "all") && calData.months.length > 0 && (() => {
               const mIdx = calData.months.indexOf(calData.curMonth);
               return (
                 <>
-                  <Button size="small" disabled={mIdx <= 0} onClick={() => setActiveMonth(calData.months[mIdx - 1])}>
+                  <Button
+                    size="small"
+                    disabled={calMode === "all" || mIdx <= 0}
+                    onClick={() => {
+                      calModeRef.current = "month";
+                      setCalMode("month");
+                      setActiveMonth(calData.months[mIdx - 1]);
+                    }}
+                  >
                     ‹
                   </Button>
                   {calData.months.map((m) => (
                     <Button
                       key={m}
                       size="small"
-                      type={m === calData.curMonth ? "primary" : "default"}
-                      onClick={() => setActiveMonth(m)}
+                      type={calMode === "month" && m === calData.curMonth ? "primary" : "default"}
+                      onClick={() => {
+                        calModeRef.current = "month";
+                        setCalMode("month");
+                        setActiveMonth(m);
+                      }}
                     >
                       {m}
                     </Button>
                   ))}
-                  <Button size="small" disabled={mIdx < 0 || mIdx >= calData.months.length - 1} onClick={() => setActiveMonth(calData.months[mIdx + 1])}>
+                  <Button
+                    size="small"
+                    disabled={calMode === "all" || mIdx < 0 || mIdx >= calData.months.length - 1}
+                    onClick={() => {
+                      calModeRef.current = "month";
+                      setCalMode("month");
+                      setActiveMonth(calData.months[mIdx + 1]);
+                    }}
+                  >
                     ›
                   </Button>
-                  {!!data && (
+                  <Button
+                    size="small"
+                    type={calMode === "all" ? "primary" : "default"}
+                    onClick={() => {
+                      const next = calMode === "all" ? "month" : "all";
+                      calModeRef.current = next;
+                      setCalMode(next);
+                    }}
+                  >
+                    全部 ({visibleDays.length}天)
+                  </Button>
+                  {calMode === "month" && !!data && (
                     <Button
                       size="small"
                       type="text"
@@ -2735,11 +2845,6 @@ export default function AppDelivery() {
                 </>
               );
             })()}
-            {calMode === "all" && (
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                全部 {calData.allDatesDesc.length} 天（点击任意日期展开选狗与预览）
-              </Text>
-            )}
             {calMode === "accuracy" && (
               <Text type="secondary" style={{ fontSize: 12 }}>
                 准确率 = 真抓挠 ÷ (真抓挠 + 误报)，不含「不确定」片段；点击任意日期行可跳转查看明细
@@ -4660,20 +4765,20 @@ export default function AppDelivery() {
                 <Button size="small" onClick={() => { if (videoRef.current) videoRef.current.currentTime += 5; }}>
                   +5s
                 </Button>
-                <Tooltip title="切换单段抓挠 / 睡眠打断三段合并联看（同时查看①前序是否在睡觉 → ②中间抓挠 → ③挠完继续睡还是转活动）">
+                <Tooltip title="拼接前后片段连续播放：查起止边界误差与附近模型漏识别的抓挠（选择会自动记住）">
                   <Segmented
                     size="small"
                     value={triCtxMode}
                     onChange={(v) => {
-                      const nextM = v as "off" | "std" | "wide";
+                      const nextM = v as "off" | "pad" | "std" | "wide";
+                      updateTriCtxMode(nextM, true);
                       if (vidModal.dog && vidModal.ev) {
                         void openVideoFor(vidModal.dog, vidModal.ev, vidModal.list, true, nextM);
-                      } else {
-                        updateTriCtxMode(nextM);
                       }
                     }}
                     options={[
-                      { label: "仅看本段", value: "off" },
+                      { label: "仅本段", value: "off" },
+                      { label: "前后15s", value: "pad" },
                       { label: "🛌三段联看", value: "std" },
                       { label: "前后60s", value: "wide" },
                     ]}
