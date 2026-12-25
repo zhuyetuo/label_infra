@@ -2513,7 +2513,7 @@ export default function AppDelivery() {
                 if (st.reviewed_scratches > 0 || st.explicit_done) hasAnyRev = true;
               }
             }
-            const isDayFullyConfirmed = isAll && totalN > 0 && revDogsDone >= totalN;
+            const isDayFullyConfirmed = isAll && totalN > 0 && (revDogsDone >= totalN || (revScTot > 0 && revScDone >= revScTot));
             const isAllScratchesConfirmed = isAll && revScTot > 0 && revScDone >= revScTot;
 
             const bg = isDayFullyConfirmed
