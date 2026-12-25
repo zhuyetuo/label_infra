@@ -950,36 +950,42 @@ async def generate_delivery(
                     e["sample_id"] = items[k]["sample_id"]
         else:
             batch_res = await edge_client.infer_batch(items, model=model, post_mode="board", extra=WITMOTION_GATE)
-        for entry in batch_res:
-            sid = str(entry.get("sample_id") or "")
-            meta = item_meta.get(sid)
-            if not meta:
-                continue
-            dog_name, imu_id = meta
-            if not entry.get("ok"):
-                err_files += 1
-                continue
-            ok_files += 1
-            res = entry.get("result") or {}
-            segs_map = res.get("segments") or {}
-            for lbl, sg_list in segs_map.items():
-                cls = LABEL_TO_CLS.get(str(lbl).strip())
-                if cls is None:
+        def _parse_batch_res_sync() -> tuple[int, int]:
+            _ok = 0
+            _err = 0
+            for entry in batch_res:
+                sid = str(entry.get("sample_id") or "")
+                meta = item_meta.get(sid)
+                if not meta:
                     continue
-                for sg in sg_list or []:
-                    s_ts = _parse_ts_sec(sg.get("start_ts"))
-                    e_ts = _parse_ts_sec(sg.get("end_ts"))
-                    if s_ts is None or e_ts is None or e_ts <= s_ts:
+                dog_name, imu_id = meta
+                if not entry.get("ok"):
+                    _err += 1
+                    continue
+                _ok += 1
+                res = entry.get("result") or {}
+                segs_map = res.get("segments") or {}
+                for lbl, sg_list in segs_map.items():
+                    cls = LABEL_TO_CLS.get(str(lbl).strip())
+                    if cls is None:
                         continue
-                    conf_raw = float(sg.get("conf_mean") or sg.get("conf") or sg.get("conf_max") or 1.0)
-                    conf_pct = int(round(conf_raw * 100.0)) if conf_raw <= 1.0 else int(round(conf_raw))
-                    dog_raw_segs[dog_name].append({
-                        "cls": cls,
-                        "start_ts": s_ts,
-                        "end_ts": e_ts,
-                        "conf": max(0, min(100, conf_pct)),
-                        "imu_id": imu_id,
-                    })
+                    for sg in sg_list or []:
+                        s_ts = _parse_ts_sec(sg.get("start_ts"))
+                        e_ts = _parse_ts_sec(sg.get("end_ts"))
+                        if s_ts is None or e_ts is None or e_ts <= s_ts:
+                            continue
+                        conf_raw = float(sg.get("conf_mean") or sg.get("conf") or sg.get("conf_max") or 1.0)
+                        conf_pct = int(round(conf_raw * 100.0)) if conf_raw <= 1.0 else int(round(conf_raw))
+                        dog_raw_segs[dog_name].append({
+                            "cls": cls,
+                            "start_ts": s_ts,
+                            "end_ts": e_ts,
+                            "conf": max(0, min(100, conf_pct)),
+                            "imu_id": imu_id,
+                        })
+            return _ok, _err
+
+        ok_files, err_files = await asyncio.to_thread(_parse_batch_res_sync)
     elapsed_s = round(time.time() - t0, 2)
     sleep_err = ""
     try:
