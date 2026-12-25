@@ -185,7 +185,7 @@ export default function ItchAnalyticsPanel({
   );
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 8, height: "calc(100vh - 190px)", minHeight: 480 }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 8, height: "100%", minHeight: 0, flex: 1 }}>
       {/* 一行概览：悬停看详细 */}
       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 12 }}>
         <Tooltip title={summaryTip}>

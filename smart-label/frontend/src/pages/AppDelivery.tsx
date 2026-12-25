@@ -593,7 +593,8 @@ export default function AppDelivery() {
   const [imuViewMap, setImuViewMap] = useState<Record<string, string>>({});
   // 表格分页受控 & 时间轴点击定位高亮（不直接弹播放）
   const [tablePageMap, setTablePageMap] = useState<Record<string, number>>({});
-  const [tablePageSize, setTablePageSize] = useState<number>(12);
+  const [tablePageSize, setTablePageSize] = useState<number>(50);
+  const [calExpanded, setCalExpanded] = useState<boolean>(false);
   const [highlightKeyMap, setHighlightKeyMap] = useState<Record<string, string>>({});
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
 
@@ -1971,6 +1972,7 @@ export default function AppDelivery() {
   };
 
   const pickDay = (d: MergedDayCard) => {
+    setCalExpanded(false);
     setSelectedDate(d.date);
     setSelectedDogs(d.dogs.map((x) => x.key));
     setVidModal((o) => ({ ...o, open: false }));
@@ -2121,20 +2123,49 @@ export default function AppDelivery() {
   };
 
   return (
-    <div style={{ padding: 16 }}>
-      {/* 1. 日历总览（按月 / 全部 两个模式） */}
-      <Card
-        size="small"
-        title={
-          <Space size={8} wrap>
-            <CalendarOutlined />
-            <Title level={5} style={{ margin: 0 }}>App 真实行为事件交付 · 日历总览</Title>
-            <Tag color={isTestModel ? "orange" : "green"} style={{ margin: 0, fontWeight: 600 }}>
-              {isTestModel ? "🧪 测试隔离" : "🔒 正式交付"}
+    <div style={{ margin: "-14px -14px", height: "calc(100vh - 86px)", display: "flex", flexDirection: "column", gap: 8, overflow: "hidden" }}>
+      {/* 顶部统一导航与全局控制栏（一级导航：4个独立视图互不干扰） */}
+      <div
+        style={{
+          flex: "none",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          flexWrap: "wrap",
+          padding: "6px 12px",
+          borderRadius: 8,
+          background: token.colorBgContainer,
+          border: `1px solid ${token.colorBorderSecondary}`,
+        }}
+      >
+        <Space size={8} wrap align="center">
+          <Text strong style={{ fontSize: 14, whiteSpace: "nowrap" }}>App 交付</Text>
+          <Segmented
+            size="small"
+            value={calMode}
+            onChange={(v) => setCalMode(v as "month" | "all" | "accuracy" | "itch")}
+            options={[
+              { label: "日历复核", value: "month" },
+              { label: `全部 (${visibleDays.length}天)`, value: "all" },
+              { label: "准确率", value: "accuracy" },
+              { label: "瘙痒分析", value: "itch" },
+            ]}
+          />
+          <Tooltip
+            title={
+              isTestModel
+                ? "测试隔离模式：推理结果按测试模型名独立缓存，绝不覆盖正式交付 (v11_micro_kd61_b045) 数据"
+                : "正式交付模式：端侧板端现网模型 (v11_micro_kd61_b045)"
+            }
+          >
+            <Tag color={isTestModel ? "orange" : "green"} style={{ margin: 0, cursor: "help" }}>
+              {isTestModel ? "测试" : "正式"}
             </Tag>
-            <Select
-              size="small"
-              style={{ width: 430 }}
+          </Tooltip>
+          <Select
+            size="small"
+            style={{ width: 320 }}
               popupMatchSelectWidth={false}
               value={edgeModel}
               onChange={(v) => {
@@ -2188,21 +2219,8 @@ export default function AppDelivery() {
                 },
               ]}
             />
-          </Space>
-        }
-        extra={
-          <Space size={8} wrap>
-            <Segmented
-              size="small"
-              value={calMode}
-              onChange={(v) => setCalMode(v as "month" | "all" | "accuracy" | "itch")}
-              options={[
-                { label: "按月", value: "month" },
-                { label: `全部 (${visibleDays.length}天)`, value: "all" },
-                { label: "准确率", value: "accuracy" },
-                { label: "瘙痒分析", value: "itch" },
-              ]}
-            />
+        </Space>
+        <Space size={6} wrap align="center">
             <Segmented size="small" value={siteFilter} onChange={(v) => handleSiteChange(String(v))} options={siteOptions} />
             {autoDaily?.running && (
               <Tooltip
@@ -2272,20 +2290,34 @@ export default function AppDelivery() {
                 工具与批量
               </Button>
             </Badge>
-            <Button size="small" icon={<ReloadOutlined />} loading={loadingDays} onClick={() => void loadDays(false)}>
-              刷新
-            </Button>
-          </Space>
-        }
+            <Tooltip title="刷新日期列表">
+              <Button size="small" icon={<ReloadOutlined />} loading={loadingDays} onClick={() => void loadDays(false)} />
+            </Tooltip>
+        </Space>
+      </div>
+
+      {/* 二级工作区：瘙痒分析 / 准确率 / 日历复核 各自独立，绝不混叠 */}
+      <div
+        style={{
+          flex: (calMode === "itch" || calMode === "accuracy" || !data) ? 1 : "none",
+          minHeight: 0,
+          display: "flex",
+          flexDirection: "column",
+          padding: "8px 12px",
+          borderRadius: 8,
+          background: token.colorBgContainer,
+          border: `1px solid ${token.colorBorderSecondary}`,
+          overflow: (calMode === "itch" || calMode === "accuracy") ? "hidden" : "visible",
+        }}
       >
-        <div style={{ display: calMode === "itch" ? "none" : "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 8 }}>
+        <div style={{ display: (calMode === "itch" || calMode === "accuracy") ? "none" : "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: (calMode === "month" && !!data && !calExpanded) ? 0 : 6 }}>
           <Space size={6} wrap>
             {calMode === "month" && calData.months.length > 0 && (() => {
               const mIdx = calData.months.indexOf(calData.curMonth);
               return (
                 <>
                   <Button size="small" disabled={mIdx <= 0} onClick={() => setActiveMonth(calData.months[mIdx - 1])}>
-                    ‹ 上一月
+                    ‹
                   </Button>
                   {calData.months.map((m) => (
                     <Button
@@ -2298,8 +2330,18 @@ export default function AppDelivery() {
                     </Button>
                   ))}
                   <Button size="small" disabled={mIdx < 0 || mIdx >= calData.months.length - 1} onClick={() => setActiveMonth(calData.months[mIdx + 1])}>
-                    下一月 ›
+                    ›
                   </Button>
+                  {!!data && (
+                    <Button
+                      size="small"
+                      type="text"
+                      style={{ fontSize: 12, padding: "0 6px" }}
+                      onClick={() => setCalExpanded((v) => !v)}
+                    >
+                      {calExpanded ? "收起月历 ▲" : "展开月历 ▼"}
+                    </Button>
+                  )}
                 </>
               );
             })()}
@@ -2319,19 +2361,20 @@ export default function AppDelivery() {
               </Text>
             )}
           </Space>
-          <Space size={12} wrap style={{ fontSize: 12 }}>
-            <Space size={4}>
-              <span style={{ display: "inline-block", width: 12, height: 12, borderRadius: 3, background: "rgba(82,196,26,0.35)", border: "1px solid #52c41a" }} />
-              <Text type="secondary" style={{ fontSize: 12 }}>全部已推理</Text>
-            </Space>
-            <Space size={4}>
-              <span style={{ display: "inline-block", width: 12, height: 12, borderRadius: 3, background: "rgba(250,173,20,0.32)", border: "1px solid #faad14" }} />
-              <Text type="secondary" style={{ fontSize: 12 }}>部分已推理</Text>
-            </Space>
-            <Space size={4}>
-              <span style={{ display: "inline-block", width: 12, height: 12, borderRadius: 3, background: token.colorFillQuaternary, border: `1px solid ${token.colorBorderSecondary}` }} />
-              <Text type="secondary" style={{ fontSize: 12 }}>待推理</Text>
-            </Space>
+          <Space size={8} wrap style={{ fontSize: 12 }}>
+            <Tooltip
+              title={
+                <div style={{ fontSize: 12, lineHeight: 1.9 }}>
+                  <div><span style={{ display: "inline-block", width: 10, height: 10, borderRadius: 2, background: "rgba(82,196,26,0.35)", border: "1px solid #52c41a", marginRight: 6 }} />全部已推理</div>
+                  <div><span style={{ display: "inline-block", width: 10, height: 10, borderRadius: 2, background: "rgba(250,173,20,0.32)", border: "1px solid #faad14", marginRight: 6 }} />部分已推理</div>
+                  <div><span style={{ display: "inline-block", width: 10, height: 10, borderRadius: 2, background: "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.15)", marginRight: 6 }} />待推理</div>
+                  <div>🏅 全确认 = 该日抓挠已全部人工核对</div>
+                  <div>悬停日期格可看各模型待核明细</div>
+                </div>
+              }
+            >
+              <Text type="secondary" style={{ fontSize: 12, cursor: "help" }}>图例 ⓘ</Text>
+            </Tooltip>
             {(() => {
               const targetDates = calMode === "month"
                 ? calData.allDatesDesc.filter((dt) => dt.startsWith((calData.curMonth || "") + "-"))
@@ -2362,25 +2405,22 @@ export default function AppDelivery() {
                 </Tag>
               );
             })()}
-            <Space size={4}>
-              <Tag color="success" style={{ margin: 0, fontSize: 11, lineHeight: "16px", padding: "0 5px" }}>🏅 全确认</Tag>
-              <Text type="secondary" style={{ fontSize: 12 }}>人工复核已全部确认</Text>
-            </Space>
           </Space>
         </div>
 
         {(() => {
-          const renderTile = (dt: string | null, idx: number, showMonthPrefix: boolean) => {
+          const renderTile = (dt: string | null, idx: number, showMonthPrefix: boolean, mini = false) => {
             if (!dt) {
-              return <div key={`empty-${idx}`} style={{ height: 52, borderRadius: 6, background: "transparent" }} />;
+              return mini ? null : <div key={`empty-${idx}`} style={{ height: 40, borderRadius: 6, background: "transparent" }} />;
             }
             const card = calData.byDate.get(dt);
             if (!card) {
+              if (mini) return null;
               return (
                 <div
                   key={dt}
                   style={{
-                    height: 52,
+                    height: 40,
                     borderRadius: 6,
                     padding: "5px 8px",
                     background: token.colorFillQuaternary,
@@ -2521,11 +2561,36 @@ export default function AppDelivery() {
                   </div>
                 }
               >
+                {mini ? (
+                  <div
+                    onClick={() => pickDay(card)}
+                    style={{
+                      cursor: "pointer",
+                      height: 24,
+                      minWidth: 28,
+                      padding: "0 5px",
+                      borderRadius: 4,
+                      background: bg,
+                      border: isSel ? `2px solid ${token.colorPrimary}` : `1px solid ${borderColor}`,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      gap: 3,
+                      fontSize: 11.5,
+                      fontWeight: isSel ? 700 : 500,
+                    }}
+                  >
+                    <span>{dt.slice(8)}</span>
+                    {!isDayFullyConfirmed && revScTot > revScDone && (
+                      <span style={{ width: 5, height: 5, borderRadius: "50%", background: "#faad14", display: "inline-block" }} />
+                    )}
+                  </div>
+                ) : (
                 <div
                   onClick={() => pickDay(card)}
                   style={{
                     cursor: "pointer",
-                    height: 52,
+                    height: 40,
                     borderRadius: 6,
                     padding: "4px 8px",
                     background: bg,
@@ -2566,6 +2631,7 @@ export default function AppDelivery() {
                     ) : null}
                   </div>
                 </div>
+                )}
               </Tooltip>
             );
           };
@@ -2681,8 +2747,8 @@ export default function AppDelivery() {
             );
 
             return (
-              <div>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginBottom: 12 }}>
+              <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", overflow: "hidden" }}>
+                <div style={{ flex: "none", display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 8 }}>
                   {cardBox("整体准确率", gAll, `已核对 ${dayRows.length} 天 · 完成 ${gAll.dogsDone}/${gAll.dogs} 狗次`)}
                   {cardBox("佛山狗场-博朗旺", gBlw, "含奥迪 / 小七 / 小黄 / 大黑 / 平安 / 富贵 / 旺财1 / 小白1")}
                   {cardBox("公司影棚", gYp, "含 bibi / 巴利 / lulu / 小满")}
@@ -2694,8 +2760,10 @@ export default function AppDelivery() {
                     当前模型下暂无人工复核记录
                   </div>
                 ) : (
+                  <div style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
                   <Table
                     size="small"
+                    sticky
                     rowKey="date"
                     pagination={false}
                     scroll={{ x: 760 }}
@@ -2712,6 +2780,8 @@ export default function AppDelivery() {
                             style={{ padding: 0, fontWeight: 600 }}
                             onClick={() => {
                               const card = calData.byDate.get(dt);
+                              setCalMode("month");
+                              setActiveMonth(dt.slice(0, 7));
                               if (card) pickDay(card);
                             }}
                           >
@@ -2737,20 +2807,29 @@ export default function AppDelivery() {
                       { title: "中大狗", key: "ml", width: 135, render: (_: unknown, r) => renderCell(r.midLarge, true) },
                     ]}
                   />
+                  </div>
                 )}
               </div>
             );
           }
 
           if (calMode === "month") {
+            if (!!data && !calExpanded) {
+              const monthDays = calData.monthGrid.filter((x): x is string => typeof x === "string" && calData.byDate.has(x));
+              return (
+                <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap", marginTop: 6 }}>
+                  {monthDays.map((dt, idx) => renderTile(dt, idx, false, true))}
+                </div>
+              );
+            }
             return (
               <div>
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 6, marginBottom: 4 }}>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 4, marginBottom: 3 }}>
                   {["周一", "周二", "周三", "周四", "周五", "周六", "周日"].map((w) => (
                     <div key={w} style={{ textAlign: "center", fontSize: 11, color: token.colorTextTertiary }}>{w}</div>
                   ))}
                 </div>
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 6 }}>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 4 }}>
                   {calData.monthGrid.map((dt, idx) => renderTile(dt, idx, false))}
                 </div>
               </div>
@@ -2772,10 +2851,10 @@ export default function AppDelivery() {
             </div>
           );
         })()}
-      </Card>
+      </div>
 
-      {/* 3. 预览结果 */}
-      {calMode !== "itch" && (!data ? (
+      {/* 3. 当日复核工作台（仅在日历/全部模式下展示，一屏自适应内部滚动） */}
+      {calMode !== "itch" && calMode !== "accuracy" && (!data ? (
         <div style={{ marginTop: 8, textAlign: "center", padding: "10px 0", fontSize: 12, opacity: 0.55 }}>
           点击日历任意日期开始复核
         </div>
@@ -2838,56 +2917,60 @@ export default function AppDelivery() {
               const s = x.dog.site || data.site;
               return s !== "bolangwang" && s !== "yingpeng";
             });
-            const progressBar = (
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, paddingTop: 6, marginTop: 2, borderTop: "1px solid rgba(255,255,255,0.08)" }}>
-                <Space size={6} wrap>
-                    {allDayConfirmed ? (
-                      <Tag color="success" style={{ margin: 0, fontWeight: 700, fontSize: 12, padding: "2px 8px" }}>
-                        🏅 本日 {doneDogs}/{totDogs} 犬已完全确认（真 {trueSc} · 非 {falseSc}{unsureSc > 0 ? ` · 不确定 ${unsureSc}` : ""}）
-                      </Tag>
-                    ) : (
-                      <Tag color={revSc > 0 || doneDogs > 0 ? "gold" : "default"} style={{ margin: 0, fontSize: 12 }}>
-                        复核进度：{doneDogs}/{totDogs} 犬完全确认 · 抓挠已核 {revSc}/{totSc} 条
-                        {(trueSc > 0 || falseSc > 0 || unsureSc > 0) ? `（真 ${trueSc} / 非 ${falseSc}${unsureSc > 0 ? ` / 不确定 ${unsureSc}` : ""}）` : ""}
-                      </Tag>
-                    )}
-
-                </Space>
-              </div>
+            const daySummaryBadge = allDayConfirmed ? (
+              <Tag color="success" style={{ margin: 0, fontWeight: 600, fontSize: 11.5 }}>
+                🏅 {data.date.slice(5)} 已全确认（真 {trueSc} · 非 {falseSc}{unsureSc > 0 ? ` · ?${unsureSc}` : ""}）
+              </Tag>
+            ) : (
+              <Tag color={revSc > 0 ? "gold" : "default"} style={{ margin: 0, fontSize: 11.5 }}>
+                {data.date.slice(5)} 进度：{doneDogs}/{totDogs} 犬 · 已核 {revSc}/{totSc}
+              </Tag>
             );
             return (
-              <Card size="small" style={{ marginTop: 8 }} styles={{ body: { padding: "8px 12px" } }}>
-                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  {blwDogs.length > 0 ? (
-                    <Space size={6} wrap align="center">
-                      <span style={{ fontSize: 11.5, fontWeight: 700, color: "#69b1ff", borderLeft: "3px solid #1677ff", paddingLeft: 6, minWidth: 100, display: "inline-block" }}>
+              <div
+                style={{
+                  flex: "none",
+                  padding: "6px 10px",
+                  borderRadius: 8,
+                  background: token.colorBgContainer,
+                  border: `1px solid ${token.colorBorderSecondary}`,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 5,
+                }}
+              >
+                {blwDogs.length > 0 ? (
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <Space size={5} wrap align="center">
+                      <span style={{ fontSize: 11.5, fontWeight: 700, color: "#69b1ff", borderLeft: "3px solid #1677ff", paddingLeft: 6, minWidth: 96, display: "inline-block" }}>
                         佛山狗场-博朗旺
                       </span>
                       {blwDogs.map(renderDogBtn)}
                     </Space>
-                  ) : (
-                    <Space size={6} wrap align="center">
-                      <Text strong style={{ fontSize: 13 }}>切换查看狗狗：</Text>
+                    {ypDogs.length === 0 && daySummaryBadge}
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <Space size={5} wrap align="center">
+                      <Text strong style={{ fontSize: 12.5 }}>狗狗：</Text>
                       {perDogStats.map(renderDogBtn)}
                     </Space>
-                  )}
-                  {blwDogs.length > 0 && ypDogs.length > 0 && (
-                    <Space size={6} wrap align="center">
-                      <span style={{ fontSize: 11.5, fontWeight: 700, color: "#b37feb", borderLeft: "3px solid #722ed1", paddingLeft: 6, minWidth: 100, display: "inline-block" }}>
+                    {daySummaryBadge}
+                  </div>
+                )}
+                {blwDogs.length > 0 && ypDogs.length > 0 && (
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <Space size={5} wrap align="center">
+                      <span style={{ fontSize: 11.5, fontWeight: 700, color: "#b37feb", borderLeft: "3px solid #722ed1", paddingLeft: 6, minWidth: 96, display: "inline-block" }}>
                         影棚
                       </span>
                       {ypDogs.map(renderDogBtn)}
-                    </Space>
-                  )}
-                  {blwDogs.length > 0 && otherDogs.length > 0 && (
-                    <Space size={6} wrap align="center">
-                      <Text type="secondary" style={{ fontSize: 11.5, minWidth: 100 }}>其他场地</Text>
                       {otherDogs.map(renderDogBtn)}
                     </Space>
-                  )}
-                  {progressBar}
-                </div>
-              </Card>
+                    {daySummaryBadge}
+                  </div>
+                )}
+              </div>
             );
           })()}
 
@@ -2991,62 +3074,64 @@ export default function AppDelivery() {
               }, 60);
             };
             return (
-              <Card
-                size="small"
-                style={{ marginTop: 12 }}
-                title={
-                  <Space size={8} wrap>
+              <div
+                style={{
+                  flex: 1,
+                  minHeight: 0,
+                  display: "flex",
+                  flexDirection: "column",
+                  padding: "8px 12px",
+                  borderRadius: 8,
+                  background: token.colorBgContainer,
+                  border: `1px solid ${token.colorBorderSecondary}`,
+                  overflow: "hidden",
+                }}
+              >
+                {/* 单犬核心指标 + 操作（一行紧凑展示，低频项收入「更多」悬浮窗） */}
+                <div style={{ flex: "none", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <Space size={8} wrap align="center">
                     <SitePill site={dog.site || data.site} />
                     {(() => {
                       const cage = bolangwangCageNum(dog.site || data.site, dog.source_imus);
-                      return cage !== null ? <Tag color="geekblue" style={{ margin: 0 }}>{cage}号单间</Tag> : null;
+                      return cage !== null ? <Tag color="geekblue" style={{ margin: 0 }}>{cage}号笼</Tag> : null;
                     })()}
-                    <Text strong style={{ fontSize: 16 }}>{dog.dog_name}</Text>
-                    <Tag>{dog.device_id}</Tag>
-                    {isTestModel && (
-                      <Button
-                        size="small"
-                        type={cmpOpen[dKey] ? "primary" : "default"}
-                        loading={!!cmpLoading[dKey]}
-                        onClick={() => void loadProdForCompare(dKey, dog)}
-                      >
-                        {cmpOpen[dKey] ? "收起正式版对比" : "⚔️ 对比正式版 (v11_micro)"}
-                      </Button>
-                    )}
-                    {dogFused.per_imu ? (
-                      <Segmented
-                        size="small"
-                        value={imuView}
-                        onChange={(v) => setImuViewMap((o) => ({ ...o, [dKey]: String(v) }))}
-                        options={[
-                          { label: `融合（${dogFused.source_imus.join(" + ")}）`, value: "" },
-                          ...dogFused.source_imus.map((im) => ({ label: <span>只看 <ImuTag imu={im} /></span>, value: im })),
-                          { label: <Tooltip title="融合结果和每个项圈各自的时间轴上下对齐，查融合是否合理"><span>对比</span></Tooltip>, value: CMP_VIEW },
-                        ]}
-                      />
-                    ) : (
-                      <Tag color="cyan">来源：{dog.source_imus.join(" + ")}</Tag>
-                    )}
-                    <Tag color={dog.coverage.raw_coverage_pct >= 90 ? "success" : dog.coverage.raw_coverage_pct >= 70 ? "warning" : "error"}>
-                      原始覆盖率 {dog.coverage.raw_coverage_pct}%（断档 {dog.coverage.gap_count} 次）
+                    <Text strong style={{ fontSize: 15 }}>{dog.dog_name}</Text>
+                    <Tag color="#c44e52" style={{ margin: 0, fontWeight: 600 }}>
+                      抓挠 {dog.summary.scratch_count} 次 · {dog.summary.scratch_s}s
                     </Tag>
-                    {curDogStat.done ? (
-                      <Space size={4}>
-                        <Tag color="success" icon={<CheckCircleFilled />} style={{ margin: 0, fontWeight: 700 }}>
-                          {curDogStat.totalScratches > 0
-                            ? `本犬已完全确认（抓挠 ${curDogStat.reviewedScratches}/${curDogStat.totalScratches} · 真 ${curDogStat.trueScratches} / 非 ${curDogStat.falseScratches}${curDogStat.unsureScratches > 0 ? ` / 不确定 ${curDogStat.unsureScratches}` : ""}）`
-                            : "本犬已确认（0 抓挠）"}
-                        </Tag>
-                        {curDogStat.explicitDone && curDogStat.reviewedScratches < curDogStat.totalScratches || (curDogStat.totalScratches === 0 && curDogStat.explicitDone) ? (
-                          <Button size="small" type="link" style={{ padding: 0, fontSize: 11 }} onClick={() => void toggleDogExplicitDone(curDogStat.site, dog.dog_name, false)}>
-                            取消
-                          </Button>
-                        ) : null}
-                      </Space>
-                    ) : curDogStat.totalScratches > 0 ? (
-                      <Space size={6}>
+                    <span style={{ fontSize: 12, color: "#73d13d" }}>活动 {fmtDur(dog.summary.active_s)}</span>
+                    <span style={{ fontSize: 12, color: "#69b1ff" }}>静止 {fmtDur(dog.summary.rest_s)}</span>
+                    {dog.summary.sleep_s != null && <SleepTag text={`睡眠 ${fmtDur(dog.summary.sleep_s)}`} />}
+                    <Tooltip
+                      title={
+                        <div style={{ fontSize: 12, lineHeight: 1.7 }}>
+                          <div>原始覆盖率：{dog.coverage.raw_coverage_pct}%（断档 {dog.coverage.gap_count} 次）</div>
+                          <div>未佩戴：{fmtDur(dog.summary.unworn_s)} · 0x09 事件：{dog.summary.event_count} 条</div>
+                          <div>项圈来源：{dog.source_imus.join(" + ")}（{dog.device_id}）</div>
+                        </div>
+                      }
+                    >
+                      <Text type="secondary" style={{ fontSize: 11.5, cursor: "help" }}>
+                        覆盖 {dog.coverage.raw_coverage_pct}% ⓘ
+                      </Text>
+                    </Tooltip>
+                    {imuView !== "" && (
+                      <Tag color="blue" closable onClose={() => setImuViewMap((o) => ({ ...o, [dKey]: "" }))} style={{ margin: 0 }}>
+                        视角：{imuView === CMP_VIEW ? "双项圈对比" : `只看 ${imuView}`}
+                      </Tag>
+                    )}
+                  </Space>
+                  <Space size={6} wrap align="center">
+                    {curDogStat.done || curDogStat.totalScratches === 0 ? (
+                      <Tag color="success" icon={<CheckCircleFilled />} style={{ margin: 0 }}>
+                        {curDogStat.totalScratches > 0
+                          ? `已核完 ${curDogStat.reviewedScratches}/${curDogStat.totalScratches}（真${curDogStat.trueScratches}/非${curDogStat.falseScratches}）`
+                          : "0 抓挠"}
+                      </Tag>
+                    ) : (
+                      <>
                         <Tag color="warning" style={{ margin: 0 }}>
-                          ⏳ 抓挠待确认剩余 {curDogStat.totalScratches - curDogStat.reviewedScratches} 条（已核 {curDogStat.reviewedScratches}/{curDogStat.totalScratches}）
+                          待核 {curDogStat.totalScratches - curDogStat.reviewedScratches} 条
                         </Tag>
                         <Button
                           size="small"
@@ -3061,31 +3146,56 @@ export default function AppDelivery() {
                         >
                           续看未确认
                         </Button>
-                      </Space>
-                    ) : (
-                      <Button
-                        size="small"
-                        type="primary"
-                        ghost
-                        icon={<CheckCircleOutlined />}
-                        onClick={() => void toggleDogExplicitDone(curDogStat.site, dog.dog_name, true, "0抓挠确认无误")}
-                      >
-                        确认本犬(0抓挠)无误
-                      </Button>
+                      </>
                     )}
+                    <Popover
+                      trigger="hover"
+                      placement="bottomRight"
+                      content={
+                        <Space direction="vertical" size={8} style={{ minWidth: 240 }}>
+                          {dogFused.per_imu && (
+                            <div>
+                              <div style={{ fontSize: 11.5, opacity: 0.7, marginBottom: 4 }}>项圈视角切换</div>
+                              <Segmented
+                                size="small"
+                                value={imuView}
+                                onChange={(v) => setImuViewMap((o) => ({ ...o, [dKey]: String(v) }))}
+                                options={[
+                                  { label: "融合", value: "" },
+                                  ...dogFused.source_imus.map((im) => ({ label: im, value: im })),
+                                  { label: "双轴对比", value: CMP_VIEW },
+                                ]}
+                              />
+                            </div>
+                          )}
+                          {isTestModel && (
+                            <Button
+                              size="small"
+                              block
+                              type={cmpOpen[dKey] ? "primary" : "default"}
+                              loading={!!cmpLoading[dKey]}
+                              onClick={() => void loadProdForCompare(dKey, dog)}
+                            >
+                              {cmpOpen[dKey] ? "收起正式版对比" : "⚔️ 对比正式版 (v11_micro)"}
+                            </Button>
+                          )}
+                          <Space size={6}>
+                            <Button size="small" icon={<CloudDownloadOutlined />} onClick={() => downloadExport("json", dKey)}>
+                              导出 JSON
+                            </Button>
+                            <Button size="small" icon={<CloudDownloadOutlined />} onClick={() => downloadExport("csv", dKey)}>
+                              导出 CSV
+                            </Button>
+                          </Space>
+                        </Space>
+                      }
+                    >
+                      <Button size="small" type={imuView !== "" || cmpOpen[dKey] ? "primary" : "default"} ghost={imuView !== "" || !!cmpOpen[dKey]}>
+                        更多 ▾
+                      </Button>
+                    </Popover>
                   </Space>
-                }
-                extra={
-                  <Space size={8}>
-                    <Button size="small" icon={<CloudDownloadOutlined />} onClick={() => downloadExport("json", dKey)}>
-                      导出 {dog.dog_name} JSON
-                    </Button>
-                    <Button size="small" icon={<CloudDownloadOutlined />} onClick={() => downloadExport("csv", dKey)}>
-                      导出 {dog.dog_name} CSV
-                    </Button>
-                  </Space>
-                }
-              >
+                </div>
                 {isTestModel && cmpOpen[dKey] && (() => {
                   const prodDog = cmpProdDog[dKey];
                   if (cmpLoading[dKey]) {
@@ -3215,22 +3325,7 @@ export default function AppDelivery() {
                     </Card>
                   );
                 })()}
-                <Row gutter={[12, 8]} style={{ marginBottom: 10 }}>
-                  <Col xs={12} sm={4}><Statistic title="抓挠次数" value={dog.summary.scratch_count} suffix="次" valueStyle={{ color: "#c44e52", fontSize: 18 }} /></Col>
-                  <Col xs={12} sm={4}><Statistic title="抓挠总时长" value={dog.summary.scratch_s} suffix="s" valueStyle={{ fontSize: 18 }} /></Col>
-                  <Col xs={12} sm={4}><Statistic title="活动时长" value={fmtDur(dog.summary.active_s)} valueStyle={{ color: "#55a868", fontSize: 18 }} /></Col>
-                  <Col xs={12} sm={4}>
-                    <Statistic
-                      title="静止/休息"
-                      value={fmtDur(dog.summary.rest_s)}
-                      suffix={dog.summary.sleep_s != null ? <SleepTag text={`睡眠 ${fmtDur(dog.summary.sleep_s)}`} /> : undefined}
-                      valueStyle={{ color: "#4c72b0", fontSize: 18 }}
-                    />
-                  </Col>
-                  <Col xs={12} sm={4}><Statistic title="未佩戴" value={fmtDur(dog.summary.unworn_s)} valueStyle={{ fontSize: 18 }} /></Col>
-                  <Col xs={12} sm={4}><Statistic title="0x09 事件数" value={dog.summary.event_count} suffix="条" valueStyle={{ fontSize: 18 }} /></Col>
-                </Row>
-
+                <div style={{ flex: "none" }}>
                 {imuView === CMP_VIEW && dogFused.per_imu ? (
                   // 对比：融合结果和每个项圈各自的结果上下对齐，看融合有没有吃掉/拼错片段
                   <Space direction="vertical" size={6} style={{ width: "100%" }}>
@@ -3279,7 +3374,8 @@ export default function AppDelivery() {
                   />
                 )}
 
-                <div ref={tableWrapRef} style={{ marginTop: 12 }}>
+                </div>
+                <div ref={tableWrapRef} style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", marginTop: 6 }}>
                   <style>{`
                     .ad-highlight-row > td {
                       background: rgba(250, 173, 20, 0.20) !important;
@@ -3292,7 +3388,7 @@ export default function AppDelivery() {
                       box-shadow: inset 3px 0 0 #faad14;
                     }
                   `}</style>
-                  <Space size={10} wrap style={{ marginBottom: 8 }}>
+                  <div style={{ flex: "none", display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6, marginBottom: 6 }}>
                     <Segmented
                       size="small"
                       value={cf}
@@ -3317,40 +3413,7 @@ export default function AppDelivery() {
                         },
                       ]}
                     />
-                    <Select
-                      size="small"
-                      style={{ width: 115 }}
-                      value={md}
-                      onChange={(v) => setMinDurFilter((o) => ({ ...o, [dKey]: Number(v) }))}
-                      options={[
-                        { label: "全部时长", value: 0 },
-                        { label: "时长 ≥ 3s", value: 3 },
-                        { label: "时长 ≥ 5s", value: 5 },
-                        { label: "时长 ≥ 10s", value: 10 },
-                      ]}
-                    />
-                    <Space size={4}>
-                      <Text type="secondary" style={{ fontSize: 12 }}>时段</Text>
-                      <Select
-                        size="small"
-                        style={{ width: 82 }}
-                        value={hFrom}
-                        onChange={(v) => setHourRange((o) => ({ ...o, [dKey]: [Number(v), Math.max(Number(v) + 1, hTo)] }))}
-                        options={Array.from({ length: 24 }, (_, h) => ({ label: `${String(h).padStart(2, "0")}:00`, value: h }))}
-                      />
-                      <Text type="secondary">–</Text>
-                      <Select
-                        size="small"
-                        style={{ width: 82 }}
-                        value={hTo}
-                        onChange={(v) => setHourRange((o) => ({ ...o, [dKey]: [Math.min(hFrom, Number(v) - 1), Number(v)] }))}
-                        options={Array.from({ length: 24 }, (_, h) => ({ label: `${String(h + 1).padStart(2, "0")}:00`, value: h + 1 }))}
-                      />
-                      {(hFrom !== 0 || hTo !== 24) && (
-                        <Button size="small" type="link" style={{ padding: 0 }} onClick={() => setHourRange((o) => ({ ...o, [dKey]: [0, 24] }))}>
-                          全天
-                        </Button>
-                      )}
+                    <Space size={6}>
                       <Segmented
                         size="small"
                         value={revFilter}
@@ -3366,10 +3429,70 @@ export default function AppDelivery() {
                           { label: `? 不确定 (${revCounts.un})`, value: "unsure" },
                         ]}
                       />
+                      <Popover
+                        trigger="hover"
+                        placement="bottomRight"
+                        content={
+                          <Space direction="vertical" size={8}>
+                            <Space size={6}>
+                              <Text style={{ fontSize: 12 }}>时长：</Text>
+                              <Select
+                                size="small"
+                                style={{ width: 115 }}
+                                value={md}
+                                onChange={(v) => setMinDurFilter((o) => ({ ...o, [dKey]: Number(v) }))}
+                                options={[
+                                  { label: "全部时长", value: 0 },
+                                  { label: "时长 ≥ 3s", value: 3 },
+                                  { label: "时长 ≥ 5s", value: 5 },
+                                  { label: "时长 ≥ 10s", value: 10 },
+                                ]}
+                              />
+                            </Space>
+                            <Space size={4}>
+                              <Text style={{ fontSize: 12 }}>时段：</Text>
+                              <Select
+                                size="small"
+                                style={{ width: 82 }}
+                                value={hFrom}
+                                onChange={(v) => setHourRange((o) => ({ ...o, [dKey]: [Number(v), Math.max(Number(v) + 1, hTo)] }))}
+                                options={Array.from({ length: 24 }, (_, h) => ({ label: `${String(h).padStart(2, "0")}:00`, value: h }))}
+                              />
+                              <span>–</span>
+                              <Select
+                                size="small"
+                                style={{ width: 82 }}
+                                value={hTo}
+                                onChange={(v) => setHourRange((o) => ({ ...o, [dKey]: [Math.min(hFrom, Number(v) - 1), Number(v)] }))}
+                                options={Array.from({ length: 24 }, (_, h) => ({ label: `${String(h + 1).padStart(2, "0")}:00`, value: h + 1 }))}
+                              />
+                              {(hFrom !== 0 || hTo !== 24 || md > 0) && (
+                                <Button
+                                  size="small"
+                                  type="link"
+                                  style={{ padding: 0 }}
+                                  onClick={() => {
+                                    setHourRange((o) => ({ ...o, [dKey]: [0, 24] }));
+                                    setMinDurFilter((o) => ({ ...o, [dKey]: 0 }));
+                                  }}
+                                >
+                                  重置
+                                </Button>
+                              )}
+                            </Space>
+                          </Space>
+                        }
+                      >
+                        <Button size="small" type={md > 0 || hFrom !== 0 || hTo !== 24 ? "primary" : "default"} ghost={md > 0 || hFrom !== 0 || hTo !== 24}>
+                          筛选{md > 0 || hFrom !== 0 || hTo !== 24 ? "●" : ""} ▾
+                        </Button>
+                      </Popover>
                       <Text type="secondary" style={{ fontSize: 12 }}>共 {filtered.length} 条</Text>
                     </Space>
-                  </Space>
+                  </div>
+                  <div style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
                   <Table
+                    sticky
                     size="small"
                     rowKey={(r) => `${r.seq}:${r.start_ts}`}
                     dataSource={tableRows}
@@ -3389,9 +3512,17 @@ export default function AppDelivery() {
                       },
                     }}
                     columns={[
-                      { title: "seq", dataIndex: "seq", width: 64 },
-                      { title: "开始时间", dataIndex: "start_time", width: 175, render: (v: string) => v.replace("T", " ").slice(0, 19) },
-                      { title: "Unix 秒", dataIndex: "start_ts", width: 110 },
+                      { title: "#", dataIndex: "seq", width: 56 },
+                      {
+                        title: "开始时间",
+                        dataIndex: "start_time",
+                        width: 165,
+                        render: (v: string, r) => (
+                          <Tooltip title={`Unix 秒: ${r.start_ts}`}>
+                            <span>{v.replace("T", " ").slice(0, 19)}</span>
+                          </Tooltip>
+                        ),
+                      },
                       { title: "时长", dataIndex: "duration_s", width: 76, render: (v: number) => `${v}s` },
                       {
                         // 表头放色块图例，行里只显示名称（0x09 类别号放在图例的悬停提示里）
@@ -3517,8 +3648,9 @@ export default function AppDelivery() {
                       },
                     ]}
                   />
+                  </div>
                 </div>
-              </Card>
+              </div>
             );
           })()}
 
