@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Checkbox, Empty, Popover, Segmented, Space, Spin, Table, Tag, Tooltip, Typography } from "antd";
 import request from "@/utils/request";
+import { useThemeStore } from "@/stores/themeStore";
 
 const { Text } = Typography;
 
@@ -105,10 +106,15 @@ const SITE_SHORT: Record<string, string> = {
   yingpeng: "影棚",
 };
 
-const C_COLOR: Record<string, { fg: string; bg: string; bd: string }> = {
+const C_COLOR_DARK: Record<string, { fg: string; bg: string; bd: string }> = {
   C0: { fg: "#73d13d", bg: "rgba(82,196,26,0.16)", bd: "rgba(115,209,61,0.5)" },
   C1: { fg: "#ffc53d", bg: "rgba(250,173,20,0.18)", bd: "rgba(255,197,61,0.55)" },
   C2: { fg: "#ff7875", bg: "rgba(255,77,79,0.20)", bd: "rgba(255,120,117,0.6)" },
+};
+const C_COLOR_LIGHT: Record<string, { fg: string; bg: string; bd: string }> = {
+  C0: { fg: "#389e0d", bg: "#f6ffed", bd: "#b7eb8f" },
+  C1: { fg: "#d46b08", bg: "#fffbe6", bd: "#ffe58f" },
+  C2: { fg: "#cf1322", bg: "#fff1f0", bd: "#ffa39e" },
 };
 
 // Whistle 百万犬 4 档 ↔ 我方 C0/C1/C2 全单位阈值体系
@@ -226,6 +232,103 @@ export default function ItchAnalyticsPanel({
   onPreviewClip?: (date: string, dogKey: string, opts?: { seq?: number; filterSeqs?: number[]; triStage?: boolean }) => void;
   onJumpDayDog?: (date: string, dogKey: string) => void;
 }) {
+  const isDark = useThemeStore((s) => s.mode === "dark");
+  const C_COLOR = isDark ? C_COLOR_DARK : C_COLOR_LIGHT;
+  const pal = isDark
+    ? {
+        surface: "rgba(255,255,255,0.02)",
+        surfaceAlt: "rgba(255,255,255,0.015)",
+        surfaceTop: "rgba(255,255,255,0.025)",
+        surfaceTrack: "rgba(255,255,255,0.04)",
+        border: "rgba(255,255,255,0.09)",
+        borderSoft: "rgba(255,255,255,0.06)",
+        borderSel: "rgba(255,255,255,0.15)",
+        grid: "rgba(255,255,255,0.07)",
+        text: "rgba(255,255,255,0.92)",
+        textSub: "rgba(255,255,255,0.68)",
+        textMute: "rgba(255,255,255,0.55)",
+        textTitle: "#e6f4ff",
+        green: "#95de64",
+        greenSoft: "#b7eb8f",
+        amber: "#ffd666",
+        orange: "#ff9c6e",
+        red: "#ff7875",
+        blue: "#69b1ff",
+        blueSoft: "#91caff",
+        cyan: "#5cdbd3",
+        purple: "#b37feb",
+        peach: "#ffc069",
+        pink: "#ff85c0",
+        pinkChipFg: "#ffd6e7",
+        pinkChipStrongFg: "#ffccc7",
+        pinkChipBg: "rgba(255,133,192,0.14)",
+        pinkChipStrongBg: "rgba(255,77,79,0.22)",
+        pinkRowBg: "rgba(255,133,192,0.12)",
+        selBg: "rgba(22,119,255,0.20)",
+        cardBg: "rgba(18,18,18,0.94)",
+        cardBd: "rgba(255,255,255,0.22)",
+        dotStroke: "#141414",
+        halo: "rgba(18,19,22,0.96)",
+        badgePopBg: "rgba(12,24,27,0.92)",
+        badgeC2Bg: "rgba(24,14,15,0.90)",
+        badgeC1Bg: "rgba(24,20,12,0.90)",
+        badgeC0Bg: "rgba(14,23,14,0.90)",
+        barEmpty: "rgba(255,255,255,0.06)",
+        w1Bg: "rgba(82,196,26,0.22)",
+        w2Bg: "rgba(82,196,26,0.34)",
+        w3Bg: "rgba(250,173,20,0.25)",
+        w4Bg: "rgba(255,77,79,0.26)",
+        sleepCardBd: "rgba(255,133,192,0.24)",
+        sleepCardBg: "rgba(255,133,192,0.035)",
+        sleepNightBg: "rgba(114,46,209,0.08)",
+      }
+    : {
+        surface: "#fafafa",
+        surfaceAlt: "#ffffff",
+        surfaceTop: "#f7f9fc",
+        surfaceTrack: "#f0f2f5",
+        border: "#e5e7eb",
+        borderSoft: "#eceff3",
+        borderSel: "#d9d9d9",
+        grid: "rgba(0,0,0,0.06)",
+        text: "#1f2937",
+        textSub: "#4b5563",
+        textMute: "#6b7280",
+        textTitle: "#0f172a",
+        green: "#237804",
+        greenSoft: "#135200",
+        amber: "#ad6800",
+        orange: "#d4380d",
+        red: "#cf1322",
+        blue: "#0958d9",
+        blueSoft: "#1677ff",
+        cyan: "#006d75",
+        purple: "#531dab",
+        peach: "#d46b08",
+        pink: "#c41d7f",
+        pinkChipFg: "#9e1068",
+        pinkChipStrongFg: "#a8071a",
+        pinkChipBg: "#fff0f6",
+        pinkChipStrongBg: "#fff1f0",
+        pinkRowBg: "#fff0f6",
+        selBg: "#e6f4ff",
+        cardBg: "rgba(255,255,255,0.98)",
+        cardBd: "#d9d9d9",
+        dotStroke: "#ffffff",
+        halo: "rgba(255,255,255,0.96)",
+        badgePopBg: "#e6fffb",
+        badgeC2Bg: "#fff1f0",
+        badgeC1Bg: "#fffbe6",
+        badgeC0Bg: "#f6ffed",
+        barEmpty: "rgba(0,0,0,0.05)",
+        w1Bg: "#f6ffed",
+        w2Bg: "#d9f7be",
+        w3Bg: "#fff7e6",
+        w4Bg: "#fff1f0",
+        sleepCardBd: "#ffadd2",
+        sleepCardBg: "#fff7fa",
+        sleepNightBg: "rgba(114,46,209,0.07)",
+      };
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState<ItchAnalyticsResp | null>(null);
   const [selectedDog, setSelectedDog] = useState<string>(() => selectedDogKey || "");
@@ -511,9 +614,9 @@ export default function ItchAnalyticsPanel({
         key: "pop",
         yCands: cands.length ? cands : [yp],
         text: th.popShort,
-        fg: "#5cdbd3",
-        bg: "rgba(12,24,27,0.92)",
-        bd: "rgba(92,219,211,0.55)",
+        fg: pal.cyan,
+        bg: pal.badgePopBg,
+        bd: isDark ? "rgba(92,219,211,0.55)" : "#87e8de",
       });
     }
     if (yMax > th.c2Line && yC2 - PT >= 16) {
@@ -524,9 +627,9 @@ export default function ItchAnalyticsPanel({
         key: "c2",
         yCands: [topY, midY, botY],
         text: th.c2Text,
-        fg: "#ff9c6e",
-        bg: "rgba(24,14,15,0.90)",
-        bd: "rgba(255,120,117,0.40)",
+        fg: pal.orange,
+        bg: pal.badgeC2Bg,
+        bd: isDark ? "rgba(255,120,117,0.40)" : "#ffa39e",
       });
     }
     if (yMax > th.c1Line && yC1 - yC2 >= 16) {
@@ -537,9 +640,9 @@ export default function ItchAnalyticsPanel({
         key: "c1",
         yCands: [midY, topY, botY],
         text: th.c1Text,
-        fg: "#ffd666",
-        bg: "rgba(24,20,12,0.90)",
-        bd: "rgba(255,197,61,0.40)",
+        fg: pal.amber,
+        bg: pal.badgeC1Bg,
+        bd: isDark ? "rgba(255,197,61,0.40)" : "#ffe58f",
       });
     }
     if (PT + ch - yC1 >= 16) {
@@ -550,9 +653,9 @@ export default function ItchAnalyticsPanel({
         key: "c0",
         yCands: [botY, midY, topY],
         text: th.c0Text,
-        fg: "#95de64",
-        bg: "rgba(14,23,14,0.90)",
-        bd: "rgba(149,222,100,0.38)",
+        fg: pal.green,
+        bg: pal.badgeC0Bg,
+        bd: isDark ? "rgba(149,222,100,0.38)" : "#b7eb8f",
       });
     }
 
@@ -686,13 +789,13 @@ export default function ItchAnalyticsPanel({
           scrollbarWidth: "none",
           padding: "4px 10px",
           borderRadius: 6,
-          background: "rgba(255,255,255,0.025)",
-          border: "1px solid rgba(255,255,255,0.07)",
+          background: pal.surfaceTop,
+          border: `1px solid ${pal.borderSoft}`,
           fontSize: 11.5,
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "nowrap", minWidth: 0 }}>
-          <Text strong style={{ fontSize: 11.5, color: "#e6f4ff", flexShrink: 0 }}>📏 Whistle原生↔C档：</Text>
+          <Text strong style={{ fontSize: 11.5, color: pal.textTitle, flexShrink: 0 }}>📏 Whistle原生↔C档：</Text>
           <Tag color="cyan" style={{ margin: 0, fontWeight: 600, fontSize: 11 }}>
             纯爪抓挠(不含舔啃蹭)
           </Tag>
@@ -711,14 +814,14 @@ export default function ItchAnalyticsPanel({
             overlayStyle={{ maxWidth: 520 }}
             content={
               <div style={{ fontSize: 12, lineHeight: 1.7 }}>
-                <div style={{ fontWeight: 700, marginBottom: 4, color: "#69b1ff" }}>
+                <div style={{ fontWeight: 700, marginBottom: 4, color: pal.blue }}>
                   ① 行为范围 1:1 对齐：为什么只是「纯爪子抓挠」而不含舔舐/啃咬/磨蹭？
                 </div>
                 <div style={{ marginBottom: 8, opacity: 0.92 }}>
                   • <b>Whistle 官方口径</b>：将瘙痒拆为两个完全独立的指标——<b>Scratching（后爪高频抓挠，原生按「秒/天」分 4 档：&lt;52s / 53~113s / 114~315s / &gt;315s）</b>；而 <b>Licking（舔毛/啃咬）</b> 单独按「分钟/天」统计（正常犬日常理毛可达十余分钟，若混入秒数档会直接爆表）。<br />
                   • <b>我方 0x09 6分类模型</b>：显式将 <b>舔/啃/蹭、甩头/吠叫、进食/饮水</b> 独立建类竞争抑制，输出 <code>class 3 抓挠</code> <b>仅统计纯爪抓挠</b>，与 Whistle Scratching 物理口径严格一致。
                 </div>
-                <div style={{ fontWeight: 700, marginBottom: 4, color: "#95de64" }}>
+                <div style={{ fontWeight: 700, marginBottom: 4, color: pal.green }}>
                   ② 原生「秒/天」→「次/天」→「次/h」换算公式验算
                 </div>
                 <div style={{ marginBottom: 6, opacity: 0.92 }}>
@@ -754,7 +857,7 @@ export default function ItchAnalyticsPanel({
       {/* 主体左右双栏 */}
       <div style={{ flex: 1, minHeight: 0, display: "grid", gridTemplateColumns: "242px 1fr", gap: 10 }}>
         {/* 左栏：各犬实时状态与动态基线排行（同时展示 次/h + 次数 + C等级） */}
-        <div style={{ overflowY: "auto", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 6 }}>
+        <div style={{ overflowY: "auto", border: `1px solid ${pal.border}`, background: pal.surfaceAlt, borderRadius: 8, padding: 6 }}>
           {filteredDogs.map((d) => {
             const isSel = d.dog_key === activeDogKey;
             const cl = d.latest_c_level || "C0";
@@ -768,14 +871,14 @@ export default function ItchAnalyticsPanel({
                   padding: "6px 8px",
                   marginBottom: 4,
                   borderRadius: 6,
-                  background: isSel ? "rgba(22,119,255,0.20)" : "rgba(255,255,255,0.015)",
-                  border: isSel ? "1px solid #1677ff" : "1px solid rgba(255,255,255,0.05)",
+                  background: isSel ? pal.selBg : pal.surface,
+                  border: isSel ? "1px solid #1677ff" : `1px solid ${pal.borderSoft}`,
                   borderLeft: `3px solid ${isSel ? "#1677ff" : cc.fg}`,
                 }}
               >
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
                   <Space size={5}>
-                    <span style={{ fontSize: 10.5, color: d.site === "bolangwang" ? "#69b1ff" : "#b37feb" }}>
+                    <span style={{ fontSize: 10.5, color: d.site === "bolangwang" ? pal.blue : pal.purple }}>
                       {SITE_SHORT[d.site] ?? d.site}
                     </span>
                     <Text strong style={{ fontSize: 13 }}>{d.dog_name}</Text>
@@ -798,7 +901,7 @@ export default function ItchAnalyticsPanel({
                   <span style={{ color: cc.fg, fontWeight: 600 }}>
                     {d.latest_rate_per_hour}/h · {d.latest_count}次 · {Math.round(d.latest_duration_s)}s
                   </span>
-                  <span style={{ color: "rgba(255,255,255,0.55)", fontSize: 11 }}>
+                  <span style={{ color: pal.textMute, fontSize: 11 }}>
                     基线 {d.median_rate_per_hour}/h
                   </span>
                 </div>
@@ -817,8 +920,8 @@ export default function ItchAnalyticsPanel({
                 style={{
                   padding: "6px 12px",
                   borderRadius: 8,
-                  border: "1px solid rgba(255,255,255,0.09)",
-                  background: "rgba(255,255,255,0.02)",
+                  border: `1px solid ${pal.border}`,
+                  background: pal.surfaceAlt,
                 }}
               >
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5, marginBottom: 4, gap: 6, flexWrap: "nowrap", whiteSpace: "nowrap", overflow: "hidden" }}>
@@ -826,7 +929,7 @@ export default function ItchAnalyticsPanel({
                     <b>尺子① Whistle 原生总时长定位</b>
                     {focusRow && (
                       <span style={{ marginLeft: 6, opacity: 0.9 }}>
-                        （{focusRow.date.slice(5)}：实测 <b style={{ color: "#ffd666" }}>{Math.round(focusRow.scratch_duration_s)}s</b>
+                        （{focusRow.date.slice(5)}：实测 <b style={{ color: pal.amber }}>{Math.round(focusRow.scratch_duration_s)}s</b>
                         {Math.abs(Math.round(focusNormSec) - Math.round(focusRow.scratch_duration_s)) >= 2
                           ? ` [佩戴${focusRow.wear_hours}h→折24h ${Math.round(focusNormSec)}s/天]`
                           : ` [24h折算 ${Math.round(focusNormSec)}s/天]`}
@@ -853,7 +956,7 @@ export default function ItchAnalyticsPanel({
                       top: 0,
                       transform: "translateX(-50%)",
                       transition: "left 0.18s ease",
-                      color: focusRow ? pointColor(focusRow) : "#fff",
+                      color: focusRow ? pointColor(focusRow) : pal.text,
                       fontSize: 11,
                       lineHeight: 1,
                       fontWeight: 900,
@@ -862,19 +965,19 @@ export default function ItchAnalyticsPanel({
                     ▼
                   </div>
                   <div style={{ display: "flex", height: 30, borderRadius: 5, overflow: "hidden", lineHeight: 1.2 }}>
-                    <div style={{ width: "22%", background: "rgba(82,196,26,0.22)", borderRight: "1px solid rgba(255,255,255,0.15)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", color: "#95de64" }}>
+                    <div style={{ width: "22%", background: pal.w1Bg, borderRight: `1px solid ${pal.borderSel}`, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", color: pal.green }}>
                       <span style={{ fontSize: 10.5, fontWeight: 700 }}>W①极少 &lt;52s/天</span>
                       <span style={{ fontSize: 9.5, opacity: 0.85 }}>C0 · &lt;0.30/h (&lt;7次)</span>
                     </div>
-                    <div style={{ width: "24%", background: "rgba(82,196,26,0.34)", borderRight: "2px dashed #36cfc9", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", color: "#b7eb8f" }}>
+                    <div style={{ width: "24%", background: pal.w2Bg, borderRight: "2px dashed #13c2c2", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", color: pal.greenSoft }}>
                       <span style={{ fontSize: 10.5, fontWeight: 700 }}>W②偶尔 53~113s/天</span>
                       <span style={{ fontSize: 9.5, opacity: 0.9 }}>C0 · ≤0.65/h (7~16次)</span>
                     </div>
-                    <div style={{ width: "30%", background: "rgba(250,173,20,0.25)", borderRight: "1px solid rgba(255,255,255,0.15)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", color: "#ffd666" }}>
+                    <div style={{ width: "30%", background: pal.w3Bg, borderRight: `1px solid ${pal.borderSel}`, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", color: pal.amber }}>
                       <span style={{ fontSize: 10.5, fontWeight: 700 }}>W③偏高 114~315s/天</span>
                       <span style={{ fontSize: 9.5, opacity: 0.9 }}>C1 · 0.65~1.8/h (16~43次)</span>
                     </div>
-                    <div style={{ width: "24%", background: "rgba(255,77,79,0.26)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", color: "#ff9c6e" }}>
+                    <div style={{ width: "24%", background: pal.w4Bg, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", color: pal.orange }}>
                       <span style={{ fontSize: 10.5, fontWeight: 700 }}>W④重度 &gt;315s/天</span>
                       <span style={{ fontSize: 9.5, opacity: 0.9 }}>C2 · &gt;1.8/h (&gt;43次)</span>
                     </div>
@@ -887,8 +990,8 @@ export default function ItchAnalyticsPanel({
                 style={{
                   padding: "7px 12px",
                   borderRadius: 8,
-                  border: "1px solid rgba(255,255,255,0.09)",
-                  background: "rgba(255,255,255,0.02)",
+                  border: `1px solid ${pal.border}`,
+                  background: pal.surfaceAlt,
                   display: "flex",
                   flexDirection: "column",
                   justifyContent: "space-between",
@@ -904,7 +1007,7 @@ export default function ItchAnalyticsPanel({
                   <span>
                     演进：<span style={{ opacity: 0.7 }}>首日 {activeBaseline.initial_baseline_rate ?? 0.65}/h</span>
                     {" → "}
-                    <b style={{ color: "#69b1ff", fontSize: 14 }}>
+                    <b style={{ color: pal.blue, fontSize: 14 }}>
                       {focusRow?.dynamic_baseline_rate ?? activeBaseline.median_rate_per_hour} 次/h
                     </b>
                     <span style={{ opacity: 0.75, fontSize: 11 }}>
@@ -913,9 +1016,9 @@ export default function ItchAnalyticsPanel({
                   </span>
                   {focusRow && (
                     <span style={{ fontSize: 11.5 }}>
-                      相对自身 <b style={{ color: (focusRow.ratio_vs_self ?? 1) >= 1.8 ? "#ff7875" : "#95de64" }}>{focusRow.ratio_vs_self ?? "-"}×</b>
+                      相对自身 <b style={{ color: (focusRow.ratio_vs_self ?? 1) >= 1.8 ? pal.red : pal.green }}>{focusRow.ratio_vs_self ?? "-"}×</b>
                       {" · "}
-                      群体 <b style={{ color: (focusRow.ratio_vs_group ?? 1) >= 2.0 ? "#faad14" : "#95de64" }}>{focusRow.ratio_vs_group ?? "-"}×</b>
+                      群体 <b style={{ color: (focusRow.ratio_vs_group ?? 1) >= 2.0 ? pal.peach : pal.green }}>{focusRow.ratio_vs_group ?? "-"}×</b>
                     </span>
                   )}
                 </div>
@@ -930,8 +1033,8 @@ export default function ItchAnalyticsPanel({
                   display: "flex",
                   flexDirection: "column",
                   borderRadius: 8,
-                  border: "1px solid rgba(255,255,255,0.09)",
-                  background: "rgba(255,255,255,0.015)",
+                  border: `1px solid ${pal.border}`,
+                  background: pal.surfaceAlt,
                   padding: "6px 10px",
                   minWidth: 0,
                   minHeight: 0,
@@ -965,7 +1068,7 @@ export default function ItchAnalyticsPanel({
                       >
                         📌{pinnedRow.date.slice(5)}
                         <a
-                          style={{ marginLeft: 5, color: "#ffd666" }}
+                          style={{ marginLeft: 5, color: pal.amber }}
                           onClick={(e) => {
                             e.stopPropagation();
                             onPreviewClip?.(
@@ -984,20 +1087,20 @@ export default function ItchAnalyticsPanel({
                     {hasSelfCurve && (
                       <Tooltip title="逐日实时演进动态个体基线（30天绿灯滑动 / 贝叶斯先验收缩）">
                         <Checkbox checked={showSelfBase} onChange={(e) => setShowSelfBase(e.target.checked)} style={{ fontSize: 11.5, marginInlineStart: 0 }}>
-                          <span style={{ color: "#91caff" }}>━个体基线</span>
+                          <span style={{ color: pal.blueSoft }}>━个体基线</span>
                         </Checkbox>
                       </Tooltip>
                     )}
                     {metric === "rate_per_hour" && (
                       <Tooltip title="3日指数加权移动平滑趋势线">
                         <Checkbox checked={showEma3} onChange={(e) => setShowEma3(e.target.checked)} style={{ fontSize: 11.5, marginInlineStart: 0 }}>
-                          <span style={{ color: "#ffc069" }}>┄3日平滑</span>
+                          <span style={{ color: pal.peach }}>┄3日平滑</span>
                         </Checkbox>
                       </Tooltip>
                     )}
                     <Tooltip title={th.popLabel}>
                       <Checkbox checked={showPopBase} onChange={(e) => setShowPopBase(e.target.checked)} style={{ fontSize: 11.5, marginInlineStart: 0 }}>
-                        <span style={{ color: "#5cdbd3" }}>┈{th.popShort}</span>
+                        <span style={{ color: pal.cyan }}>┈{th.popShort}</span>
                       </Checkbox>
                     </Tooltip>
                   </div>
@@ -1052,8 +1155,8 @@ export default function ItchAnalyticsPanel({
                       const val = yMax * frac;
                       return (
                         <g key={frac}>
-                          <line x1={PL} y1={y} x2={PL + cw} y2={y} stroke="rgba(255,255,255,0.07)" />
-                          <text x={PL - 7} y={y + 4} textAnchor="end" fontSize={11} fill="rgba(255,255,255,0.62)">
+                          <line x1={PL} y1={y} x2={PL + cw} y2={y} stroke={pal.grid} />
+                          <text x={PL - 7} y={y + 4} textAnchor="end" fontSize={11} fill={pal.textSub}>
                             {metric === "rate_per_hour" ? val.toFixed(1) : Math.round(val)}
                           </text>
                         </g>
@@ -1078,7 +1181,7 @@ export default function ItchAnalyticsPanel({
                     {showSelfBase && hasSelfCurve && dogRows.length > 0 && (
                       <g>
                         {dogRows.length > 1 && (
-                          <path d={selfPath} fill="none" stroke="#69b1ff" strokeWidth={1.8} strokeDasharray="6,3" />
+                          <path d={selfPath} fill="none" stroke={pal.blueSoft} strokeWidth={1.8} strokeDasharray="6,3" />
                         )}
                         {dogRows.map((r, i) => (
                           <circle
@@ -1086,8 +1189,8 @@ export default function ItchAnalyticsPanel({
                             cx={xAt(i)}
                             cy={yAt(dynSelfVals[i])}
                             r={2.5}
-                            fill="#141414"
-                            stroke="#69b1ff"
+                            fill={pal.dotStroke}
+                            stroke={pal.blueSoft}
                             strokeWidth={1.5}
                           />
                         ))}
@@ -1096,7 +1199,7 @@ export default function ItchAnalyticsPanel({
 
                     {/* 3 日指数平滑线 */}
                     {showEma3 && metric === "rate_per_hour" && dogRows.length > 1 && (
-                      <path d={emaPath} fill="none" stroke="#ffc069" strokeWidth={1.5} strokeDasharray="3,3" />
+                      <path d={emaPath} fill="none" stroke={pal.peach} strokeWidth={1.5} strokeDasharray="3,3" />
                     )}
 
                     {/* 当日实测主面积 + 主折线 */}
@@ -1149,7 +1252,7 @@ export default function ItchAnalyticsPanel({
                               y1={PT}
                               x2={x}
                               y2={PT + ch}
-                              stroke={isPin ? "rgba(255,133,192,0.55)" : "rgba(255,255,255,0.24)"}
+                              stroke={isPin ? "rgba(255,133,192,0.65)" : pal.borderSel}
                               strokeWidth={isPin ? 1.6 : 1}
                               strokeDasharray={isPin ? "4,2" : "2,2"}
                             />
@@ -1158,7 +1261,7 @@ export default function ItchAnalyticsPanel({
                           {isPin && (
                             <circle cx={x} cy={y} r={9} fill="rgba(255,133,192,0.20)" stroke="#ff85c0" strokeWidth={1.5} />
                           )}
-                          <circle cx={x} cy={y} r={isHov || isPin ? 6 : 4.2} fill={pCol} stroke="#141414" strokeWidth={1.6} />
+                          <circle cx={x} cy={y} r={isHov || isPin ? 6 : 4.2} fill={pCol} stroke={pal.dotStroke} strokeWidth={1.6} />
                           {showDate && (
                             <text
                               x={x}
@@ -1166,7 +1269,7 @@ export default function ItchAnalyticsPanel({
                               textAnchor="middle"
                               fontSize={10.5}
                               fontWeight={isPin ? 700 : 400}
-                              fill={isPin ? "#ff85c0" : isHov ? "#fff" : "rgba(255,255,255,0.58)"}
+                              fill={isPin ? pal.pink : isHov ? pal.text : pal.textMute}
                             >
                               {r.date.slice(5)}
                             </text>
@@ -1232,7 +1335,7 @@ export default function ItchAnalyticsPanel({
                                 : `${r.scratch_count}次`;
                         const haloStyle = {
                           paintOrder: "stroke" as const,
-                          stroke: "rgba(18,19,22,0.96)",
+                          stroke: pal.halo,
                           strokeWidth: 4.5,
                           strokeLinejoin: "round" as const,
                         };
@@ -1255,7 +1358,7 @@ export default function ItchAnalyticsPanel({
                                 y={ySub}
                                 textAnchor="middle"
                                 fontSize={9.5}
-                                fill="rgba(255,255,255,0.78)"
+                                fill={pal.textSub}
                                 style={haloStyle}
                               >
                                 ({subTxt})
@@ -1279,8 +1382,10 @@ export default function ItchAnalyticsPanel({
                           left: onLeftHalf ? undefined : PL + 10,
                           right: onLeftHalf ? PR + 10 : undefined,
                           zIndex: 10,
-                          background: "rgba(18,18,18,0.94)",
-                          border: "1px solid rgba(255,255,255,0.22)",
+                          background: pal.cardBg,
+                          border: `1px solid ${pal.cardBd}`,
+                          color: pal.text,
+                          boxShadow: isDark ? "0 6px 20px rgba(0,0,0,0.45)" : "0 6px 20px rgba(0,0,0,0.12)",
                           borderRadius: 6,
                           padding: "6px 10px",
                           fontSize: 11.5,
@@ -1299,12 +1404,12 @@ export default function ItchAnalyticsPanel({
                         <div>
                           纯爪抓挠实测：<b>{hr.rate_per_hour ?? "-"} 次/h</b> ｜ <b>{hr.scratch_count} 次</b>
                           {hr.scratch_count > 0 ? `（均 ${(hr.scratch_duration_s / hr.scratch_count).toFixed(1)}s/次 · 最长 ${hr.max_scratch_duration_s}s）` : ""}
-                          {" ｜ "}实测总时长 <b style={{ color: "#ffd666" }}>{Math.round(hr.scratch_duration_s)}s</b>（Whistle 24h折算 <b>{Math.round(hr.norm_24h_duration_s ?? hr.scratch_duration_s)}s/天</b>）
+                          {" ｜ "}实测总时长 <b style={{ color: pal.amber }}>{Math.round(hr.scratch_duration_s)}s</b>（Whistle 24h折算 <b>{Math.round(hr.norm_24h_duration_s ?? hr.scratch_duration_s)}s/天</b>）
                         </div>
-                        <div style={{ color: "#91caff" }}>
+                        <div style={{ color: pal.blueSoft }}>
                           当日动态个体基线：<b>{hr.dynamic_baseline_rate} 次/h</b>（约 {hr.dynamic_baseline_count} 次/天 · 自身 {hr.ratio_vs_self ?? "-"}× · 群体 {hr.ratio_vs_group ?? "-"}×）
                         </div>
-                        <div style={{ color: (hr.sleep_interrupt_count ?? 0) >= 2 ? "#ff85c0" : "rgba(255,255,255,0.82)" }}>
+                        <div style={{ color: (hr.sleep_interrupt_count ?? 0) >= 2 ? pal.pink : pal.textSub }}>
                           🛌 睡眠 <b>{hr.sleep_hours ?? 0}h</b> · 被痒醒 <b>{hr.sleep_interrupt_count ?? 0} 次</b>
                           {(hr.sleep_interrupt_bouts ?? 0) > (hr.sleep_interrupt_count ?? 0) ? `（醒后连挠 ${hr.sleep_interrupt_bouts} 段）` : ""}
                           {" · "}深睡0-5h <b>{hr.deep_night_interrupt_count ?? 0} 次</b>
@@ -1326,8 +1431,8 @@ export default function ItchAnalyticsPanel({
                     flex: "none",
                     padding: "6px 10px",
                     borderRadius: 8,
-                    border: "1px solid rgba(255,133,192,0.24)",
-                    background: "rgba(255,133,192,0.035)",
+                    border: `1px solid ${pal.sleepCardBd}`,
+                    background: pal.sleepCardBg,
                   }}
                 >
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5, marginBottom: 4, whiteSpace: "nowrap" }}>
@@ -1339,7 +1444,7 @@ export default function ItchAnalyticsPanel({
                     {focusRow && (
                       <span style={{ fontSize: 10.5 }}>
                         <span style={{ opacity: 0.7 }}>{focusRow.date.slice(5)} 睡{(focusRow.sleep_hours ?? 0).toFixed(1)}h · </span>
-                        <b style={{ color: (focusRow.sleep_interrupt_count ?? 0) >= 5 ? "#ff7875" : (focusRow.sleep_interrupt_count ?? 0) >= 2 ? "#ffc53d" : "#95de64" }}>
+                        <b style={{ color: (focusRow.sleep_interrupt_count ?? 0) >= 5 ? pal.red : (focusRow.sleep_interrupt_count ?? 0) >= 2 ? pal.amber : pal.green }}>
                           痒醒 {focusRow.sleep_interrupt_count ?? 0}次
                         </b>
                         {(focusRow.sleep_interrupt_bouts ?? 0) > (focusRow.sleep_interrupt_count ?? 0) && (
@@ -1355,13 +1460,13 @@ export default function ItchAnalyticsPanel({
                       position: "relative",
                       height: 22,
                       borderRadius: 4,
-                      background: "rgba(255,255,255,0.04)",
-                      border: "1px solid rgba(255,255,255,0.08)",
+                      background: pal.surfaceTrack,
+                      border: `1px solid ${pal.border}`,
                       overflow: "visible",
                     }}
                   >
-                    <div style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: "25%", background: "rgba(114,46,209,0.08)", borderRadius: "4px 0 0 4px" }} />
-                    <div style={{ position: "absolute", right: 0, top: 0, bottom: 0, width: "8.33%", background: "rgba(114,46,209,0.08)", borderRadius: "0 4px 4px 0" }} />
+                    <div style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: "25%", background: pal.sleepNightBg, borderRadius: "4px 0 0 4px" }} />
+                    <div style={{ position: "absolute", right: 0, top: 0, bottom: 0, width: "8.33%", background: pal.sleepNightBg, borderRadius: "0 4px 4px 0" }} />
 
                     {(focusRow?.sleep_spans ?? []).map(([m0, m1], idx) => (
                       <Tooltip key={`sl-${idx}`} title={`睡眠时段 ${fmtMinClock(m0)}–${fmtMinClock(m1)}（连续睡 ${Math.round(m1 - m0)} 分钟）`}>
@@ -1460,9 +1565,9 @@ export default function ItchAnalyticsPanel({
                                 lineHeight: "17px",
                                 padding: "0 5px",
                                 borderRadius: 4,
-                                background: bc >= 3 ? "rgba(255,77,79,0.22)" : "rgba(255,133,192,0.14)",
+                                background: bc >= 3 ? pal.pinkChipStrongBg : pal.pinkChipBg,
                                 border: `1px solid ${bc >= 3 ? "rgba(255,120,117,0.5)" : "rgba(255,133,192,0.32)"}`,
-                                color: bc >= 3 ? "#ffccc7" : "#ffd6e7",
+                                color: bc >= 3 ? pal.pinkChipStrongFg : pal.pinkChipFg,
                                 whiteSpace: "nowrap",
                               }}
                             >
@@ -1476,11 +1581,11 @@ export default function ItchAnalyticsPanel({
 
                   <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10, marginTop: 3, opacity: 0.82 }}>
                     <span>
-                      <span style={{ color: "#b37feb" }}>■睡眠</span>{" "}
-                      <span style={{ color: "#ff7875", fontWeight: 600 }}>┃痒醒</span>
+                      <span style={{ color: pal.purple }}>■睡眠</span>{" "}
+                      <span style={{ color: pal.red, fontWeight: 600 }}>┃痒醒</span>
                     </span>
                     <span>
-                      累计 <b style={{ color: "#ff85c0" }}>{activeBaseline.total_sleep_interrupts ?? 0}次</b>
+                      累计 <b style={{ color: pal.pink }}>{activeBaseline.total_sleep_interrupts ?? 0}次</b>
                       {(activeBaseline.total_sleep_interrupt_bouts ?? 0) > (activeBaseline.total_sleep_interrupts ?? 0)
                         ? `(${activeBaseline.total_sleep_interrupt_bouts}段)`
                         : ""}
@@ -1496,8 +1601,8 @@ export default function ItchAnalyticsPanel({
                     minHeight: 0,
                     padding: "6px 10px",
                     borderRadius: 8,
-                    border: "1px solid rgba(255,255,255,0.09)",
-                    background: "rgba(255,255,255,0.015)",
+                    border: `1px solid ${pal.border}`,
+                    background: pal.surfaceAlt,
                     display: "flex",
                     flexDirection: "column",
                   }}
@@ -1509,14 +1614,14 @@ export default function ItchAnalyticsPanel({
                     {pinnedRow && hoverIdx === null ? (
                       <span style={{ fontSize: 10.5 }}>
                         <a
-                          style={{ fontWeight: barScope === "day" ? 700 : 400, color: barScope === "day" ? "#ff85c0" : "rgba(255,255,255,0.55)" }}
+                          style={{ fontWeight: barScope === "day" ? 700 : 400, color: barScope === "day" ? pal.pink : pal.textMute }}
                           onClick={() => setBarScope("day")}
                         >
                           📌{pinnedRow.date.slice(5)}
                         </a>
                         <span style={{ opacity: 0.35, margin: "0 4px" }}>|</span>
                         <a
-                          style={{ fontWeight: barScope === "all" ? 700 : 400, color: barScope === "all" ? "#69b1ff" : "rgba(255,255,255,0.55)" }}
+                          style={{ fontWeight: barScope === "all" ? 700 : 400, color: barScope === "all" ? pal.blue : pal.textMute }}
                           onClick={() => setBarScope("all")}
                         >
                           累计{activeBaseline.days}天
@@ -1549,7 +1654,7 @@ export default function ItchAnalyticsPanel({
                                 overflow: "hidden",
                                 display: "flex",
                                 flexDirection: "column",
-                                background: cnt === 0 ? "rgba(255,255,255,0.06)" : baseCol,
+                                background: cnt === 0 ? pal.barEmpty : baseCol,
                                 transition: "height 0.15s ease",
                               }}
                             >
@@ -1570,11 +1675,11 @@ export default function ItchAnalyticsPanel({
                     <span>23h</span>
                   </div>
                   <div style={{ fontSize: 10.5, opacity: 0.78, marginTop: 1 }}>
-                    <span style={{ color: "#ff7875" }}>■ 痒醒</span>
+                    <span style={{ color: pal.red }}>■ 痒醒</span>
                     {" · "}
-                    <span style={{ color: "#b37feb" }}>■ 夜间 {activeBaseline.night_pct ?? 0}%</span>
+                    <span style={{ color: pal.purple }}>■ 夜间 {activeBaseline.night_pct ?? 0}%</span>
                     {" · "}
-                    <span style={{ color: "#4096ff" }}>■ 白天 {(100 - (activeBaseline.night_pct ?? 0)).toFixed(1)}%</span>
+                    <span style={{ color: pal.blue }}>■ 白天 {(100 - (activeBaseline.night_pct ?? 0)).toFixed(1)}%</span>
                   </div>
                 </div>
 
@@ -1584,13 +1689,13 @@ export default function ItchAnalyticsPanel({
                     flex: "none",
                     padding: "7px 10px",
                     borderRadius: 8,
-                    border: "1px solid rgba(255,255,255,0.09)",
-                    background: "rgba(255,255,255,0.015)",
+                    border: `1px solid ${pal.border}`,
+                    background: pal.surfaceAlt,
                   }}
                 >
                   <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, marginBottom: 5 }}>
                     <Text strong style={{ fontSize: 12 }}>⚡ 抓挠强度与簇发结构</Text>
-                    <span style={{ fontSize: 11, color: (activeBaseline.burst_pct ?? 0) >= 35 ? "#faad14" : "rgba(255,255,255,0.65)" }}>
+                    <span style={{ fontSize: 11, color: (activeBaseline.burst_pct ?? 0) >= 35 ? pal.peach : pal.textSub }}>
                       连续簇发 {activeBaseline.burst_pct ?? 0}%
                     </span>
                   </div>
@@ -1606,16 +1711,16 @@ export default function ItchAnalyticsPanel({
                     </Tooltip>
                   </div>
                   <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10.5, opacity: 0.78 }}>
-                    <span style={{ color: "#95de64" }}>&lt;5s {buckets[0]}次</span>
-                    <span style={{ color: "#ffd666" }}>5~15s {buckets[1]}次</span>
-                    <span style={{ color: "#ff7875" }}>≥15s {buckets[2]}次</span>
+                    <span style={{ color: pal.green }}>&lt;5s {buckets[0]}次</span>
+                    <span style={{ color: pal.amber }}>5~15s {buckets[1]}次</span>
+                    <span style={{ color: pal.red }}>≥15s {buckets[2]}次</span>
                   </div>
                 </div>
               </div>
             </div>
 
             {/* 底部紧凑每日数据表（缩小至 ~145px 高度，退居辅助查阅角色） */}
-            <div style={{ flex: "none", height: 145, overflow: "auto", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8 }}>
+            <div style={{ flex: "none", height: 145, overflow: "auto", border: `1px solid ${pal.border}`, borderRadius: 8 }}>
               <Table
                 size="small"
                 sticky
@@ -1640,7 +1745,7 @@ export default function ItchAnalyticsPanel({
                       : onJumpDayDog?.(r.date, r.dog_key),
                   style: {
                     cursor: "pointer",
-                    background: pinnedDate === r.date ? "rgba(255,133,192,0.12)" : undefined,
+                    background: pinnedDate === r.date ? pal.pinkRowBg : undefined,
                   },
                 })}
                 columns={[
@@ -1682,7 +1787,7 @@ export default function ItchAnalyticsPanel({
                     dataIndex: "dynamic_baseline_rate",
                     width: 118,
                     render: (v: number | undefined, r: ItchDailyRow) => (
-                      <span style={{ color: "#91caff", fontSize: 11.5 }}>
+                      <span style={{ color: pal.blue, fontSize: 11.5 }}>
                         {v ?? "-"}/h <span style={{ opacity: 0.65 }}>({r.ratio_vs_self ?? "-"}×)</span>
                       </span>
                     ),
@@ -1732,7 +1837,7 @@ export default function ItchAnalyticsPanel({
                     render: (v: number | undefined, r: ItchDailyRow) => {
                       const ic = v ?? 0;
                       const sh = (r.sleep_hours ?? 0).toFixed(1);
-                      const col = ic >= 5 ? "#ff7875" : ic >= 2 ? "#ffc53d" : "rgba(255,255,255,0.65)";
+                      const col = ic >= 5 ? pal.red : ic >= 2 ? pal.amber : pal.textSub;
                       return ic > 0 ? (
                         <Tooltip title={`当日睡眠 ${sh}h，被抓挠打断 ${ic} 次（凌晨深睡0-5h ${r.deep_night_interrupt_count ?? 0} 次）。点击直接播放痒醒片段！`}>
                           <a
