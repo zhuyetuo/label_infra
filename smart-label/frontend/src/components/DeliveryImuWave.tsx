@@ -67,8 +67,10 @@ export interface DeliveryImuWaveProps {
   videoT0: number;
   videoRef: React.MutableRefObject<HTMLVideoElement | null>;
   color?: string;
-  /** 三段联看模式：按真实时间轴给波形分区着色（①前序睡眠 / ②抓挠打断 / ③挠后去向） */
-  zones?: Array<{ startTs: number; endTs: number; fill: string; border?: string; label?: string; textColor?: string }>;
+  evSeq?: number;
+  evLabel?: string;
+  /** 非「仅本段」模式：按真实时间轴给波形分区着色，并醒目框出 [0, evDurS] 当前核对段 */
+  zones?: Array<{ startTs: number; endTs: number; fill: string; border?: string; label?: string; textColor?: string; isCurrent?: boolean }>;
 }
 
 // 波形数据缓存：看视频时会预取下一条事件的波形，点过去就不用再等
@@ -135,6 +137,16 @@ export default function DeliveryImuWave(p: DeliveryImuWaveProps) {
             const bLeft = u.bbox.left;
             const bRight = u.bbox.left + u.bbox.width;
             if (p.zones && p.zones.length > 0) {
+              const curX0 = Math.max(bLeft, Math.min(bRight, u.valToPos(evS, "x", true)));
+              const curX1 = Math.max(bLeft, Math.min(bRight, u.valToPos(evE, "x", true)));
+              const curMid = (curX0 + curX1) / 2;
+              const durTxt = Number.isInteger(p.evDurS) ? `${p.evDurS}s` : `${p.evDurS.toFixed(1)}s`;
+              const badgeText = `★ 当前段${p.evSeq != null ? ` #${p.evSeq}` : ""}${p.evLabel ? ` · ${p.evLabel}` : ""} (0~${durTxt})`;
+              ctx.font = "bold 11px system-ui, -apple-system, sans-serif";
+              const badgeW = Math.ceil(ctx.measureText(badgeText).width) + 14;
+              const badgeLeft = Math.max(bLeft + 2, Math.min(bRight - badgeW - 2, curMid - badgeW / 2));
+              const badgeRight = badgeLeft + badgeW;
+
               for (const z of p.zones) {
                 const rawX0 = u.valToPos(z.startTs - p.evStartTs, "x", true);
                 const rawX1 = u.valToPos(z.endTs - p.evStartTs, "x", true);
@@ -144,7 +156,7 @@ export default function DeliveryImuWave(p: DeliveryImuWaveProps) {
                 if (w <= 0.5) continue;
                 ctx.fillStyle = z.fill;
                 ctx.fillRect(x0, u.bbox.top, w, u.bbox.height);
-                if (z.border) {
+                if (z.border && !z.isCurrent) {
                   ctx.strokeStyle = z.border;
                   ctx.lineWidth = 1.2;
                   ctx.setLineDash([4, 3]);
@@ -156,13 +168,66 @@ export default function DeliveryImuWave(p: DeliveryImuWaveProps) {
                   ctx.stroke();
                   ctx.setLineDash([]);
                 }
-                if (z.label && w >= 42) {
-                  ctx.font = "bold 11px system-ui, -apple-system, sans-serif";
-                  ctx.fillStyle = z.textColor || "rgba(255,255,255,0.86)";
-                  ctx.textAlign = "center";
-                  ctx.fillText(z.label, (x0 + x1) / 2, u.bbox.top + 14);
+                if (z.label && !z.isCurrent && w >= 42) {
+                  const cx = (x0 + x1) / 2;
+                  const lblHalf = ctx.measureText(z.label).width / 2 + 4;
+                  const collidesBadge = (cx + lblHalf) > badgeLeft && (cx - lblHalf) < badgeRight;
+                  if (!collidesBadge) {
+                    ctx.font = "bold 11px system-ui, -apple-system, sans-serif";
+                    ctx.fillStyle = z.textColor || "rgba(255,255,255,0.82)";
+                    ctx.textAlign = "center";
+                    ctx.fillText(z.label, cx, u.bbox.top + 14);
+                  }
                 }
               }
+
+              // 前后背景段轻微压暗，让中间 [0, evDurS] 当前核对段一眼聚焦
+              ctx.fillStyle = "rgba(0, 0, 0, 0.24)";
+              if (curX0 > bLeft + 1) {
+                ctx.fillRect(bLeft, u.bbox.top, curX0 - bLeft, u.bbox.height);
+              }
+              if (curX1 < bRight - 1) {
+                ctx.fillRect(curX1, u.bbox.top, bRight - curX1, u.bbox.height);
+              }
+
+              // 醒目高亮当前段 [0, evDurS]：金色聚光底色 + 左右实线边界 + 上下金色横梁 + 顶部实心「★ 当前段」铭牌
+              const curW = Math.max(3, curX1 - curX0);
+              ctx.fillStyle = "rgba(250, 219, 20, 0.13)";
+              ctx.fillRect(curX0, u.bbox.top, curW, u.bbox.height);
+
+              ctx.fillStyle = "#fadb14";
+              ctx.fillRect(curX0, u.bbox.top, curW, 3);
+              ctx.fillRect(curX0, u.bbox.top + u.bbox.height - 3, curW, 3);
+
+              ctx.strokeStyle = "#fadb14";
+              ctx.lineWidth = 2;
+              ctx.setLineDash([]);
+              ctx.beginPath();
+              ctx.moveTo(curX0 + 0.5, u.bbox.top);
+              ctx.lineTo(curX0 + 0.5, u.bbox.top + u.bbox.height);
+              ctx.moveTo(Math.max(curX0 + 2, curX1 - 0.5), u.bbox.top);
+              ctx.lineTo(Math.max(curX0 + 2, curX1 - 0.5), u.bbox.top + u.bbox.height);
+              ctx.stroke();
+
+              // 顶部实心胶囊标签（即使当前段只有 2~3s 窄条也始终完整显示，并带小三角指向当前段中心）
+              const badgeH = 17;
+              const badgeY = u.bbox.top + 3;
+              ctx.fillStyle = "#fadb14";
+              ctx.beginPath();
+              ctx.roundRect(badgeLeft, badgeY, badgeW, badgeH, 4);
+              ctx.fill();
+              const arrowX = Math.max(badgeLeft + 8, Math.min(badgeRight - 8, curMid));
+              ctx.beginPath();
+              ctx.moveTo(arrowX - 4, badgeY + badgeH);
+              ctx.lineTo(arrowX + 4, badgeY + badgeH);
+              ctx.lineTo(arrowX, badgeY + badgeH + 4);
+              ctx.closePath();
+              ctx.fill();
+
+              ctx.font = "bold 11px system-ui, -apple-system, sans-serif";
+              ctx.fillStyle = "#141414";
+              ctx.textAlign = "center";
+              ctx.fillText(badgeText, badgeLeft + badgeW / 2, badgeY + 12.5);
             } else {
               const x0 = Math.max(bLeft, Math.min(bRight, u.valToPos(evS, "x", true)));
               const x1 = Math.max(bLeft, Math.min(bRight, u.valToPos(evE, "x", true)));
@@ -183,7 +248,7 @@ export default function DeliveryImuWave(p: DeliveryImuWaveProps) {
       plot.destroy();
       plotRef.current = null;
     };
-  }, [data, gyro, p.winStartTs, p.evStartTs, p.evDurS, p.color, p.zones]);
+  }, [data, gyro, p.winStartTs, p.evStartTs, p.evDurS, p.evSeq, p.evLabel, p.color, p.zones]);
 
   // 播放头跟着视频走
   useEffect(() => {

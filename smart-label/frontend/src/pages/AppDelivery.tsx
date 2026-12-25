@@ -884,12 +884,112 @@ interface TriStageContext {
   stage3StartTs: number;
   stage1Title: string;
   stage1Sub: string;
+  stage1Hint: string;
   stage2Title: string;
   stage2Sub: string;
+  stage2Hint: string;
   stage3Title: string;
   stage3Sub: string;
+  stage3Hint: string;
   stage3Color: string;
-  zones: Array<{ startTs: number; endTs: number; fill: string; border?: string; label?: string; textColor?: string }>;
+  zones: Array<{ startTs: number; endTs: number; fill: string; border?: string; label?: string; textColor?: string; isCurrent?: boolean }>;
+}
+
+function buildZonesWithCurrent(
+  evs: DeliveryEvent[],
+  ev: DeliveryEvent,
+  winStartTs: number,
+  winEndTs: number,
+): TriStageContext["zones"] {
+  const rawZones: TriStageContext["zones"] = [];
+  for (const item of evs) {
+    const iEnd = item.start_ts + item.duration_s;
+    if (iEnd <= winStartTs) continue;
+    if (item.start_ts >= winEndTs) break;
+    const zs = Math.max(winStartTs, item.start_ts);
+    const ze = Math.min(winEndTs, iEnd);
+    if (ze <= zs) continue;
+    if (item.seq === ev.seq) {
+      rawZones.push({
+        startTs: zs,
+        endTs: ze,
+        fill: item.class_id === 3
+          ? "rgba(255,77,79,0.30)"
+          : item.sleep
+            ? "rgba(146,84,222,0.30)"
+            : item.class_id === 2
+              ? "rgba(82,196,26,0.24)"
+              : "rgba(54,207,201,0.24)",
+        border: "#fadb14",
+        label: `★ 当前段 #${ev.seq}`,
+        textColor: "#fff1b8",
+        isCurrent: true,
+      });
+    } else if (item.class_id === 3) {
+      rawZones.push({
+        startTs: zs,
+        endTs: ze,
+        fill: "rgba(250,140,22,0.24)",
+        border: "rgba(255,187,102,0.85)",
+        label: `🐾 邻近抓挠 #${item.seq}`,
+        textColor: "#ffd591",
+      });
+    } else if (item.sleep) {
+      rawZones.push({
+        startTs: zs,
+        endTs: ze,
+        fill: "rgba(146,84,222,0.20)",
+        label: "🛌 睡眠",
+        textColor: "#efdbff",
+      });
+    } else if (item.class_id === 2) {
+      rawZones.push({
+        startTs: zs,
+        endTs: ze,
+        fill: "rgba(250,173,20,0.12)",
+        label: "🏃 活动",
+        textColor: "#ffe58f",
+      });
+    } else if (item.class_id === 1) {
+      rawZones.push({
+        startTs: zs,
+        endTs: ze,
+        fill: "rgba(54,207,201,0.12)",
+        label: "😌 静息",
+        textColor: "#b5f5ec",
+      });
+    }
+  }
+  const zones: TriStageContext["zones"] = [];
+  for (const z of rawZones) {
+    const prev = zones[zones.length - 1];
+    if (prev && !z.isCurrent && !prev.isCurrent && !z.border && !prev.border && prev.label === z.label && z.startTs - prev.endTs <= 1.5) {
+      prev.endTs = z.endTs;
+    } else {
+      zones.push({ ...z });
+    }
+  }
+  return zones;
+}
+
+function summarizeSpanMix(evs: DeliveryEvent[], s0: number, s1: number): string {
+  let slp = 0, rst = 0, act = 0, scr = 0;
+  for (const item of evs) {
+    const ie = item.start_ts + item.duration_s;
+    if (ie <= s0) continue;
+    if (item.start_ts >= s1) break;
+    const ov = Math.max(0, Math.min(ie, s1) - Math.max(item.start_ts, s0));
+    if (item.class_id === 3) scr += ov;
+    else if (item.sleep) slp += ov;
+    else if (item.class_id === 2) act += ov;
+    else if (item.class_id === 1) rst += ov;
+  }
+  const parts: string[] = [];
+  if (slp >= 1) parts.push(`睡眠 ${Math.round(slp)}s`);
+  if (rst >= 1) parts.push(`静止 ${Math.round(rst)}s`);
+  if (act >= 1) parts.push(`活动 ${Math.round(act)}s`);
+  if (scr >= 1) parts.push(`抓挠 ${Math.round(scr)}s`);
+  return parts.length > 0 ? parts.join(" + ") : "无相邻事件";
 }
 
 function buildTriStageContext(
@@ -898,54 +998,13 @@ function buildTriStageContext(
   mode: "pad" | "std" | "wide",
 ): TriStageContext {
   const evs = [...allEvents].sort((a, b) => a.start_ts - b.start_ts);
+  const evEnd = ev.start_ts + ev.duration_s;
+  const curClsShort = ev.sleep ? "睡眠" : ev.class_name;
+
   if (mode === "pad") {
     const padS = 15;
-    const evEnd = ev.start_ts + ev.duration_s;
     const winStartTs = ev.start_ts - padS;
     const winEndTs = evEnd + padS;
-    const rawZones: TriStageContext["zones"] = [];
-    for (const item of evs) {
-      const iEnd = item.start_ts + item.duration_s;
-      if (iEnd <= winStartTs) continue;
-      if (item.start_ts >= winEndTs) break;
-      const zs = Math.max(winStartTs, item.start_ts);
-      const ze = Math.min(winEndTs, iEnd);
-      if (ze <= zs) continue;
-      if (item.seq === ev.seq) {
-        rawZones.push({
-          startTs: zs,
-          endTs: ze,
-          fill: "rgba(255,77,79,0.28)",
-          border: "rgba(255,120,117,0.92)",
-          label: `● 本段 #${ev.seq} (${Math.round(ev.duration_s)}s)`,
-          textColor: "#ffccc7",
-        });
-      } else if (item.class_id === 3) {
-        rawZones.push({
-          startTs: zs,
-          endTs: ze,
-          fill: "rgba(250,140,22,0.26)",
-          border: "rgba(255,187,102,0.85)",
-          label: `邻近抓挠 #${item.seq}`,
-          textColor: "#ffd591",
-        });
-      } else if (item.sleep) {
-        rawZones.push({ startTs: zs, endTs: ze, fill: "rgba(146,84,222,0.18)", label: "🛌睡眠", textColor: "#efdbff" });
-      } else if (item.class_id === 2) {
-        rawZones.push({ startTs: zs, endTs: ze, fill: "rgba(250,173,20,0.09)" });
-      } else if (item.class_id === 1) {
-        rawZones.push({ startTs: zs, endTs: ze, fill: "rgba(54,207,201,0.09)" });
-      }
-    }
-    const zones: TriStageContext["zones"] = [];
-    for (const z of rawZones) {
-      const prev = zones[zones.length - 1];
-      if (prev && !z.border && !prev.border && prev.label === z.label && z.startTs - prev.endTs <= 1.5) {
-        prev.endTs = z.endTs;
-      } else {
-        zones.push({ ...z });
-      }
-    }
     return {
       winStartTs,
       winEndTs,
@@ -954,18 +1013,49 @@ function buildTriStageContext(
       stage1StartTs: winStartTs,
       stage2StartTs: ev.start_ts,
       stage3StartTs: evEnd,
-      stage1Title: `◀ ① 前 ${padS}s 边界`,
-      stage1Sub: "查是否漏掉早起/邻近抓挠",
-      stage2Title: `● ② 本段 #${ev.seq} (${Math.round(ev.duration_s)}s)`,
-      stage2Sub: `置信度 ${ev.confidence}% · 核对起止`,
-      stage3Title: `③ 后 ${padS}s 边界 ▶`,
-      stage3Sub: "查是否漏掉尾段/复挠",
+      stage1Title: `◀ ① 前序参考（前 ${padS}s）`,
+      stage1Sub: summarizeSpanMix(evs, winStartTs, ev.start_ts),
+      stage1Hint: "点此跳前序",
+      stage2Title: `★ ② 当前段 #${ev.seq}（${curClsShort} ${Math.round(ev.duration_s)}s）`,
+      stage2Sub: `0s ~ ${Math.round(ev.duration_s)}s · 置信度 ${ev.confidence}%`,
+      stage2Hint: "点此跳当前段",
+      stage3Title: `③ 后序参考（后 ${padS}s） ▶`,
+      stage3Sub: summarizeSpanMix(evs, evEnd, winEndTs),
+      stage3Hint: "点此跳后序",
       stage3Color: "#ffc53d",
-      zones,
+      zones: buildZonesWithCurrent(evs, ev, winStartTs, winEndTs),
     };
   }
+
   const preSpan = mode === "wide" ? 60 : 25;
   const postSpan = mode === "wide" ? 60 : 25;
+
+  // 非抓挠事件（如静止/睡眠/活动/未佩戴）使用通用「前序参考 → ★当前段 → 后序参考」说明，绝不误写「抓挠打断」
+  if (ev.class_id !== 3) {
+    const winStartTs = ev.start_ts - preSpan;
+    const winEndTs = evEnd + postSpan;
+    return {
+      winStartTs,
+      winEndTs,
+      prePadS: preSpan,
+      postPadS: postSpan,
+      stage1StartTs: winStartTs,
+      stage2StartTs: ev.start_ts,
+      stage3StartTs: evEnd,
+      stage1Title: `◀ ① 前序参考（前 ${preSpan}s）`,
+      stage1Sub: summarizeSpanMix(evs, winStartTs, ev.start_ts),
+      stage1Hint: "点此跳前序",
+      stage2Title: `★ ② 当前段 #${ev.seq}（${curClsShort} ${Math.round(ev.duration_s)}s）`,
+      stage2Sub: `0s ~ ${Math.round(ev.duration_s)}s · 置信度 ${ev.confidence}%`,
+      stage2Hint: "点此跳当前段",
+      stage3Title: `③ 后序参考（后 ${postSpan}s） ▶`,
+      stage3Sub: summarizeSpanMix(evs, evEnd, winEndTs),
+      stage3Hint: "点此跳后序",
+      stage3Color: "#5cdbd3",
+      zones: buildZonesWithCurrent(evs, ev, winStartTs, winEndTs),
+    };
+  }
+
   const idx = evs.findIndex((e) => e.seq === ev.seq);
 
   // 1) 向前合并同一次连挠簇的最早抓挠（间隔 ≤60s、中间无睡眠 ≥20s 且活动 ≤45s）
@@ -988,7 +1078,7 @@ function buildTriStageContext(
     }
   }
 
-  // 检查 firstScStart 前是否为真实「睡眠被痒醒」（严格与后端一致：唤醒间隔 ≤45s 且唤醒活动 ≤35s，且前序连续睡眠 ≥5min）
+  // 检查 firstScStart 前是否为真实「睡眠被痒醒」（唤醒间隔 ≤45s 且唤醒活动 ≤35s，且前序连续睡眠 ≥5min）
   let preSleepEnd: number | null = null;
   let preSleepBlockStart: number | null = null;
   let preSleepTotalS = 0;
@@ -1002,7 +1092,6 @@ function buildTriStageContext(
         preSleepEnd = peEnd;
         preSleepBlockStart = pe.start_ts;
         preSleepTotalS = pe.duration_s;
-        // 继续向前累计完整连续熟睡时长（允许 ≤60s 无抓挠翻身）
         let lastSlStart = pe.start_ts;
         for (let k = j - 1; k >= 0; k--) {
           const ke = evs[k];
@@ -1035,8 +1124,8 @@ function buildTriStageContext(
     preActBetweenS <= 35 &&
     preSleepTotalS >= 300;
 
-  // 2) 向后合并同一簇 ≤60s 紧邻的连续抓挠（中间无 ≥20s 睡眠且活动 ≤45s）
-  let lastScEnd = ev.start_ts + ev.duration_s;
+  // 2) 向后合并同一簇 ≤60s 紧邻的连续抓挠
+  let lastScEnd = evEnd;
   let clusterScCnt = 1;
   let clusterScDur = ev.duration_s;
   const clusterSeqs: number[] = [ev.seq];
@@ -1066,17 +1155,14 @@ function buildTriStageContext(
     }
   }
 
-  // 计算三段合并播放起止时间：
-  // - 真实睡中痒醒：起点定在 preSleepEnd 前 preSpan（25s/60s），保证画面开头一定有充足可见的紫色睡眠段！
-  // - 非睡中痒醒（早已起床活动）：只取 firstScStart 前 preSpan，绝不往前硬拉百余秒清醒活动冒充睡前！
   const winStartTs = isTrueSleepAwakening && preSleepEnd !== null
     ? Math.max(preSleepBlockStart ?? (preSleepEnd - preSpan), preSleepEnd - preSpan)
-    : firstScStart - preSpan;
-  const winEndTs = Math.min(ev.start_ts + ev.duration_s + 260, lastScEnd + postSpan);
+    : Math.min(ev.start_ts - preSpan, firstScStart - preSpan);
+  const winEndTs = Math.min(evEnd + 260, lastScEnd + postSpan);
   const prePadS = Math.max(0, Math.ceil(ev.start_ts - winStartTs));
-  const postPadS = Math.max(0, Math.ceil(winEndTs - (ev.start_ts + ev.duration_s)));
+  const postPadS = Math.max(0, Math.ceil(winEndTs - evEnd));
 
-  // 3) 统计挠后 60s 内的真实去向（必须出现 ≥30s 连续睡眠且复睡前活动 ≤30s 才算重新入睡，杜绝零碎几秒误判复睡）
+  // 3) 统计挠后 60s 内的真实去向
   let postRestS = 0;
   let postActS = 0;
   let postActBeforeSleep = 0;
@@ -1112,18 +1198,18 @@ function buildTriStageContext(
       : `含睡末 ${shownSleepS}s（睡中直接抓挠）`;
   } else if (preAwakeActRunS >= 20) {
     stage1Title = `🏃 ① 挠前状态：已清醒活动（非睡中痒醒）`;
-    stage1Sub = `挠前已连续活动 ${Math.round(preAwakeActRunS)}s，并非从睡眠中被痒醒`;
+    stage1Sub = `挠前已连续活动 ${Math.round(preAwakeActRunS)}s，非睡眠痒醒`;
   } else {
     stage1Title = `😌 ① 挠前状态：清醒静息（前 ${shownPreS}s）`;
-    stage1Sub = `挠前未处于连续熟睡状态（展示前 ${shownPreS}s）`;
+    stage1Sub = `挠前未处于连续熟睡（展示前 ${shownPreS}s）`;
   }
 
   const stage2Title = clusterScCnt > 1
-    ? `🐾 ② ${isTrueSleepAwakening ? "抓挠打断" : "连续抓挠"}：连挠 ${clusterScCnt} 段（共 ${Math.round(clusterScDur)}s）`
-    : `🐾 ② ${isTrueSleepAwakening ? "抓挠打断" : "抓挠本段"}：#${ev.seq}（${Math.round(ev.duration_s)}s）`;
+    ? `★ ② 当前段 #${ev.seq}（抓挠 ${Math.round(ev.duration_s)}s · 同簇${clusterScCnt}段共${Math.round(clusterScDur)}s）`
+    : `★ ② 当前段 #${ev.seq}（${isTrueSleepAwakening ? "抓挠打断" : "抓挠"} ${Math.round(ev.duration_s)}s）`;
   const stage2Sub = clusterScCnt > 1
-    ? `包含 ${clusterSeqs.map((s) => `#${s}`).join(" + ")}`
-    : `置信度 ${ev.confidence}% · 核对是否真爪挠`;
+    ? `0s ~ ${Math.round(ev.duration_s)}s 为当前段（同簇 ${clusterSeqs.map((s) => `#${s}`).join("+")}）`
+    : `0s ~ ${Math.round(ev.duration_s)}s · 置信度 ${ev.confidence}%`;
 
   let stage3Title = "🏃 ③ 挠后去向：清醒活动";
   let stage3Sub = `挠后活动 ${Math.round(postActS)}s，未立即入睡`;
@@ -1140,76 +1226,25 @@ function buildTriStageContext(
     stage3Color = "#5cdbd3";
   }
 
-  // 4) 生成波形底部真实事件分区色带
-  const rawZones: TriStageContext["zones"] = [];
-  for (const item of evs) {
-    const iEnd = item.start_ts + item.duration_s;
-    if (iEnd <= winStartTs) continue;
-    if (item.start_ts >= winEndTs) break;
-    const zs = Math.max(winStartTs, item.start_ts);
-    const ze = Math.min(winEndTs, iEnd);
-    if (ze <= zs) continue;
-    if (item.class_id === 3) {
-      rawZones.push({
-        startTs: zs,
-        endTs: ze,
-        fill: "rgba(255,77,79,0.28)",
-        border: "rgba(255,120,117,0.85)",
-        label: `🐾 抓挠 #${item.seq}`,
-        textColor: "#ffccc7",
-      });
-    } else if (item.sleep) {
-      rawZones.push({
-        startTs: zs,
-        endTs: ze,
-        fill: "rgba(146,84,222,0.22)",
-        label: "🛌 睡眠",
-        textColor: "#efdbff",
-      });
-    } else if (item.class_id === 2) {
-      rawZones.push({
-        startTs: zs,
-        endTs: ze,
-        fill: "rgba(250,173,20,0.12)",
-        label: "🏃 活动",
-        textColor: "#ffe58f",
-      });
-    } else if (item.class_id === 1) {
-      rawZones.push({
-        startTs: zs,
-        endTs: ze,
-        fill: "rgba(54,207,201,0.12)",
-        label: "😌 静息",
-        textColor: "#b5f5ec",
-      });
-    }
-  }
-  const zones: TriStageContext["zones"] = [];
-  for (const z of rawZones) {
-    const prev = zones[zones.length - 1];
-    if (prev && !z.border && !prev.border && prev.label === z.label && z.startTs - prev.endTs <= 1.5) {
-      prev.endTs = z.endTs;
-    } else {
-      zones.push({ ...z });
-    }
-  }
-
   return {
     winStartTs,
     winEndTs,
     prePadS,
     postPadS,
     stage1StartTs: winStartTs,
-    stage2StartTs: firstScStart,
-    stage3StartTs: lastScEnd,
+    stage2StartTs: ev.start_ts,
+    stage3StartTs: evEnd,
     stage1Title,
     stage1Sub,
+    stage1Hint: isTrueSleepAwakening ? "点此跳睡前" : "点此跳前序",
     stage2Title,
     stage2Sub,
+    stage2Hint: "点此跳当前段",
     stage3Title,
     stage3Sub,
+    stage3Hint: "点此跳后序",
     stage3Color,
-    zones,
+    zones: buildZonesWithCurrent(evs, ev, winStartTs, winEndTs),
   };
 }
 
@@ -1652,6 +1687,11 @@ export default function AppDelivery() {
       ? initCtxParam
       : savedCtxMode;
   const [triCtxMode, setTriCtxMode] = useState<"off" | "pad" | "std" | "wide">(initTriMode);
+  const segHudRef = useRef<HTMLDivElement | null>(null);
+  const stageCard1Ref = useRef<HTMLDivElement | null>(null);
+  const stageCard2Ref = useRef<HTMLDivElement | null>(null);
+  const stageCard3Ref = useRef<HTMLDivElement | null>(null);
+  const curSegMetaRef = useRef<{ videoT0: number; evStartTs: number; evDurS: number; seq: number; label: string } | null>(null);
   const triCtxModeRef = useRef<"off" | "pad" | "std" | "wide">(initTriMode);
   const pendingCamRef = useRef<string>(searchParams.get("cam") || "");
   const updateTriCtxMode = (m: "off" | "pad" | "std" | "wide", persist = true) => {
@@ -2624,6 +2664,69 @@ export default function AppDelivery() {
       message.error(`更新确认状态失败：${errMsg(e)}`);
     }
   };
+
+  // 非「仅本段」模式下：实时联动视频顶部居中 HUD 铭牌与下方三段卡片高亮，一眼分清当前播在「前序 / ★当前段 / 后序」
+  useEffect(() => {
+    if (!vidModal.open || triCtxMode === "off") return;
+    let raf = 0;
+    let lastPhase = "";
+    const tick = () => {
+      const v = videoRef.current;
+      const hud = segHudRef.current;
+      const meta = curSegMetaRef.current;
+      const wrap = videoWrapRef.current;
+      if (v && hud && meta) {
+        const rel = v.currentTime + meta.videoT0 - meta.evStartTs;
+        const dur = Math.max(0.1, meta.evDurS);
+        let phase: "pre" | "cur" | "post";
+        if (rel < -0.05) {
+          phase = "pre";
+          hud.textContent = `⏪ 前序参考（距当前段 #${meta.seq} 还有 ${Math.abs(rel).toFixed(1)}s）`;
+        } else if (rel <= dur + 0.05) {
+          phase = "cur";
+          const clamped = Math.max(0, Math.min(dur, rel));
+          hud.textContent = `★ 正在播放：当前段 #${meta.seq} · ${meta.label}（${clamped.toFixed(1)}s / ${dur.toFixed(1)}s）`;
+        } else {
+          phase = "post";
+          hud.textContent = `⏩ 后序参考（当前段 #${meta.seq} 已播完 +${(rel - dur).toFixed(1)}s）`;
+        }
+        if (phase !== lastPhase) {
+          lastPhase = phase;
+          if (phase === "cur") {
+            hud.style.background = "#fadb14";
+            hud.style.color = "#141414";
+            hud.style.border = "1.5px solid #fff1b8";
+            hud.style.boxShadow = "0 0 14px rgba(250, 219, 20, 0.75)";
+            hud.style.fontWeight = "800";
+            if (wrap) wrap.style.boxShadow = "inset 0 0 0 2px #fadb14";
+          } else {
+            hud.style.background = "rgba(0, 0, 0, 0.68)";
+            hud.style.color = "rgba(255, 255, 255, 0.88)";
+            hud.style.border = "1px solid rgba(255, 255, 255, 0.22)";
+            hud.style.boxShadow = "0 2px 8px rgba(0, 0, 0, 0.35)";
+            hud.style.fontWeight = "600";
+            if (wrap) wrap.style.boxShadow = "none";
+          }
+          if (stageCard1Ref.current) {
+            stageCard1Ref.current.style.outline = phase === "pre" ? "1.5px solid #d3adf7" : "none";
+          }
+          if (stageCard2Ref.current) {
+            stageCard2Ref.current.style.outline = phase === "cur" ? "2px solid #fadb14" : "1px solid rgba(250, 219, 20, 0.38)";
+            stageCard2Ref.current.style.boxShadow = phase === "cur" ? "0 0 10px rgba(250, 219, 20, 0.35)" : "none";
+          }
+          if (stageCard3Ref.current) {
+            stageCard3Ref.current.style.outline = phase === "post" ? "1.5px solid #ffd666" : "none";
+          }
+        }
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(raf);
+      if (videoWrapRef.current) videoWrapRef.current.style.boxShadow = "none";
+    };
+  }, [vidModal.open, vidModal.ev?.seq, triCtxMode]);
 
   // 视频弹窗快捷键：1 / 2 / 3 自动对应当前片段所属行为类别的三个复核选项（如静止/睡眠/不确定 或 抓挠/非抓挠/不确定）
   useEffect(() => {
@@ -5413,6 +5516,15 @@ export default function AppDelivery() {
           const activeSegEnd = enhActive ? Math.max(1, segEnd - segStart) : segEnd;
           const activeVideoSrc = enhActive ? enhInfo!.video_url : (blobUrlRef.current.get(curCam.video_url) || curCam.video_url);
           segRef.current = { s: activeSegStart, e: activeSegEnd };
+          curSegMetaRef.current = triCtx && vidModal.ev
+            ? {
+                videoT0: rawVideoT0,
+                evStartTs: vidModal.ev.start_ts,
+                evDurS: vidModal.ev.duration_s,
+                seq: vidModal.ev.seq,
+                label: vidModal.ev.sleep ? "睡眠" : vidModal.ev.class_name,
+              }
+            : null;
           const modalDogStat = vidModal.dog ? getDogReviewStat(vidModal.dog, data?.site) : null;
           const modalSavedRev = (vidModal.dog && vidModal.ev)
             ? matchEventReview(vidModal.ev, dogReviewsMap.get(`${vidModal.dog.site || data?.site || ""}::${vidModal.dog.dog_name}`) ?? [])
@@ -5653,6 +5765,29 @@ export default function AppDelivery() {
                   void e.currentTarget.play().catch(() => {});
                 }}
               />
+              {triCtx && vidModal.ev && (
+                <div
+                  ref={segHudRef}
+                  style={{
+                    position: "absolute",
+                    top: 8,
+                    left: "50%",
+                    transform: "translateX(-50%)",
+                    pointerEvents: "none",
+                    background: "rgba(0, 0, 0, 0.68)",
+                    color: "rgba(255, 255, 255, 0.88)",
+                    fontSize: 12,
+                    padding: "3px 12px",
+                    borderRadius: 12,
+                    whiteSpace: "nowrap",
+                    zIndex: 5,
+                    backdropFilter: "blur(3px)",
+                    border: "1px solid rgba(255, 255, 255, 0.22)",
+                  }}
+                >
+                  ★ 当前段 #{vidModal.ev.seq}
+                </div>
+              )}
               <div
                 style={{
                   position: "absolute",
@@ -5686,6 +5821,7 @@ export default function AppDelivery() {
                 }}
               >
                 <div
+                  ref={stageCard1Ref}
                   onClick={() => {
                     if (videoRef.current) {
                       videoRef.current.currentTime = Math.max(0, triCtx.stage1StartTs - rawVideoT0);
@@ -5696,14 +5832,15 @@ export default function AppDelivery() {
                     cursor: "pointer",
                     padding: "4px 8px",
                     borderRadius: 5,
-                    background: "rgba(146,84,222,0.18)",
+                    background: "rgba(146,84,222,0.16)",
                     borderLeft: "3px solid #b37feb",
                   }}
                 >
                   <div style={{ fontSize: 11.5, fontWeight: 700, color: "#efdbff" }}>{triCtx.stage1Title}</div>
-                  <div style={{ fontSize: 10.5, opacity: 0.78 }}>{triCtx.stage1Sub} · 点此跳睡前</div>
+                  <div style={{ fontSize: 10.5, opacity: 0.78 }}>{triCtx.stage1Sub} · {triCtx.stage1Hint}</div>
                 </div>
                 <div
+                  ref={stageCard2Ref}
                   onClick={() => {
                     if (videoRef.current) {
                       videoRef.current.currentTime = Math.max(0, triCtx.stage2StartTs - rawVideoT0);
@@ -5714,14 +5851,16 @@ export default function AppDelivery() {
                     cursor: "pointer",
                     padding: "4px 8px",
                     borderRadius: 5,
-                    background: "rgba(255,77,79,0.20)",
-                    borderLeft: "3px solid #ff4d4f",
+                    background: "rgba(250, 219, 20, 0.16)",
+                    borderLeft: "4px solid #fadb14",
+                    outline: "1px solid rgba(250, 219, 20, 0.38)",
                   }}
                 >
-                  <div style={{ fontSize: 11.5, fontWeight: 700, color: "#ffccc7" }}>{triCtx.stage2Title}</div>
-                  <div style={{ fontSize: 10.5, opacity: 0.82 }}>{triCtx.stage2Sub} · 点此跳抓挠</div>
+                  <div style={{ fontSize: 11.5, fontWeight: 800, color: "#fff1b8" }}>{triCtx.stage2Title}</div>
+                  <div style={{ fontSize: 10.5, color: "#ffe58f" }}>{triCtx.stage2Sub} · {triCtx.stage2Hint}</div>
                 </div>
                 <div
+                  ref={stageCard3Ref}
                   onClick={() => {
                     if (videoRef.current) {
                       videoRef.current.currentTime = Math.max(0, triCtx.stage3StartTs - rawVideoT0);
@@ -5737,7 +5876,7 @@ export default function AppDelivery() {
                   }}
                 >
                   <div style={{ fontSize: 11.5, fontWeight: 700, color: triCtx.stage3Color }}>{triCtx.stage3Title}</div>
-                  <div style={{ fontSize: 10.5, opacity: 0.82 }}>{triCtx.stage3Sub} · 点此跳挠后</div>
+                  <div style={{ fontSize: 10.5, opacity: 0.82 }}>{triCtx.stage3Sub} · {triCtx.stage3Hint}</div>
                 </div>
               </div>
             )}
@@ -5757,6 +5896,8 @@ export default function AppDelivery() {
                   winEndTs={we}
                   evStartTs={vidModal.ev.start_ts}
                   evDurS={vidModal.ev.duration_s}
+                  evSeq={vidModal.ev.seq}
+                  evLabel={vidModal.ev.sleep ? "睡眠" : vidModal.ev.class_name}
                   videoT0={t0}
                   videoRef={videoRef}
                   color={CLS_COLORS[vidModal.ev.class_id]}
