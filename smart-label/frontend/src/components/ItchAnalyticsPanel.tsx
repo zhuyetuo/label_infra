@@ -102,6 +102,7 @@ const METRIC_THRESHOLDS: Record<
     lineColor: string;
     popLine: number;
     popLabel: string;
+    popShort: string;
     c1Line: number;
     c2Line: number;
     c0Text: string;
@@ -114,36 +115,39 @@ const METRIC_THRESHOLDS: Record<
     unit: "次/h",
     lineColor: "#4096ff",
     popLine: 0.65,
-    popLabel: "Whistle健康上界 113s/天 ↔ 0.65次/h (≈16次/天)",
+    popLabel: "Whistle上界 0.65次/h (113s/天)",
+    popShort: "W上界 0.65/h",
     c1Line: 1.0,
     c2Line: 1.8,
-    c0Text: "C0 正常 (<1.0/h)",
-    c1Text: "C1 轻度 (1.0~1.8/h)",
-    c2Text: "C2 异常 (≥1.8/h)",
+    c0Text: "C0 正常 <1.0/h",
+    c1Text: "C1 轻度 1.0~1.8",
+    c2Text: "C2 异常 ≥1.8/h",
   },
   scratch_count: {
     label: "每日次数",
     unit: "次",
     lineColor: "#36cfc9",
     popLine: 15.6,
-    popLabel: "Whistle健康上界 113s/天 ↔ 16次/24h (0.65/h)",
+    popLabel: "Whistle上界 ≈16次/天 (113s/天)",
+    popShort: "W上界 16次/天",
     c1Line: 24,
     c2Line: 43,
-    c0Text: "C0 正常 (<24次)",
-    c1Text: "C1 轻度 (24~43次)",
-    c2Text: "C2 异常 (≥43次)",
+    c0Text: "C0 正常 <24次",
+    c1Text: "C1 轻度 24~43次",
+    c2Text: "C2 异常 ≥43次",
   },
   scratch_duration_s: {
     label: "抓挠总时长",
     unit: "s",
     lineColor: "#faad14",
     popLine: 113,
-    popLabel: "Whistle原生健康上界 113s/天 (纯爪抓挠)",
+    popLabel: "Whistle原生健康上界 113s/天",
+    popShort: "W上界 113s/天",
     c1Line: 114,
     c2Line: 315,
-    c0Text: "C0 正常 (Whistle①② ≤113s)",
-    c1Text: "C1 轻度 (Whistle③ 114~315s)",
-    c2Text: "C2 异常 (Whistle④ >315s)",
+    c0Text: "C0 W①② ≤113s",
+    c1Text: "C1 W③ 114~315s",
+    c2Text: "C2 W④ >315s",
   },
   max_scratch_duration_s: {
     label: "最长单次",
@@ -151,11 +155,12 @@ const METRIC_THRESHOLDS: Record<
     lineColor: "#b37feb",
     popLine: 12,
     popLabel: "常规短挠参考 12s",
+    popShort: "常规短挠 12s",
     c1Line: 18,
     c2Line: 60,
-    c0Text: "C0 常规 (<18s)",
-    c1Text: "C1 偏长 (18~60s)",
-    c2Text: "C2 红旗狂挠 (≥60s)",
+    c0Text: "C0 常规 <18s",
+    c1Text: "C1 偏长 18~60s",
+    c2Text: "C2 红旗 ≥60s",
   },
 };
 
@@ -275,15 +280,17 @@ export default function ItchAnalyticsPanel({
         ? dogRows[dogRows.length - 1]
         : null;
 
-  // ── SVG 主趋势图坐标与动态基线序列 ──
-  const W = Math.max(420, chartSize.w);
+  // ── SVG 主趋势图坐标与动态基线序列（右侧独立标注栏 PR=108，曲线内缩 PAD_X=18 彻底杜绝文字与折线互相遮挡） ──
+  const W = Math.max(480, chartSize.w);
   const H = Math.max(210, chartSize.h);
   const PL = 46;
-  const PR = 18;
+  const PR = 108;
   const PT = 24;
   const PB = 28;
-  const cw = W - PL - PR;
+  const cw = Math.max(200, W - PL - PR);
   const ch = H - PT - PB;
+  const PAD_X = 18;
+  const plotW = Math.max(120, cw - PAD_X * 2);
 
   const vals = dogRows.map((r) => {
     const v = r[metric];
@@ -304,7 +311,8 @@ export default function ItchAnalyticsPanel({
     showPopBase ? th.popLine * 1.2 : 0,
   ) * 1.14;
 
-  const xAt = (i: number) => (dogRows.length <= 1 ? PL + cw / 2 : PL + (i / (dogRows.length - 1)) * cw);
+  const xAt = (i: number) =>
+    dogRows.length <= 1 ? PL + cw / 2 : PL + PAD_X + (i / (dogRows.length - 1)) * plotW;
   const yAt = (v: number) => PT + ch - (Math.max(0, Math.min(v, yMax)) / yMax) * ch;
 
   const mainPath = dogRows.map((_, i) => `${i === 0 ? "M" : "L"}${xAt(i).toFixed(1)},${yAt(vals[i]).toFixed(1)}`).join(" ");
@@ -319,6 +327,46 @@ export default function ItchAnalyticsPanel({
     const c = r.c_ref_level || "C0";
     return C_COLOR[c]?.fg || "#73d13d";
   };
+
+  // 右侧独立栏标签自动防重叠排布（C2 / C1 / Whistle基线 / C0 永不打架、永不压住折线）
+  const rightGutterLabels = (() => {
+    const items: Array<{ key: string; y: number; text: string; fg: string; bg?: string; bd?: string }> = [];
+    const yC2 = yAt(Math.min(yMax, th.c2Line));
+    const yC1 = yAt(Math.min(yMax, th.c1Line));
+    if (yMax > th.c2Line && yC2 - PT >= 12) {
+      items.push({ key: "c2", y: (PT + yC2) / 2, text: th.c2Text, fg: "#ff9c6e" });
+    }
+    if (yMax > th.c1Line && yC1 - yC2 >= 12) {
+      items.push({ key: "c1", y: (yC2 + yC1) / 2, text: th.c1Text, fg: "#ffd666" });
+    }
+    if (showPopBase && th.popLine <= yMax) {
+      items.push({
+        key: "pop",
+        y: yAt(th.popLine),
+        text: th.popShort,
+        fg: "#5cdbd3",
+        bg: "rgba(19,194,194,0.16)",
+        bd: "rgba(92,219,211,0.45)",
+      });
+    }
+    items.push({ key: "c0", y: (yC1 + (PT + ch)) / 2, text: th.c0Text, fg: "#95de64" });
+    items.sort((a, b) => a.y - b.y);
+    const minGap = 16;
+    for (let i = 1; i < items.length; i++) {
+      if (items[i].y - items[i - 1].y < minGap) {
+        items[i].y = items[i - 1].y + minGap;
+      }
+    }
+    if (items.length > 0 && items[items.length - 1].y > PT + ch - 4) {
+      items[items.length - 1].y = PT + ch - 4;
+      for (let i = items.length - 2; i >= 0; i--) {
+        if (items[i + 1].y - items[i].y < minGap) {
+          items[i].y = Math.max(PT + 8, items[i + 1].y - minGap);
+        }
+      }
+    }
+    return items;
+  })();
 
   // Whistle 4 档标尺定位（按 Whistle 原生 24h 累计纯抓挠秒数分段映射）
   const focusNormSec = focusRow
@@ -631,7 +679,7 @@ export default function ItchAnalyticsPanel({
                       </Checkbox>
                     )}
                     <Checkbox checked={showPopBase} onChange={(e) => setShowPopBase(e.target.checked)} style={{ fontSize: 11.5 }}>
-                      <span style={{ color: "#5cdbd3" }}>┈ Whistle群体线</span>
+                      <span style={{ color: "#5cdbd3" }}>┈ {th.popLabel}</span>
                     </Checkbox>
                   </Space>
                   <Segmented
@@ -677,44 +725,61 @@ export default function ItchAnalyticsPanel({
                       fill="rgba(82,196,26,0.055)"
                     />
 
-                    {/* 右侧 C0 / C1 / C2 分区角标 */}
-                    <text x={W - PR - 4} y={PT + ch - 5} textAnchor="end" fontSize={10.5} fill="rgba(149,222,100,0.65)">
-                      {th.c0Text}
-                    </text>
-                    {yMax > th.c1Line && (
-                      <text x={W - PR - 4} y={yAt(th.c1Line) - 4} textAnchor="end" fontSize={10.5} fill="rgba(255,214,102,0.75)">
-                        {th.c1Text}
-                      </text>
-                    )}
-                    {yMax > th.c2Line && (
-                      <text x={W - PR - 4} y={yAt(th.c2Line) - 4} textAnchor="end" fontSize={10.5} fill="rgba(255,156,110,0.8)">
-                        {th.c2Text}
-                      </text>
-                    )}
-
-                    {/* Y 轴网格线 */}
+                    {/* Y 轴网格线 + 右侧分区边界线 */}
                     {[0, 0.25, 0.5, 0.75, 1].map((frac) => {
                       const y = PT + ch - frac * ch;
                       const val = yMax * frac;
                       return (
                         <g key={frac}>
-                          <line x1={PL} y1={y} x2={W - PR} y2={y} stroke="rgba(255,255,255,0.07)" />
-                          <text x={PL - 6} y={y + 4} textAnchor="end" fontSize={11} fill="rgba(255,255,255,0.55)">
+                          <line x1={PL} y1={y} x2={PL + cw} y2={y} stroke="rgba(255,255,255,0.07)" />
+                          <text x={PL - 7} y={y + 4} textAnchor="end" fontSize={11} fill="rgba(255,255,255,0.62)">
                             {metric === "rate_per_hour" ? val.toFixed(1) : Math.round(val)}
                           </text>
                         </g>
                       );
                     })}
+                    <line x1={PL + cw} y1={PT} x2={PL + cw} y2={PT + ch} stroke="rgba(255,255,255,0.10)" />
 
-                    {/* Whistle 群体健康基线 */}
+                    {/* Whistle 群体健康基线（仅画参考虚线，文字统一置于右侧独立栏，不遮挡左端折线） */}
                     {showPopBase && th.popLine <= yMax && (
-                      <g>
-                        <line x1={PL} y1={yAt(th.popLine)} x2={W - PR} y2={yAt(th.popLine)} stroke="#36cfc9" strokeWidth={1.4} strokeDasharray="5,4" />
-                        <text x={PL + 6} y={yAt(th.popLine) - 4} fontSize={10.5} fill="#5cdbd3" fontWeight={600}>
-                          {th.popLabel}
+                      <line
+                        x1={PL}
+                        y1={yAt(th.popLine)}
+                        x2={PL + cw + 5}
+                        y2={yAt(th.popLine)}
+                        stroke="#36cfc9"
+                        strokeWidth={1.5}
+                        strokeDasharray="5,4"
+                      />
+                    )}
+
+                    {/* 右侧独立标注栏：C2 / C1 / Whistle基线 / C0 自动防重叠展示，完全脱离折线区 */}
+                    {rightGutterLabels.map((lb) => (
+                      <g key={lb.key}>
+                        {lb.bg && (
+                          <rect
+                            x={PL + cw + 5}
+                            y={lb.y - 9}
+                            width={PR - 9}
+                            height={15}
+                            rx={3}
+                            fill={lb.bg}
+                            stroke={lb.bd || "none"}
+                            strokeWidth={0.8}
+                          />
+                        )}
+                        <text
+                          x={PL + cw + 9}
+                          y={lb.y + 3}
+                          textAnchor="start"
+                          fontSize={10.5}
+                          fontWeight={lb.key === "pop" ? 700 : 600}
+                          fill={lb.fg}
+                        >
+                          {lb.text}
                         </text>
                       </g>
-                    )}
+                    ))}
 
                     {/* 逐日实时演进的动态个体基线曲线 */}
                     {showSelfBase && metric !== "max_scratch_duration_s" && dogRows.length > 0 && (
@@ -745,27 +810,13 @@ export default function ItchAnalyticsPanel({
                     {areaPath && <path d={areaPath} fill="url(#itchAreaGrad)" />}
                     {dogRows.length > 1 && <path d={mainPath} fill="none" stroke={th.lineColor} strokeWidth={2.5} />}
 
-                    {/* 实测数据点 + 双单位数值直标（同时看清 次/h 与 次数！） */}
+                    {/* 实测圆点与点击热区层 */}
                     {dogRows.map((r, i) => {
                       const x = xAt(i);
                       const y = yAt(vals[i]);
                       const pCol = pointColor(r);
                       const isHov = hoverIdx === i;
-                      const showDate = dogRows.length <= 18 || i % Math.ceil(dogRows.length / 14) === 0 || i === dogRows.length - 1;
-                      const showValLabel = dogRows.length <= 16 || isHov || i === dogRows.length - 1 || i % Math.ceil(dogRows.length / 10) === 0;
-                      const primaryTxt =
-                        metric === "rate_per_hour"
-                          ? `${(r.rate_per_hour ?? 0).toFixed(2)}/h`
-                          : metric === "scratch_count"
-                            ? `${r.scratch_count}次`
-                            : `${Math.round(vals[i])}s`;
-                      const subTxt =
-                        metric === "rate_per_hour"
-                          ? `${r.scratch_count}次·${Math.round(r.scratch_duration_s)}s`
-                          : metric === "scratch_count"
-                            ? `${Math.round(r.scratch_duration_s)}s·${(r.rate_per_hour ?? 0).toFixed(1)}/h`
-                            : `${r.scratch_count}次`;
-
+                      const showDate = dogRows.length <= 18 || i % Math.ceil(dogRows.length / 13) === 0 || i === dogRows.length - 1;
                       return (
                         <g
                           key={r.date}
@@ -774,54 +825,104 @@ export default function ItchAnalyticsPanel({
                           onMouseLeave={() => setHoverIdx(null)}
                           onClick={() => (onPreviewClip ? onPreviewClip(r.date, r.dog_key) : onJumpDayDog?.(r.date, r.dog_key))}
                         >
-                          {isHov && <line x1={x} y1={PT} x2={x} y2={PT + ch} stroke="rgba(255,255,255,0.22)" strokeDasharray="2,2" />}
+                          {isHov && <line x1={x} y1={PT} x2={x} y2={PT + ch} stroke="rgba(255,255,255,0.24)" strokeDasharray="2,2" />}
                           <rect x={x - 16} y={PT} width={32} height={ch} fill="transparent" />
-                          <circle cx={x} cy={y} r={isHov ? 6 : 4.2} fill={pCol} stroke="#141414" strokeWidth={1.5} />
-                          {showValLabel && (
-                            <g pointerEvents="none">
-                              <text
-                                x={x}
-                                y={Math.max(PT + 11, y - (dogRows.length <= 14 ? 15 : 8))}
-                                textAnchor="middle"
-                                fontSize={11}
-                                fontWeight={700}
-                                fill={pCol}
-                              >
-                                {primaryTxt}
-                              </text>
-                              {dogRows.length <= 14 && (
-                                <text
-                                  x={x}
-                                  y={Math.max(PT + 21, y - 5)}
-                                  textAnchor="middle"
-                                  fontSize={9.5}
-                                  fill="rgba(255,255,255,0.68)"
-                                >
-                                  ({subTxt})
-                                </text>
-                              )}
-                            </g>
-                          )}
+                          <circle cx={x} cy={y} r={isHov ? 6 : 4.2} fill={pCol} stroke="#141414" strokeWidth={1.6} />
                           {showDate && (
-                            <text x={x} y={H - 8} textAnchor="middle" fontSize={10.5} fill={isHov ? "#fff" : "rgba(255,255,255,0.55)"}>
+                            <text x={x} y={H - 8} textAnchor="middle" fontSize={10.5} fill={isHov ? "#fff" : "rgba(255,255,255,0.58)"}>
                               {r.date.slice(5)}
                             </text>
                           )}
                         </g>
                       );
                     })}
+
+                    {/* 最顶层数值标签层（带深色描边光晕 + 波谷自动下置，彻底消除折线穿字） */}
+                    <g pointerEvents="none">
+                      {dogRows.map((r, i) => {
+                        const isHov = hoverIdx === i;
+                        const showValLabel =
+                          dogRows.length <= 16 || isHov || i === dogRows.length - 1 || i % Math.ceil(dogRows.length / 10) === 0;
+                        if (!showValLabel) return null;
+                        const x = xAt(i);
+                        const y = yAt(vals[i]);
+                        const pCol = pointColor(r);
+                        const prevY = i > 0 ? yAt(vals[i - 1]) : y;
+                        const nextY = i < dogRows.length - 1 ? yAt(vals[i + 1]) : y;
+                        const selfY = yAt(dynSelfVals[i]);
+                        // 波谷（两侧折线都往上方走）或紧贴在蓝色基线正下方时，文字放到圆点下方，避免被两侧V字折线或基线穿过
+                        const isValley =
+                          (y > prevY + 6 && y > nextY + 6) ||
+                          (showSelfBase && metric !== "max_scratch_duration_s" && y >= selfY && y - selfY < 16);
+                        const placeBelow = isValley && y + 16 <= PT + ch - 3;
+                        const primaryTxt =
+                          metric === "rate_per_hour"
+                            ? `${(r.rate_per_hour ?? 0).toFixed(2)}/h`
+                            : metric === "scratch_count"
+                              ? `${r.scratch_count}次`
+                              : `${Math.round(vals[i])}s`;
+                        const subTxt =
+                          metric === "rate_per_hour"
+                            ? `${r.scratch_count}次·${Math.round(r.scratch_duration_s)}s`
+                            : metric === "scratch_count"
+                              ? `${Math.round(r.scratch_duration_s)}s·${(r.rate_per_hour ?? 0).toFixed(1)}/h`
+                              : `${r.scratch_count}次`;
+                        const haloStyle = {
+                          paintOrder: "stroke" as const,
+                          stroke: "rgba(18,19,22,0.95)",
+                          strokeWidth: 4,
+                          strokeLinejoin: "round" as const,
+                        };
+                        const yPrimary = placeBelow
+                          ? Math.min(PT + ch - 4, y + 15)
+                          : Math.max(PT + 11, y - (dogRows.length <= 14 ? 15 : 8));
+                        const ySub = placeBelow
+                          ? Math.min(PT + ch - 2, y + 26)
+                          : Math.max(PT + 21, y - 5);
+                        return (
+                          <g key={`lbl-${r.date}`}>
+                            <text
+                              x={x}
+                              y={yPrimary}
+                              textAnchor="middle"
+                              fontSize={11}
+                              fontWeight={700}
+                              fill={pCol}
+                              style={haloStyle}
+                            >
+                              {primaryTxt}
+                            </text>
+                            {dogRows.length <= 14 && (!placeBelow || y + 27 <= PT + ch) && (
+                              <text
+                                x={x}
+                                y={ySub}
+                                textAnchor="middle"
+                                fontSize={9.5}
+                                fill="rgba(255,255,255,0.78)"
+                                style={haloStyle}
+                              >
+                                ({subTxt})
+                              </text>
+                            )}
+                          </g>
+                        );
+                      })}
+                    </g>
                   </svg>
 
-                  {/* 悬停浮窗详情 */}
+                  {/* 悬停浮窗详情（悬停左半区时自动靠右停靠，绝不遮挡当前鼠标悬停点） */}
                   {hoverIdx !== null && dogRows[hoverIdx] && (() => {
                     const hr = dogRows[hoverIdx];
+                    const onLeftHalf = xAt(hoverIdx) < PL + cw * 0.48;
                     return (
                       <div
                         style={{
                           position: "absolute",
                           top: 6,
-                          left: 54,
-                          background: "rgba(18,18,18,0.93)",
+                          left: onLeftHalf ? undefined : PL + 10,
+                          right: onLeftHalf ? PR + 10 : undefined,
+                          zIndex: 10,
+                          background: "rgba(18,18,18,0.94)",
                           border: "1px solid rgba(255,255,255,0.22)",
                           borderRadius: 6,
                           padding: "6px 10px",
