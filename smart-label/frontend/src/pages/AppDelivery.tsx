@@ -594,7 +594,7 @@ export default function AppDelivery() {
   // 表格分页受控 & 时间轴点击定位高亮（不直接弹播放）
   const [tablePageMap, setTablePageMap] = useState<Record<string, number>>({});
   const [tablePageSize, setTablePageSize] = useState<number>(50);
-  const [calExpanded, setCalExpanded] = useState<boolean>(false);
+  const [calExpanded, setCalExpanded] = useState<boolean>(true);
   const [highlightKeyMap, setHighlightKeyMap] = useState<Record<string, string>>({});
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
 
@@ -1972,7 +1972,6 @@ export default function AppDelivery() {
   };
 
   const pickDay = (d: MergedDayCard) => {
-    setCalExpanded(false);
     setSelectedDate(d.date);
     setSelectedDogs(d.dogs.map((x) => x.key));
     setVidModal((o) => ({ ...o, open: false }));
@@ -2411,7 +2410,7 @@ export default function AppDelivery() {
         {(() => {
           const renderTile = (dt: string | null, idx: number, showMonthPrefix: boolean, mini = false) => {
             if (!dt) {
-              return mini ? null : <div key={`empty-${idx}`} style={{ height: 40, borderRadius: 6, background: "transparent" }} />;
+              return mini ? null : <div key={`empty-${idx}`} style={{ height: 44, borderRadius: 6, background: "transparent" }} />;
             }
             const card = calData.byDate.get(dt);
             if (!card) {
@@ -2420,7 +2419,7 @@ export default function AppDelivery() {
                 <div
                   key={dt}
                   style={{
-                    height: 40,
+                    height: 44,
                     borderRadius: 6,
                     padding: "5px 8px",
                     background: token.colorFillQuaternary,
@@ -2590,9 +2589,9 @@ export default function AppDelivery() {
                   onClick={() => pickDay(card)}
                   style={{
                     cursor: "pointer",
-                    height: 40,
+                    height: 44,
                     borderRadius: 6,
-                    padding: "4px 8px",
+                    padding: "3px 8px",
                     background: bg,
                     border: isSel ? `2px solid ${borderColor}` : `1px solid ${borderColor}`,
                     boxShadow: isDayFullyConfirmed ? "inset 0 0 0 1px rgba(115,209,61,0.45)" : undefined,
