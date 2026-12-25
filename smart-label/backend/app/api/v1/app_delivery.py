@@ -1039,16 +1039,33 @@ def _compute_reviews_summary_sync(model: str, gap_mode: str, slice_checkpoints: 
         _DOG_DIR_FILES_CACHE[0] = _now_s
         _DOG_DIR_FILES_CACHE[1] = dog_files
 
-    by_date: dict[str, dict] = {}
+    all_dates: set[str] = set()
+    rev_dates: set[str] = set()
     for entry in sorted(REVIEWS_DIR.glob("*.json")):
-        date_str = entry.stem
-        if not _DATE_STR_RE.match(date_str):
-            continue
-        rev = _load_date_reviews_sync(date_str)
-        items_dict: dict = rev.get("items") or {}
-        dogs_done_dict: dict = rev.get("dogs_done") or {}
-        if not items_dict and not dogs_done_dict:
-            continue
+        ds = entry.stem
+        if _DATE_STR_RE.match(ds):
+            all_dates.add(ds)
+            rev_dates.add(ds)
+    # 同时纳入当前模型已推理缓存但尚未开始人工复核的日期（用于日历显示「待核 N 条」）
+    _suf = f"_{cfg_suffix}.json"
+    try:
+        for fn in os.listdir(svc.CACHE_DIR):
+            if fn.endswith(_suf):
+                ds = fn[:10]
+                if _DATE_STR_RE.match(ds):
+                    all_dates.add(ds)
+    except OSError:
+        pass
+
+    by_date: dict[str, dict] = {}
+    for date_str in sorted(all_dates):
+        if date_str in rev_dates:
+            rev = _load_date_reviews_sync(date_str)
+            items_dict: dict = rev.get("items") or {}
+            dogs_done_dict: dict = rev.get("dogs_done") or {}
+        else:
+            items_dict = {}
+            dogs_done_dict = {}
 
         # 按 (site, dog_name) 聚合复核条目
         by_dog_items: dict[tuple[str, str], list[dict]] = {}

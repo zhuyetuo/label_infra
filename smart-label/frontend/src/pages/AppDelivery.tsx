@@ -2455,6 +2455,36 @@ export default function AppDelivery() {
               <span style={{ display: "inline-block", width: 12, height: 12, borderRadius: 3, background: token.colorFillQuaternary, border: `1px solid ${token.colorBorderSecondary}` }} />
               <Text type="secondary" style={{ fontSize: 12 }}>待推理</Text>
             </Space>
+            {(() => {
+              const targetDates = calMode === "month"
+                ? calData.allDatesDesc.filter((dt) => dt.startsWith((calData.curMonth || "") + "-"))
+                : calData.allDatesDesc;
+              let pendingTot = 0;
+              let pendingDays = 0;
+              for (const dt of targetDates) {
+                const c = calData.byDate.get(dt);
+                if (!c) continue;
+                const dObj = reviewsSummary.by_date?.[dt]?.dogs ?? {};
+                let dRem = 0;
+                for (const dg of c.dogs) {
+                  const st = dObj[dg.key];
+                  if (st && st.total_scratches > st.reviewed_scratches) {
+                    dRem += (st.total_scratches - st.reviewed_scratches);
+                  }
+                }
+                if (dRem > 0) { pendingTot += dRem; pendingDays++; }
+              }
+              if (pendingTot <= 0) return (
+                <Tag color="success" style={{ marginInlineEnd: 0, fontSize: 11.5 }}>
+                  当前范围全部抓挠已核对
+                </Tag>
+              );
+              return (
+                <Tag color="volcano" style={{ marginInlineEnd: 0, fontSize: 11.5, fontWeight: 600 }}>
+                  待核抓挠：{pendingTot} 条（{pendingDays} 天）
+                </Tag>
+              );
+            })()}
             <Space size={4}>
               <Tag color="success" style={{ margin: 0, fontSize: 11, lineHeight: "16px", padding: "0 5px" }}>🏅 全确认</Tag>
               <Text type="secondary" style={{ fontSize: 12 }}>人工复核已全部确认</Text>
@@ -2636,6 +2666,10 @@ export default function AppDelivery() {
                     ) : hasAnyRev ? (
                       <span style={{ fontSize: 10.5, fontWeight: 600, color: "#ffd666", background: "rgba(250,173,20,0.22)", border: "1px solid rgba(250,173,20,0.55)", padding: "0 4px", borderRadius: 3, lineHeight: "15px" }}>
                         已核{revScDone}/{revScTot || totalN}
+                      </span>
+                    ) : revScTot > 0 ? (
+                      <span style={{ fontSize: 10.5, fontWeight: 600, color: "#ffbb96", background: "rgba(250,84,28,0.16)", border: "1px solid rgba(250,84,28,0.45)", padding: "0 4px", borderRadius: 3, lineHeight: "15px" }}>
+                        待核{revScTot}条
                       </span>
                     ) : null}
                   </div>
