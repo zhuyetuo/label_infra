@@ -42,6 +42,7 @@ export default function BlindImuTimeline({
   winSpan,
   height,
   onSeek,
+  onSeekEnd,
   onSelectSeg,
   onTrimSeg,
   onCommitTrim,
@@ -66,6 +67,7 @@ export default function BlindImuTimeline({
   winSpan: number;
   height: number;
   onSeek: (t: number) => void;
+  onSeekEnd?: (t: number) => void;
   onSelectSeg: (id: string) => void;
   onTrimSeg: (id: string, edge: "start" | "end", newT: number) => void;
   onCommitTrim: () => void;
@@ -166,16 +168,25 @@ export default function BlindImuTimeline({
     // 3) Signed raw 3-axis / 6-axis waveform (positive & negative around 0)
     const useRaw = rawMode !== "energy" && rawWave && rawWave.t.length > 1;
     if (useRaw && rawWave) {
-      const n = rawWave.t.length;
+      const ts = rawWave.t;
+      const n = ts.length;
+      const lowerBound = (target: number) => {
+        let lo = 0, hi = n;
+        while (lo < hi) { const mid = (lo + hi) >> 1; if (ts[mid] < target) lo = mid + 1; else hi = mid; }
+        return lo;
+      };
+      const i0 = Math.max(0, lowerBound(winStart - 0.5) - 1);
+      const i1 = Math.min(n - 1, lowerBound(winEnd + 0.5));
+      const stride = Math.max(1, Math.floor((i1 - i0 + 1) / Math.max(600, width * 2)));
+
       let maxAbs = 1.2;
-      for (let i = 0; i < n; i++) {
+      for (let i = i0; i <= i1; i += stride) {
         const a = Math.max(Math.abs(rawWave.ax[i]), Math.abs(rawWave.ay[i]), Math.abs(rawWave.az[i]));
         if (a > maxAbs) maxAbs = a;
       }
       maxAbs = Math.min(16, Math.max(1.2, maxAbs * 1.12));
       const yAcc = (v: number) => plotH / 2 - (v / maxAbs) * (plotH * 0.44);
 
-      // 0 centerline + symmetric ticks
       ctx.strokeStyle = "rgba(255,255,255,0.22)";
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -196,10 +207,8 @@ export default function BlindImuTimeline({
         if (dash) ctx.setLineDash(dash);
         ctx.beginPath();
         let started = false;
-        for (let i = 0; i < n; i++) {
-          const tt = rawWave.t[i];
-          if (tt < winStart - 1 || tt > winEnd + 1) continue;
-          const x = xOf(tt);
+        for (let i = i0; i <= i1; i += stride) {
+          const x = xOf(ts[i]);
           const y = yFn(vals[i]);
           if (!started) { ctx.moveTo(x, y); started = true; }
           else ctx.lineTo(x, y);
@@ -214,7 +223,7 @@ export default function BlindImuTimeline({
 
       if (rawMode === "6ax" && rawWave.has_gyro && rawWave.gx && rawWave.gy && rawWave.gz) {
         let gAbs = 120;
-        for (let i = 0; i < n; i++) {
+        for (let i = i0; i <= i1; i += stride) {
           const gm = Math.max(Math.abs(rawWave.gx[i]), Math.abs(rawWave.gy[i]), Math.abs(rawWave.gz[i]));
           if (gm > gAbs) gAbs = gm;
         }
@@ -397,11 +406,13 @@ export default function BlindImuTimeline({
     }
   };
 
-  const onPointerUp = () => {
+  const onPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const dr = dragRef.current;
     dragRef.current = null;
-    if (dr && (dr.mode === "start" || dr.mode === "end")) {
-      onCommitTrim();
+    if (dr) {
+      const t = Math.min(duration, Math.max(0, timeFromClientX(e.clientX)));
+      if (dr.mode === "scrub" && onSeekEnd) onSeekEnd(t);
+      if (dr.mode === "start" || dr.mode === "end") onCommitTrim();
     }
   };
 

@@ -624,6 +624,160 @@ async def get_slot_imu_raw(
     return ok(res)
 
 
+def _read_slot_imu_full_5hz(
+    date_str: str, site: str, hour: int, imu_nums: list[int],
+    video_start_ts: float | None = None, hz: int = 5,
+) -> dict[str, Any]:
+    """一次读取整小时原始 IMU CSV，下采样为 5Hz 有符号 3轴/6轴波形（约 1.8 万点），前端本地 60fps 零延迟平移缩放。"""
+    dpath = svc._day_dir_for(date_str, site)
+    if not dpath or not dpath.exists() or not imu_nums:
+        return {"has_data": False, "t": [], "ax": [], "ay": [], "az": [], "gx": [], "gy": [], "gz": []}
+
+    ws, we = _slot_window_ts(date_str, hour)
+    base_ts = video_start_ts if (video_start_ts is not None and abs(video_start_ts - ws) < 1800) else ws
+    imu_re = re.compile(r"imu(\d+)_raw\.csv$", re.I)
+    ts_re = re.compile(r"multicam_(\d{8})_(\d{6})(\d{3})_")
+    cands = []
+    for fp in sorted(dpath.glob("*_raw.csv")):
+        mi = imu_re.search(fp.name)
+        if not mi or int(mi.group(1)) not in imu_nums:
+            continue
+        mv = ts_re.search(fp.name)
+        if not mv:
+            continue
+        try:
+            dt = datetime.strptime(mv.group(1) + mv.group(2), "%Y%m%d%H%M%S").replace(tzinfo=_TZ_CN)
+            fs = dt.timestamp() + int(mv.group(3)) / 1000.0
+            overlap = max(0.0, min(we, fs + 3600.0) - max(ws, fs))
+            if overlap < 300:
+                continue
+        except Exception:
+            continue
+        try:
+            sz = fp.stat().st_size
+        except Exception:
+            sz = 0
+        if sz > 1000:
+            cands.append((overlap, sz, fp, int(mi.group(1))))
+    if not cands:
+        return {"has_data": False, "t": [], "ax": [], "ay": [], "az": [], "gx": [], "gy": [], "gz": []}
+    cands.sort(key=lambda x: (-x[0], -x[1]))
+    _, _, chosen_fp, chosen_num = cands[0]
+
+    # 按 1/hz 秒分桶取峰值保留（保持抓挠尖峰不丢失！）
+    n_bins = 3600 * hz
+    t_arr: list[float] = []
+    ax_arr: list[float] = []
+    ay_arr: list[float] = []
+    az_arr: list[float] = []
+    gx_arr: list[float] = []
+    gy_arr: list[float] = []
+    gz_arr: list[float] = []
+    last_bin = -1
+    best_mag = -1.0
+    best_pt = None
+    has_g = False
+
+    def _flush():
+        nonlocal best_pt, best_mag
+        if best_pt is not None:
+            t_arr.append(round(best_pt[0], 2))
+            ax_arr.append(round(best_pt[1], 3))
+            ay_arr.append(round(best_pt[2], 3))
+            az_arr.append(round(best_pt[3], 3))
+            if best_pt[4] is not None:
+                gx_arr.append(round(best_pt[4], 1))
+                gy_arr.append(round(best_pt[5], 1))
+                gz_arr.append(round(best_pt[6], 1))
+            else:
+                gx_arr.append(0.0); gy_arr.append(0.0); gz_arr.append(0.0)
+        best_pt = None
+        best_mag = -1.0
+
+    # 用基准日期字符串加速解析，避免 18 万次 datetime() 调用
+    base_day = datetime.fromtimestamp(base_ts, _TZ_CN)
+    base_day_str = base_day.strftime("%Y-%m-%d")
+    base_midnight = datetime(base_day.year, base_day.month, base_day.day, tzinfo=_TZ_CN).timestamp()
+    base_off = base_ts - base_midnight
+
+    try:
+        with open(chosen_fp, "r", encoding="utf-8", errors="ignore") as f:
+            f.readline()
+            for line in f:
+                if len(line) < 25:
+                    continue
+                parts = line.split(",")
+                if len(parts) < 4:
+                    continue
+                ts_s = parts[0].strip()
+                try:
+                    if ts_s[:10] == base_day_str:
+                        sec_of_day = int(ts_s[11:13]) * 3600 + int(ts_s[14:16]) * 60 + int(ts_s[17:19])
+                        ms = float(ts_s[19:]) if len(ts_s) > 19 and ts_s[19] == "." else 0.0
+                        rel = sec_of_day + ms - base_off
+                    else:
+                        ms = float(ts_s[19:]) if len(ts_s) > 19 and ts_s[19] == "." else 0.0
+                        rel = datetime(
+                            int(ts_s[0:4]), int(ts_s[5:7]), int(ts_s[8:10]),
+                            int(ts_s[11:13]), int(ts_s[14:16]), int(ts_s[17:19]), tzinfo=_TZ_CN
+                        ).timestamp() + ms - base_ts
+                except Exception:
+                    continue
+                if rel < 0.0 or rel >= 3600.0:
+                    continue
+                b = int(rel * hz)
+                if b >= n_bins:
+                    continue
+                try:
+                    ax = float(parts[1]); ay = float(parts[2]); az = float(parts[3])
+                    gx = float(parts[4]) if len(parts) >= 7 else None
+                    gy = float(parts[5]) if len(parts) >= 7 else None
+                    gz = float(parts[6]) if len(parts) >= 7 else None
+                except Exception:
+                    continue
+                if gx is not None:
+                    has_g = True
+                if b != last_bin:
+                    _flush()
+                    last_bin = b
+                mag = abs(ax) + abs(ay) + abs(az - 1.0)
+                if mag > best_mag:
+                    best_mag = mag
+                    best_pt = (rel, ax, ay, az, gx, gy, gz)
+            _flush()
+    except Exception:
+        return {"has_data": False, "t": [], "ax": [], "ay": [], "az": [], "gx": [], "gy": [], "gz": []}
+
+    return {
+        "has_data": len(t_arr) > 0,
+        "has_gyro": has_g,
+        "chosen_imu": f"IMU{chosen_num}",
+        "hz": hz,
+        "t": t_arr,
+        "ax": ax_arr,
+        "ay": ay_arr,
+        "az": az_arr,
+        "gx": gx_arr if has_g else [],
+        "gy": gy_arr if has_g else [],
+        "gz": gz_arr if has_g else [],
+    }
+
+
+@router.get("/slots/{slot_id}/imu-full")
+async def get_slot_imu_full(
+    slot_id: str,
+    video_start_ts: float | None = Query(default=None),
+    _user=Depends(get_current_user),
+):
+    slots = await asyncio.to_thread(_load_slots_sync)
+    slot = next((x for x in slots if x.get("id") == slot_id), None)
+    if not slot:
+        raise HTTPException(404, "未找到该盲标时段")
+    imu_nums = await asyncio.to_thread(_find_dog_imu_nums, slot["date"], slot["site"], slot["dog_name"], int(slot["hour"]))
+    res = await asyncio.to_thread(_read_slot_imu_full_5hz, slot["date"], slot["site"], int(slot["hour"]), imu_nums, video_start_ts, 5)
+    return ok(res)
+
+
 class BlindSegmentIn(BaseModel):
     id: str
     start_s: float

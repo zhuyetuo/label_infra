@@ -120,6 +120,8 @@ export default function BlindGold() {
   const [curTime, setCurTime] = useState<number>(0);
   const [saving, setSaving] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const scrubbingRef = useRef<boolean>(false);
+  const lastVideoSeekRef = useRef<number>(0);
 
   const loadSlotAiHints = useCallback(async (slotId: string, vidStartTs?: number) => {
     setAiHintsLoading(true);
@@ -135,19 +137,35 @@ export default function BlindGold() {
   }, []);
 
   const loadSlotImu = useCallback(async (slotId: string, vidStartTs?: number) => {
+    const qs = vidStartTs ? `?video_start_ts=${vidStartTs}` : "";
     try {
-      const qs = vidStartTs ? `?video_start_ts=${vidStartTs}` : "";
       const r = await request.get<never, ImuEnvelope>(`/blind-gold/slots/${encodeURIComponent(slotId)}/imu${qs}`);
       setImuEnv(r);
     } catch {
       setImuEnv(null);
     }
+    try {
+      const rw = await request.get<never, BlindRawWave & { has_data: boolean }>(`/blind-gold/slots/${encodeURIComponent(slotId)}/imu-full${qs}`);
+      if (rw.has_data) setRawWave(rw);
+    } catch { /* ignore */ }
   }, []);
 
-  const seekTo = useCallback((t: number, recenter = false) => {
+  const seekTo = useCallback((t: number, recenter = false, isDrag = false) => {
     const clamped = Math.min(duration, Math.max(0, t));
     setCurTime(clamped);
-    if (videoRef.current) videoRef.current.currentTime = clamped;
+    if (isDrag) {
+      scrubbingRef.current = true;
+      const now = performance.now();
+      if (videoRef.current && now - lastVideoSeekRef.current >= 85) {
+        lastVideoSeekRef.current = now;
+        const v = videoRef.current as HTMLVideoElement & { fastSeek?: (time: number) => void };
+        if (v.fastSeek) v.fastSeek(clamped);
+        else v.currentTime = clamped;
+      }
+    } else {
+      scrubbingRef.current = false;
+      if (videoRef.current) videoRef.current.currentTime = clamped;
+    }
     if (recenter) {
       setZoomStart(Math.max(0, Math.min(Math.max(0, duration - zoomSpan), clamped - zoomSpan / 2)));
     }
@@ -227,6 +245,7 @@ export default function BlindGold() {
     setMarkStart(null);
     setVideos([]);
     setImuEnv(null);
+    setRawWave(null);
     setShowAiHints(false);
     setAiHints([]);
     setActiveSegId(slot.segments?.[0]?.id || null);
@@ -360,30 +379,13 @@ export default function BlindGold() {
     void saveSegments(next, openSlot?.completed || false);
   };
 
-  // 拉取局部精调窗口的真实有符号 3轴/6轴 波形（防抖 180ms）
-  const rawBucket = Math.floor(zoomStart / Math.max(4, zoomSpan / 5));
-  useEffect(() => {
-    if (!openSlot || rawMode === "energy") return;
-    let dead = false;
-    const ws = Math.max(0, Math.min(Math.max(0, duration - zoomSpan), zoomStart));
-    const we = Math.min(duration, ws + zoomSpan);
-    const vst = videos[activeVidIdx]?.start_ts;
-    const timer = window.setTimeout(async () => {
-      try {
-        const qs = `start_s=${Math.max(0, ws - 2).toFixed(1)}&end_s=${(we + 2).toFixed(1)}${vst ? `&video_start_ts=${vst}` : ""}`;
-        const r = await request.get<never, BlindRawWave & { has_data: boolean }>(`/blind-gold/slots/${encodeURIComponent(openSlot.id)}/imu-raw?${qs}`);
-        if (!dead && r.has_data) setRawWave(r);
-      } catch { /* ignore */ }
-    }, 180);
-    return () => { dead = true; window.clearTimeout(timer); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openSlot?.id, rawBucket, zoomSpan, rawMode, activeVidIdx, videos.length]);
+
 
   useEffect(() => {
     if (!openSlot) return;
     let raf = 0;
     const tick = () => {
-      if (videoRef.current) setCurTime(videoRef.current.currentTime);
+      if (videoRef.current && !scrubbingRef.current) setCurTime(videoRef.current.currentTime);
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
@@ -720,7 +722,8 @@ export default function BlindGold() {
             winStart={0}
             winSpan={duration}
             height={52}
-            onSeek={(t) => seekTo(t, true)}
+            onSeek={(t) => seekTo(t, true, true)}
+            onSeekEnd={(t) => seekTo(t, true, false)}
             onSelectSeg={setActiveSegId}
             onTrimSeg={trimSeg}
             onCommitTrim={() => void saveSegments(draftSegsRef.current, openSlot?.completed || false)}
@@ -781,7 +784,8 @@ export default function BlindGold() {
             height={132}
             rawWave={rawWave}
             rawMode={rawMode}
-            onSeek={seekTo}
+            onSeek={(t) => seekTo(t, false, true)}
+            onSeekEnd={(t) => seekTo(t, false, false)}
             onSelectSeg={setActiveSegId}
             onTrimSeg={trimSeg}
             onCommitTrim={() => void saveSegments(draftSegsRef.current, openSlot?.completed || false)}
