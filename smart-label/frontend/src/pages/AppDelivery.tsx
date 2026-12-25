@@ -3164,13 +3164,12 @@ export default function AppDelivery() {
           {(() => {
             const perDogStats = data.dogs.map((d) => ({ dog: d, stat: getDogReviewStat(d, data.site) }));
             const totDogs = perDogStats.length;
-            const doneDogs = perDogStats.filter((x) => x.stat.done).length;
+            const doneDogs = perDogStats.filter((x) => x.stat.done || x.stat.totalScratches === 0).length;
             const totSc = perDogStats.reduce((s, x) => s + x.stat.totalScratches, 0);
             const revSc = perDogStats.reduce((s, x) => s + x.stat.reviewedScratches, 0);
             const trueSc = perDogStats.reduce((s, x) => s + x.stat.trueScratches, 0);
             const falseSc = perDogStats.reduce((s, x) => s + x.stat.falseScratches, 0);
             const unsureSc = perDogStats.reduce((s, x) => s + x.stat.unsureScratches, 0);
-            const zeroUnconfirmed = perDogStats.filter((x) => x.stat.totalScratches === 0 && !x.stat.done);
             const allDayConfirmed = totDogs > 0 && doneDogs >= totDogs;
             const renderDogBtn = ({ dog: d, stat }: typeof perDogStats[number]) => {
               const dKey = stat.dKey;
@@ -3231,30 +3230,7 @@ export default function AppDelivery() {
                         {(trueSc > 0 || falseSc > 0 || unsureSc > 0) ? `（真 ${trueSc} / 非 ${falseSc}${unsureSc > 0 ? ` / 不确定 ${unsureSc}` : ""}）` : ""}
                       </Tag>
                     )}
-                    {zeroUnconfirmed.length > 0 && (
-                      <Button
-                        size="small"
-                        onClick={() => {
-                          void (async () => {
-                            for (const z of zeroUnconfirmed) {
-                              await request.post("/app-delivery/reviews/dog-done", {
-                                date: data.date,
-                                site: z.stat.site,
-                                dog_name: z.dog.dog_name,
-                                model: data.model || edgeModel,
-                                done: true,
-                                note: "0抓挠确认无误",
-                              });
-                            }
-                            await loadDateReviews(data.date);
-                            void loadReviewsSummary();
-                            message.success(`已确认 ${zeroUnconfirmed.length} 只 0 抓挠狗狗`);
-                          })();
-                        }}
-                      >
-                        ✓ 一键确认 0抓挠犬 ({zeroUnconfirmed.length})
-                      </Button>
-                    )}
+
                 </Space>
               </div>
             );
