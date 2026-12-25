@@ -139,65 +139,65 @@ const METRIC_THRESHOLDS: Record<
     unit: "次/h",
     lineColor: "#4096ff",
     popLine: 0.65,
-    popLabel: "Whistle上界 0.65次/h (113s/天)",
-    popShort: "W上界 0.65/h",
+    popLabel: "Whistle健康参考线 0.65次/h (≈113s/天)",
+    popShort: "Whistle健康阈值 0.65/h",
     c1Line: 1.0,
     c2Line: 1.8,
-    c0Text: "C0 正常 <1.0/h",
-    c1Text: "C1 轻度 1.0~1.8",
-    c2Text: "C2 异常 ≥1.8/h",
+    c0Text: "C0 正常区间 <1.0/h",
+    c1Text: "C1 轻度区间 1.0~1.8/h",
+    c2Text: "C2 异常区间 ≥1.8/h",
   },
   scratch_count: {
     label: "每日次数",
     unit: "次",
     lineColor: "#36cfc9",
     popLine: 15.6,
-    popLabel: "Whistle上界 ≈16次/天 (113s/天)",
-    popShort: "W上界 16次/天",
+    popLabel: "Whistle健康参考线 ≈16次/天 (113s/天)",
+    popShort: "Whistle健康阈值 16次/天",
     c1Line: 24,
     c2Line: 43,
-    c0Text: "C0 正常 <24次",
-    c1Text: "C1 轻度 24~43次",
-    c2Text: "C2 异常 ≥43次",
+    c0Text: "C0 正常区间 <24次",
+    c1Text: "C1 轻度区间 24~43次",
+    c2Text: "C2 异常区间 ≥43次",
   },
   scratch_duration_s: {
     label: "抓挠总时长",
     unit: "s",
     lineColor: "#faad14",
     popLine: 113,
-    popLabel: "Whistle原生健康上界 113s/天",
-    popShort: "W上界 113s/天",
+    popLabel: "Whistle健康参考线 113s/天 (纯爪抓挠)",
+    popShort: "Whistle健康阈值 113s/天",
     c1Line: 114,
     c2Line: 315,
-    c0Text: "C0 W①② ≤113s",
-    c1Text: "C1 W③ 114~315s",
-    c2Text: "C2 W④ >315s",
+    c0Text: "C0 正常区间 ≤113s",
+    c1Text: "C1 轻度区间 114~315s",
+    c2Text: "C2 异常区间 >315s",
   },
   max_scratch_duration_s: {
     label: "最长单次",
     unit: "s",
     lineColor: "#b37feb",
     popLine: 12,
-    popLabel: "常规短挠参考 12s",
-    popShort: "常规短挠 12s",
+    popLabel: "常规短挠参考线 12s",
+    popShort: "常规短挠参考线 12s",
     c1Line: 18,
     c2Line: 60,
-    c0Text: "C0 常规 <18s",
-    c1Text: "C1 偏长 18~60s",
-    c2Text: "C2 红旗 ≥60s",
+    c0Text: "C0 常规区间 <18s",
+    c1Text: "C1 偏长区间 18~60s",
+    c2Text: "C2 红旗区间 ≥60s",
   },
   sleep_interrupt_count: {
     label: "睡眠被痒醒",
     unit: "次",
     lineColor: "#ff85c0",
     popLine: 1,
-    popLabel: "健康安睡参考 ≤1次/天",
-    popShort: "安睡 ≤1次",
+    popLabel: "健康安睡参考线 ≤1次/天",
+    popShort: "健康安睡参考线 ≤1次",
     c1Line: 2,
     c2Line: 5,
-    c0Text: "C0 安睡 0~1次",
-    c1Text: "C1 偶醒 2~4次",
-    c2Text: "C2 频醒 ≥5次",
+    c0Text: "C0 安睡区间 0~1次",
+    c1Text: "C1 偶醒区间 2~4次",
+    c2Text: "C2 频醒区间 ≥5次",
   },
 };
 
@@ -661,7 +661,7 @@ export default function ItchAnalyticsPanel({
 
     const placed: Array<{ key: string; cx: number; y: number; w: number; text: string; fg: string; bg: string; bd: string }> = [];
     for (const sp of specs) {
-      const bw = Math.round(sp.text.length * 6.8 + 14);
+      const bw = Math.round(Array.from(sp.text).reduce((s, ch) => s + (ch.charCodeAt(0) > 127 ? 10.6 : 6.0), 0) + 14);
       const halfW = bw / 2;
       const minX = PL + halfW + 6;
       const maxX = PL + cw - halfW - 6;
@@ -1128,25 +1128,74 @@ export default function ItchAnalyticsPanel({
                       </linearGradient>
                     </defs>
 
-                    {/* C2 / C1 / C0 背景分区色带 */}
+                    {/* C2 / C1 / C0 高辨识度绿·橙·红分区色带 + 左侧色条 + 清晰阈值分界虚线 */}
                     {yMax > th.c2Line && (
-                      <rect x={PL} y={PT} width={cw} height={Math.max(0, yAt(th.c2Line) - PT)} fill="rgba(255,77,79,0.07)" />
+                      <>
+                        <rect
+                          x={PL}
+                          y={PT}
+                          width={cw}
+                          height={Math.max(0, yAt(th.c2Line) - PT)}
+                          fill={isDark ? "rgba(255,77,79,0.14)" : "rgba(255,77,79,0.10)"}
+                        />
+                        <rect
+                          x={PL}
+                          y={PT}
+                          width={3.5}
+                          height={Math.max(0, yAt(th.c2Line) - PT)}
+                          fill={isDark ? "rgba(255,120,117,0.85)" : "#f5222d"}
+                        />
+                        <line
+                          x1={PL}
+                          y1={yAt(th.c2Line)}
+                          x2={PL + cw}
+                          y2={yAt(th.c2Line)}
+                          stroke={isDark ? "rgba(255,120,117,0.60)" : "rgba(207,19,34,0.45)"}
+                          strokeWidth={1.1}
+                          strokeDasharray="4,3"
+                        />
+                      </>
                     )}
                     {yMax > th.c1Line && (
-                      <rect
-                        x={PL}
-                        y={yAt(Math.min(yMax, th.c2Line))}
-                        width={cw}
-                        height={Math.max(0, yAt(th.c1Line) - yAt(Math.min(yMax, th.c2Line)))}
-                        fill="rgba(250,173,20,0.07)"
-                      />
+                      <>
+                        <rect
+                          x={PL}
+                          y={yAt(Math.min(yMax, th.c2Line))}
+                          width={cw}
+                          height={Math.max(0, yAt(th.c1Line) - yAt(Math.min(yMax, th.c2Line)))}
+                          fill={isDark ? "rgba(250,173,20,0.15)" : "rgba(250,173,20,0.14)"}
+                        />
+                        <rect
+                          x={PL}
+                          y={yAt(Math.min(yMax, th.c2Line))}
+                          width={3.5}
+                          height={Math.max(0, yAt(th.c1Line) - yAt(Math.min(yMax, th.c2Line)))}
+                          fill={isDark ? "rgba(255,197,61,0.85)" : "#fa8c16"}
+                        />
+                        <line
+                          x1={PL}
+                          y1={yAt(th.c1Line)}
+                          x2={PL + cw}
+                          y2={yAt(th.c1Line)}
+                          stroke={isDark ? "rgba(255,197,61,0.60)" : "rgba(212,107,8,0.45)"}
+                          strokeWidth={1.1}
+                          strokeDasharray="4,3"
+                        />
+                      </>
                     )}
                     <rect
                       x={PL}
                       y={yAt(Math.min(yMax, th.c1Line))}
                       width={cw}
                       height={Math.max(0, PT + ch - yAt(Math.min(yMax, th.c1Line)))}
-                      fill="rgba(82,196,26,0.055)"
+                      fill={isDark ? "rgba(82,196,26,0.13)" : "rgba(82,196,26,0.12)"}
+                    />
+                    <rect
+                      x={PL}
+                      y={yAt(Math.min(yMax, th.c1Line))}
+                      width={3.5}
+                      height={Math.max(0, PT + ch - yAt(Math.min(yMax, th.c1Line)))}
+                      fill={isDark ? "rgba(115,209,61,0.85)" : "#52c41a"}
                     />
 
                     {/* Y 轴网格线 + 右侧分区边界线 */}
@@ -1169,8 +1218,8 @@ export default function ItchAnalyticsPanel({
                         y1={yAt(th.popLine)}
                         x2={PL + cw}
                         y2={yAt(th.popLine)}
-                        stroke="#36cfc9"
-                        strokeWidth={1.4}
+                        stroke={isDark ? "#36cfc9" : "#08979c"}
+                        strokeWidth={1.7}
                         strokeDasharray="5,4"
                       />
                     )}
