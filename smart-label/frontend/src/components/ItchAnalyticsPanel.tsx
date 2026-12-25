@@ -14,6 +14,13 @@ export interface ItchDailyRow {
   max_scratch_duration_s: number;
   night_count: number;
   cluster_count?: number;
+  sleep_hours?: number;
+  sleep_interrupt_count?: number;
+  deep_night_interrupt_count?: number;
+  hourly_sleep_interrupt_counts?: number[];
+  sleep_spans?: [number, number][];
+  sleep_interrupt_marks?: [number, number, number, number][];
+  sleep_interrupt_seqs?: number[];
   hourly_counts?: number[];
   dur_buckets?: [number, number, number];
   wear_hours: number;
@@ -60,9 +67,17 @@ export interface ItchDogBaseline {
   ratio_vs_self: number | null;
   ratio_vs_group: number;
   hourly_counts?: number[];
+  hourly_sleep_interrupt_counts?: number[];
   dur_buckets?: [number, number, number];
   burst_pct?: number;
   night_pct?: number;
+  total_sleep_interrupts?: number;
+  deep_night_interrupts?: number;
+  avg_daily_sleep_interrupts?: number;
+  avg_daily_sleep_hours?: number;
+  sleep_interrupt_pct?: number;
+  latest_sleep_interrupt_count?: number;
+  latest_sleep_hours?: number;
 }
 
 export interface ItchAnalyticsResp {
@@ -80,7 +95,7 @@ export interface ItchAnalyticsResp {
   daily_rows: ItchDailyRow[];
 }
 
-type MetricKey = "rate_per_hour" | "scratch_count" | "scratch_duration_s" | "max_scratch_duration_s";
+type MetricKey = "rate_per_hour" | "scratch_count" | "scratch_duration_s" | "max_scratch_duration_s" | "sleep_interrupt_count";
 
 const SITE_SHORT: Record<string, string> = {
   bolangwang: "博朗旺",
@@ -162,6 +177,19 @@ const METRIC_THRESHOLDS: Record<
     c1Text: "C1 偏长 18~60s",
     c2Text: "C2 红旗 ≥60s",
   },
+  sleep_interrupt_count: {
+    label: "睡眠被痒醒",
+    unit: "次",
+    lineColor: "#ff85c0",
+    popLine: 1,
+    popLabel: "健康安睡参考 ≤1次/天",
+    popShort: "安睡 ≤1次",
+    c1Line: 2,
+    c2Line: 5,
+    c0Text: "C0 安睡 0~1次",
+    c1Text: "C1 偶醒 2~4次",
+    c2Text: "C2 频醒 ≥5次",
+  },
 };
 
 export default function ItchAnalyticsPanel({
@@ -176,7 +204,7 @@ export default function ItchAnalyticsPanel({
   siteFilter: string;
   selectedDogKey?: string;
   onSelectDog?: (dogKey: string) => void;
-  onPreviewClip?: (date: string, dogKey: string) => void;
+  onPreviewClip?: (date: string, dogKey: string, opts?: { seq?: number; filterSeqs?: number[] }) => void;
   onJumpDayDog?: (date: string, dogKey: string) => void;
 }) {
   const [loading, setLoading] = useState(false);
@@ -304,10 +332,11 @@ export default function ItchAnalyticsPanel({
   });
   const emaVals = dogRows.map((r) => r.ema3_rate_per_hour ?? r.rate_per_hour ?? 0);
 
+  const hasSelfCurve = metric !== "max_scratch_duration_s" && metric !== "sleep_interrupt_count";
   const yMax = Math.max(
     th.c2Line * 1.15,
     ...vals,
-    ...(showSelfBase && metric !== "max_scratch_duration_s" ? dynSelfVals : [0]),
+    ...(showSelfBase && hasSelfCurve ? dynSelfVals : [0]),
     showPopBase ? th.popLine * 1.2 : 0,
   ) * 1.14;
 
@@ -387,12 +416,22 @@ export default function ItchAnalyticsPanel({
     return Math.min(98, 76 + ((Math.min(s, 900) - 315) / (900 - 315)) * 22);
   })();
 
-  // 24h 柱状图数据（悬停某天看该天，否则看该犬全周期累计）
+  // 24h 柱状图数据（悬停某天看该天，否则看该犬全周期累计；叠加睡眠打断高亮段）
   const hourlyArr =
     (hoverIdx !== null && dogRows[hoverIdx]?.hourly_counts) ||
     activeBaseline?.hourly_counts ||
     new Array<number>(24).fill(0);
+  const hourlyIntrArr =
+    (hoverIdx !== null && dogRows[hoverIdx]?.hourly_sleep_interrupt_counts) ||
+    activeBaseline?.hourly_sleep_interrupt_counts ||
+    new Array<number>(24).fill(0);
   const maxHrCnt = Math.max(1, ...hourlyArr);
+  const fmtMinClock = (m: number) => {
+    const tot = Math.max(0, Math.min(1440, Math.round(m)));
+    const hh = String(Math.floor(tot / 60)).padStart(2, "0");
+    const mm = String(tot % 60).padStart(2, "0");
+    return `${hh}:${mm}`;
+  };
 
   const buckets: [number, number, number] =
     (hoverIdx !== null && dogRows[hoverIdx]?.dur_buckets) ||
@@ -649,8 +688,8 @@ export default function ItchAnalyticsPanel({
               </div>
             </div>
 
-            {/* 可视化第二层（主视觉核心，flex:1 占满主空间）：左侧全宽动态趋势大图 + 右侧 24h 节律与时长结构副图 */}
-            <div style={{ flex: 1, minHeight: 245, display: "grid", gridTemplateColumns: "1fr 255px", gap: 8 }}>
+            {/* 可视化第二层（主视觉核心，flex:1 占满主空间）：左侧全宽动态趋势大图 + 右侧睡眠痒醒剖面 & 24h节律副图 */}
+            <div style={{ flex: 1, minHeight: 245, display: "grid", gridTemplateColumns: "1fr 284px", gap: 8 }}>
               {/* 主趋势大图 */}
               <div
                 style={{
@@ -668,7 +707,7 @@ export default function ItchAnalyticsPanel({
                   <Space size={8} wrap align="center">
                     <Text strong style={{ fontSize: 14 }}>{activeBaseline.dog_name}</Text>
                     <span style={{ fontSize: 11.5, color: th.lineColor, fontWeight: 600 }}>● 当日{th.label}</span>
-                    {metric !== "max_scratch_duration_s" && (
+                    {hasSelfCurve && (
                       <Checkbox checked={showSelfBase} onChange={(e) => setShowSelfBase(e.target.checked)} style={{ fontSize: 11.5 }}>
                         <span style={{ color: "#91caff" }}>━ 动态个体基线</span>
                       </Checkbox>
@@ -689,8 +728,9 @@ export default function ItchAnalyticsPanel({
                     options={[
                       { label: "频率 (次/h)", value: "rate_per_hour" },
                       { label: "次数 (次/天)", value: "scratch_count" },
-                      { label: "总时长 (秒/Whistle)", value: "scratch_duration_s" },
-                      { label: "最长单次 (秒)", value: "max_scratch_duration_s" },
+                      { label: "总时长 (Whistle秒)", value: "scratch_duration_s" },
+                      { label: "最长单次", value: "max_scratch_duration_s" },
+                      { label: "🛌 睡眠打断", value: "sleep_interrupt_count" },
                     ]}
                   />
                 </div>
@@ -782,7 +822,7 @@ export default function ItchAnalyticsPanel({
                     ))}
 
                     {/* 逐日实时演进的动态个体基线曲线 */}
-                    {showSelfBase && metric !== "max_scratch_duration_s" && dogRows.length > 0 && (
+                    {showSelfBase && hasSelfCurve && dogRows.length > 0 && (
                       <g>
                         {dogRows.length > 1 && (
                           <path d={selfPath} fill="none" stroke="#69b1ff" strokeWidth={1.8} strokeDasharray="6,3" />
@@ -823,7 +863,15 @@ export default function ItchAnalyticsPanel({
                           style={{ cursor: "pointer" }}
                           onMouseEnter={() => setHoverIdx(i)}
                           onMouseLeave={() => setHoverIdx(null)}
-                          onClick={() => (onPreviewClip ? onPreviewClip(r.date, r.dog_key) : onJumpDayDog?.(r.date, r.dog_key))}
+                          onClick={() =>
+                            onPreviewClip
+                              ? onPreviewClip(
+                                  r.date,
+                                  r.dog_key,
+                                  metric === "sleep_interrupt_count" ? { filterSeqs: r.sleep_interrupt_seqs } : undefined,
+                                )
+                              : onJumpDayDog?.(r.date, r.dog_key)
+                          }
                         >
                           {isHov && <line x1={x} y1={PT} x2={x} y2={PT + ch} stroke="rgba(255,255,255,0.24)" strokeDasharray="2,2" />}
                           <rect x={x - 16} y={PT} width={32} height={ch} fill="transparent" />
@@ -853,20 +901,24 @@ export default function ItchAnalyticsPanel({
                         // 波谷（两侧折线都往上方走）或紧贴在蓝色基线正下方时，文字放到圆点下方，避免被两侧V字折线或基线穿过
                         const isValley =
                           (y > prevY + 6 && y > nextY + 6) ||
-                          (showSelfBase && metric !== "max_scratch_duration_s" && y >= selfY && y - selfY < 16);
+                          (showSelfBase && hasSelfCurve && y >= selfY && y - selfY < 16);
                         const placeBelow = isValley && y + 16 <= PT + ch - 3;
                         const primaryTxt =
                           metric === "rate_per_hour"
                             ? `${(r.rate_per_hour ?? 0).toFixed(2)}/h`
                             : metric === "scratch_count"
                               ? `${r.scratch_count}次`
-                              : `${Math.round(vals[i])}s`;
+                              : metric === "sleep_interrupt_count"
+                                ? `${r.sleep_interrupt_count ?? 0}次`
+                                : `${Math.round(vals[i])}s`;
                         const subTxt =
                           metric === "rate_per_hour"
                             ? `${r.scratch_count}次·${Math.round(r.scratch_duration_s)}s`
                             : metric === "scratch_count"
                               ? `${Math.round(r.scratch_duration_s)}s·${(r.rate_per_hour ?? 0).toFixed(1)}/h`
-                              : `${r.scratch_count}次`;
+                              : metric === "sleep_interrupt_count"
+                                ? `睡${(r.sleep_hours ?? 0).toFixed(1)}h`
+                                : `${r.scratch_count}次`;
                         const haloStyle = {
                           paintOrder: "stroke" as const,
                           stroke: "rgba(18,19,22,0.95)",
@@ -942,6 +994,9 @@ export default function ItchAnalyticsPanel({
                         <div style={{ color: "#91caff" }}>
                           当日动态个体基线：<b>{hr.dynamic_baseline_rate} 次/h</b>（约 {hr.dynamic_baseline_count} 次/天 · 自身 {hr.ratio_vs_self ?? "-"}× · 群体 {hr.ratio_vs_group ?? "-"}×）
                         </div>
+                        <div style={{ color: (hr.sleep_interrupt_count ?? 0) >= 2 ? "#ff85c0" : "rgba(255,255,255,0.82)" }}>
+                          🛌 睡眠 <b>{hr.sleep_hours ?? 0}h</b> · 被瘙痒打断 <b>{hr.sleep_interrupt_count ?? 0} 次</b>（凌晨深睡0-5h打断 {hr.deep_night_interrupt_count ?? 0} 次）
+                        </div>
                         <div style={{ opacity: 0.72 }}>
                           有效佩戴 {hr.wear_hours}h（累计 {hr.total_green_days} 绿灯天）· 夜间 {hr.night_count} 次 · 10min簇发 {hr.cluster_count ?? 0} 次
                         </div>
@@ -951,14 +1006,128 @@ export default function ItchAnalyticsPanel({
                 </div>
               </div>
 
-              {/* 右侧行为结构副图（24h昼夜分布 + 单次时长与簇发结构） */}
-              <div style={{ display: "flex", flexDirection: "column", gap: 8, minHeight: 0 }}>
-                {/* 副图 1：24 小时昼夜瘙痒节律 */}
+              {/* 右侧行为结构副图（睡眠被痒醒24h剖面 + 24h昼夜/痒醒时段分布 + 单次时长簇发结构） */}
+              <div style={{ display: "flex", flexDirection: "column", gap: 6, minHeight: 0 }}>
+                {/* 副图 0：24h 睡眠剖面与瘙痒打断条带（点击任一红色打断针直接弹窗看痒醒视频！） */}
+                <div
+                  style={{
+                    flex: "none",
+                    padding: "6px 10px",
+                    borderRadius: 8,
+                    border: "1px solid rgba(255,133,192,0.24)",
+                    background: "rgba(255,133,192,0.035)",
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5, marginBottom: 4 }}>
+                    <Tooltip title="基于三轴加速度呼吸静息态(波动≤0.01g且朝向变化≤1°)识别连续≥5min真睡眠；若熟睡中被抓挠直接打断（或醒后3min内抓挠），记为一次睡眠被瘙痒打断。点击下方红针可直接看痒醒视频！">
+                      <Text strong style={{ fontSize: 12, cursor: "help" }}>
+                        🛌 睡眠被痒醒剖面
+                      </Text>
+                    </Tooltip>
+                    {focusRow && (
+                      <span style={{ fontSize: 10.5 }}>
+                        <span style={{ opacity: 0.7 }}>{focusRow.date.slice(5)} 睡{focusRow.sleep_hours ?? 0}h · </span>
+                        <b style={{ color: (focusRow.sleep_interrupt_count ?? 0) >= 5 ? "#ff7875" : (focusRow.sleep_interrupt_count ?? 0) >= 2 ? "#ffc53d" : "#95de64" }}>
+                          痒醒 {focusRow.sleep_interrupt_count ?? 0}次
+                        </b>
+                      </span>
+                    )}
+                  </div>
+
+                  {/* 24h 睡眠块 + 红色闪电痒醒针条带 */}
+                  <div
+                    style={{
+                      position: "relative",
+                      height: 24,
+                      borderRadius: 4,
+                      background: "rgba(255,255,255,0.04)",
+                      border: "1px solid rgba(255,255,255,0.08)",
+                      overflow: "visible",
+                    }}
+                  >
+                    {/* 深夜底色提示 (00-06h, 22-24h) */}
+                    <div style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: "25%", background: "rgba(114,46,209,0.08)", borderRadius: "4px 0 0 4px" }} />
+                    <div style={{ position: "absolute", right: 0, top: 0, bottom: 0, width: "8.33%", background: "rgba(114,46,209,0.08)", borderRadius: "0 4px 4px 0" }} />
+
+                    {/* 紫蓝色真睡眠区间块 */}
+                    {(focusRow?.sleep_spans ?? []).map(([m0, m1], idx) => (
+                      <Tooltip key={`sl-${idx}`} title={`睡眠时段 ${fmtMinClock(m0)}–${fmtMinClock(m1)}（连续睡 ${Math.round(m1 - m0)} 分钟）`}>
+                        <div
+                          style={{
+                            position: "absolute",
+                            left: `${(m0 / 1440) * 100}%`,
+                            width: `${Math.max(0.6, ((m1 - m0) / 1440) * 100)}%`,
+                            top: 4,
+                            bottom: 4,
+                            borderRadius: 2,
+                            background: "rgba(146,84,222,0.52)",
+                            borderTop: "1.5px solid #b37feb",
+                          }}
+                        />
+                      </Tooltip>
+                    ))}
+
+                    {/* 红色高醒目瘙痒打断针（点击直接播放该条痒醒视频！） */}
+                    {(focusRow?.sleep_interrupt_marks ?? []).map(([mAt, durS, seq, preMin], idx) => (
+                      <Tooltip
+                        key={`intr-${seq}-${idx}`}
+                        title={`${fmtMinClock(mAt)} · 连续睡 ${preMin}min 后被 ${durS}s 抓挠打断（点击播放片段 #${seq}）`}
+                      >
+                        <div
+                          onClick={() =>
+                            focusRow &&
+                            onPreviewClip?.(focusRow.date, focusRow.dog_key, {
+                              seq,
+                              filterSeqs: focusRow.sleep_interrupt_seqs,
+                            })
+                          }
+                          style={{
+                            position: "absolute",
+                            left: `${(mAt / 1440) * 100}%`,
+                            top: -2,
+                            bottom: -2,
+                            width: 7,
+                            transform: "translateX(-50%)",
+                            cursor: "pointer",
+                            display: "flex",
+                            flexDirection: "column",
+                            alignItems: "center",
+                            zIndex: 4,
+                          }}
+                        >
+                          <div style={{ width: 5, height: 5, borderRadius: "50%", background: "#ff4d4f", boxShadow: "0 0 6px #ff4d4f" }} />
+                          <div style={{ width: 2.2, flex: 1, background: "#ff4d4f", boxShadow: "0 0 4px #ff7875" }} />
+                        </div>
+                      </Tooltip>
+                    ))}
+                  </div>
+
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 9.5, opacity: 0.48, marginTop: 2 }}>
+                    <span>00h</span>
+                    <span>06h</span>
+                    <span>12h</span>
+                    <span>18h</span>
+                    <span>24h</span>
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10.5, marginTop: 1 }}>
+                    <span>
+                      <span style={{ color: "#b37feb" }}>■ 睡眠</span>
+                      {"  "}
+                      <span style={{ color: "#ff7875", fontWeight: 600 }}>┃ 痒醒打断</span>
+                    </span>
+                    <span style={{ opacity: 0.78 }}>
+                      累计 <b style={{ color: "#ff85c0" }}>{activeBaseline.total_sleep_interrupts ?? 0}次</b>
+                      （占{activeBaseline.sleep_interrupt_pct ?? 0}% · 深睡{activeBaseline.deep_night_interrupts ?? 0}次）
+                    </span>
+                  </div>
+                </div>
+
+                {/* 副图 1：24 小时昼夜与痒醒时段堆叠分布 */}
                 <div
                   style={{
                     flex: 1,
                     minHeight: 0,
-                    padding: "7px 10px",
+                    padding: "6px 10px",
                     borderRadius: 8,
                     border: "1px solid rgba(255,255,255,0.09)",
                     background: "rgba(255,255,255,0.015)",
@@ -966,44 +1135,59 @@ export default function ItchAnalyticsPanel({
                     flexDirection: "column",
                   }}
                 >
-                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, marginBottom: 4 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, marginBottom: 2 }}>
                     <Text strong style={{ fontSize: 12 }}>
-                      🌙 24h 昼夜抓挠分布
+                      🌙 24h 昼夜与痒醒分布
                     </Text>
                     <span style={{ opacity: 0.65, fontSize: 10.5 }}>
                       {hoverIdx !== null && dogRows[hoverIdx] ? dogRows[hoverIdx].date.slice(5) : `累计 ${activeBaseline.days} 天`}
                     </span>
                   </div>
-                  <div style={{ flex: 1, display: "flex", alignItems: "flex-end", gap: 2, paddingTop: 8, minHeight: 75 }}>
+                  <div style={{ flex: 1, display: "flex", alignItems: "flex-end", gap: 2, paddingTop: 4, minHeight: 54 }}>
                     {hourlyArr.map((cnt, h) => {
                       const isNight = h >= 22 || h < 6;
-                      const pct = cnt > 0 ? Math.max(10, Math.round((cnt / maxHrCnt) * 100)) : 3;
+                      const intrCnt = Math.min(cnt, hourlyIntrArr[h] || 0);
+                      const pct = cnt > 0 ? Math.max(11, Math.round((cnt / maxHrCnt) * 100)) : 4;
+                      const intrSharePct = cnt > 0 ? Math.round((intrCnt / cnt) * 100) : 0;
+                      const baseCol = isNight ? "#9254de" : "#4096ff";
                       return (
-                        <Tooltip key={h} title={`${String(h).padStart(2, "0")}:00–${String(h + 1).padStart(2, "0")}:00：${cnt} 次${isNight ? "（夜间睡眠时段）" : ""}`}>
+                        <Tooltip
+                          key={h}
+                          title={`${String(h).padStart(2, "0")}:00–${String(h + 1).padStart(2, "0")}:00：共 ${cnt} 次抓挠${intrCnt > 0 ? `（其中睡眠被痒醒 ${intrCnt} 次）` : ""}`}
+                        >
                           <div style={{ flex: 1, height: "100%", display: "flex", flexDirection: "column", justifyContent: "flex-end", alignItems: "center" }}>
                             <div
                               style={{
                                 width: "100%",
                                 height: `${pct}%`,
                                 borderRadius: "2px 2px 0 0",
-                                background: cnt === 0 ? "rgba(255,255,255,0.06)" : isNight ? "#b37feb" : "#4096ff",
+                                overflow: "hidden",
+                                display: "flex",
+                                flexDirection: "column",
+                                background: cnt === 0 ? "rgba(255,255,255,0.06)" : baseCol,
                                 transition: "height 0.15s ease",
                               }}
-                            />
+                            >
+                              {intrCnt > 0 && (
+                                <div style={{ width: "100%", height: `${intrSharePct}%`, minHeight: 3, background: "#ff4d4f" }} />
+                              )}
+                            </div>
                           </div>
                         </Tooltip>
                       );
                     })}
                   </div>
-                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 9.5, opacity: 0.5, marginTop: 3 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 9.5, opacity: 0.5, marginTop: 2 }}>
                     <span>00h</span>
                     <span>06h</span>
                     <span>12h</span>
                     <span>18h</span>
                     <span>23h</span>
                   </div>
-                  <div style={{ fontSize: 10.5, opacity: 0.72, marginTop: 2 }}>
-                    <span style={{ color: "#b37feb" }}>■ 夜间(22-06) {activeBaseline.night_pct ?? 0}%</span>
+                  <div style={{ fontSize: 10.5, opacity: 0.78, marginTop: 1 }}>
+                    <span style={{ color: "#ff7875" }}>■ 痒醒</span>
+                    {" · "}
+                    <span style={{ color: "#b37feb" }}>■ 夜间 {activeBaseline.night_pct ?? 0}%</span>
                     {" · "}
                     <span style={{ color: "#4096ff" }}>■ 白天 {(100 - (activeBaseline.night_pct ?? 0)).toFixed(1)}%</span>
                   </div>
@@ -1135,7 +1319,30 @@ export default function ItchAnalyticsPanel({
                         <span>0s</span>
                       ),
                   },
-                  { title: "夜间", dataIndex: "night_count", width: 60 },
+                  {
+                    title: "🛌 睡眠痒醒",
+                    dataIndex: "sleep_interrupt_count",
+                    width: 112,
+                    sorter: (a, b) => (a.sleep_interrupt_count ?? 0) - (b.sleep_interrupt_count ?? 0),
+                    render: (v: number | undefined, r: ItchDailyRow) => {
+                      const ic = v ?? 0;
+                      const sh = (r.sleep_hours ?? 0).toFixed(1);
+                      const col = ic >= 5 ? "#ff7875" : ic >= 2 ? "#ffc53d" : "rgba(255,255,255,0.65)";
+                      return ic > 0 ? (
+                        <Tooltip title={`当日睡眠 ${sh}h，被抓挠打断 ${ic} 次（凌晨深睡0-5h ${r.deep_night_interrupt_count ?? 0} 次）。点击直接播放痒醒片段！`}>
+                          <a
+                            style={{ color: col, fontWeight: 700 }}
+                            onClick={() => onPreviewClip?.(r.date, r.dog_key, { filterSeqs: r.sleep_interrupt_seqs })}
+                          >
+                            ▶ {ic}次 <span style={{ opacity: 0.68, fontWeight: 400, fontSize: 11 }}>({sh}h)</span>
+                          </a>
+                        </Tooltip>
+                      ) : (
+                        <span style={{ opacity: 0.6, fontSize: 11.5 }}>0次 ({sh}h)</span>
+                      );
+                    },
+                  },
+                  { title: "夜间", dataIndex: "night_count", width: 56 },
                   { title: "佩戴", dataIndex: "wear_hours", width: 68, render: (v: number) => `${v}h` },
                   {
                     title: "",

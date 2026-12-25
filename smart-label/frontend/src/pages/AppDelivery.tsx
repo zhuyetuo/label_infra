@@ -1989,7 +1989,11 @@ export default function AppDelivery() {
     }
   };
 
-  const openClipFromItch = async (dt: string, dogKey: string) => {
+  const openClipFromItch = async (
+    dt: string,
+    dogKey: string,
+    opts?: { seq?: number; filterSeqs?: number[] },
+  ) => {
     const card = calData.byDate.get(dt);
     if (!card) {
       message.warning(`未找到 ${dt} 的日历数据`);
@@ -2020,9 +2024,18 @@ export default function AppDelivery() {
       message.info(`${dog.dog_name} 在 ${dt} 无抓挠片段（0 次）`);
       return;
     }
-    // 默认直接定位到当天单次最长的那条抓挠片段（同时保留当天全部抓挠供弹窗内上下切换）
-    const longestEv = scList.reduce((best, cur) => (cur.duration_s > best.duration_s ? cur : best), scList[0]);
-    void openVideoFor(dog, longestEv, scList, true);
+    const subList =
+      opts?.filterSeqs && opts.filterSeqs.length > 0
+        ? scList.filter((e) => opts.filterSeqs!.includes(e.seq))
+        : [];
+    const playPool = subList.length > 0 ? subList : scList;
+    if (opts?.filterSeqs && opts.filterSeqs.length === 0 && !opts?.seq) {
+      message.info(`${dog.dog_name} 在 ${dt} 无睡眠被痒醒记录（0 次），为您打开当日最长抓挠片段`);
+    }
+    const exactEv = opts?.seq != null ? scList.find((e) => e.seq === opts.seq) : undefined;
+    const targetEv =
+      exactEv ?? playPool.reduce((best, cur) => (cur.duration_s > best.duration_s ? cur : best), playPool[0]);
+    void openVideoFor(dog, targetEv, playPool, true);
   };
 
   // 热力日历数据：按月（标准 7 列月历） / 全部（所有有数据的日期紧凑方块）
@@ -2684,8 +2697,8 @@ export default function AppDelivery() {
                 siteFilter={siteFilter}
                 selectedDogKey={activeDog}
                 onSelectDog={(dk) => setActiveDog(dk)}
-                onPreviewClip={(dt, dogKey) => {
-                  void openClipFromItch(dt, dogKey);
+                onPreviewClip={(dt, dogKey, opts) => {
+                  void openClipFromItch(dt, dogKey, opts);
                 }}
                 onJumpDayDog={(dt, dogKey) => {
                   const card = calData.byDate.get(dt);

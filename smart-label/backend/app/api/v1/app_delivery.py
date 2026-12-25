@@ -1846,6 +1846,10 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
             dp = svc._load_json_cached(fp)
         except Exception:
             continue
+        try:
+            day_start_ts = _dt.fromisoformat(f"{ds}T00:00:00+08:00").timestamp()
+        except Exception:
+            day_start_ts = 0.0
         for dog in (dp.get("dogs") or []):
             dn = str(dog.get("dog_name") or "").strip()
             if not dn:
@@ -1853,10 +1857,11 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
             d_site = str(dog.get("site") or site)
             summ = dog.get("summary") or {}
             cov = dog.get("coverage") or {}
-            sc_events = sorted(
-                [e for e in (dog.get("events") or []) if int(e.get("class_id", -1)) == 3],
+            all_evs = sorted(
+                (dog.get("events") or []),
                 key=lambda x: float(x.get("start_ts") or 0.0),
             )
+            sc_events = [e for e in all_evs if int(e.get("class_id", -1)) == 3]
             sc_cnt = len(sc_events)
             durs = [float(e.get("duration_s") or 0.0) for e in sc_events]
             sc_dur = round(sum(durs), 1)
@@ -1865,18 +1870,50 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
             b_mid = sum(1 for d in durs if 5.0 <= d < 15.0)
             b_long = sum(1 for d in durs if d >= 15.0)
 
+            # 构建连续睡眠区间（对齐 algo_service skin_ml.py：连续睡眠 ≥5min 后 ≤180s 内被抓挠打断记为睡眠痒醒；
+            # 若两段睡眠中间无抓挠且翻身间隔 ≤60s 则合并为同一段睡眠，若有抓挠则保留断点以精确标出睡中痒醒位置）
+            sleep_segs: list[list[float]] = []
+            saw_sc_since_sleep = False
+            for ev_any in all_evs:
+                cid = int(ev_any.get("class_id", -1))
+                if cid == 3:
+                    saw_sc_since_sleep = True
+                if ev_any.get("sleep"):
+                    es = float(ev_any.get("start_ts") or 0.0)
+                    ee = es + float(ev_any.get("duration_s") or 0.0)
+                    if sleep_segs and not saw_sc_since_sleep and (es - sleep_segs[-1][1]) <= 60.0:
+                        sleep_segs[-1][1] = max(sleep_segs[-1][1], ee)
+                    else:
+                        sleep_segs.append([es, ee])
+                    saw_sc_since_sleep = False
+            valid_sleep = [sg for sg in sleep_segs if (sg[1] - sg[0]) >= 300.0]
+            sleep_spans: list[list[float]] = []
+            if day_start_ts > 0:
+                for sl_s, sl_e in valid_sleep:
+                    m0 = round(max(0.0, min(1440.0, (sl_s - day_start_ts) / 60.0)), 1)
+                    m1 = round(max(0.0, min(1440.0, (sl_e - day_start_ts) / 60.0)), 1)
+                    if m1 > m0:
+                        sleep_spans.append([m0, m1])
+
             hourly = [0] * 24
+            hourly_sleep_intr = [0] * 24
             night_cnt = 0
             cluster_cnt = 0
+            sleep_intr_cnt = 0
+            deep_night_intr_cnt = 0
+            sleep_intr_seqs: list[int] = []
+            sleep_intr_marks: list[list[float | int]] = []
             prev_end: float | None = None
             for e in sc_events:
                 ts = e.get("start_ts")
                 dur_e = float(e.get("duration_s") or 0.0)
+                seq_i = int(e.get("seq") or 0)
                 if ts is not None:
                     ts_f = float(ts)
                     if prev_end is not None and (ts_f - prev_end) <= 600.0:
                         cluster_cnt += 1
                     prev_end = ts_f + dur_e
+                    hr = -1
                     try:
                         hr = _dt.fromtimestamp(ts_f, _TZ_CN).hour
                         hourly[hr] += 1
@@ -1884,11 +1921,35 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
                             night_cnt += 1
                     except Exception:
                         pass
+                    hit_sl: tuple[float, float] | None = None
+                    for sl_s, sl_e in valid_sleep:
+                        if sl_s > ts_f:
+                            break
+                        if sl_e <= ts_f and (ts_f - sl_e) <= 180.0:
+                            hit_sl = (sl_s, sl_e)
+                        elif sl_s <= ts_f <= sl_e and (ts_f - sl_s) >= 300.0:
+                            hit_sl = (sl_s, sl_e)
+                            break
+                    if hit_sl is not None:
+                        sleep_intr_cnt += 1
+                        sleep_intr_seqs.append(seq_i)
+                        if 0 <= hr < 24:
+                            hourly_sleep_intr[hr] += 1
+                            if 0 <= hr < 5:
+                                deep_night_intr_cnt += 1
+                        if day_start_ts > 0:
+                            m_at = round(max(0.0, min(1440.0, (ts_f - day_start_ts) / 60.0)), 1)
+                            pre_min = round(max(5.0, (min(ts_f, hit_sl[1]) - hit_sl[0]) / 60.0), 1)
+                            sleep_intr_marks.append([m_at, round(dur_e, 1), seq_i, pre_min])
 
+            sleep_s_val = float(summ.get("sleep_s") or 0.0)
+            if sleep_s_val <= 0 and valid_sleep:
+                sleep_s_val = sum((sg[1] - sg[0]) for sg in valid_sleep)
+            sleep_h = round(min(24.0, sleep_s_val / 3600.0), 2)
             notworn_s = float(summ.get("notworn_s") or summ.get("unworn_s") or 0.0)
             covered_s = float(cov.get("raw_covered_s") or 0.0)
             if covered_s <= 0:
-                covered_s = sum(float(e.get("duration_s") or 0.0) for e in (dog.get("events") or []))
+                covered_s = sum(float(e.get("duration_s") or 0.0) for e in all_evs)
             wear_s = max(0.0, covered_s - notworn_s)
             wear_h = round(min(24.0, wear_s / 3600.0), 2)
             rate_h = round(sc_cnt / wear_h, 3) if wear_h >= 1.0 else None
@@ -1902,6 +1963,13 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
                 "max_scratch_duration_s": max_dur,
                 "night_count": night_cnt,
                 "cluster_count": cluster_cnt,
+                "sleep_hours": sleep_h,
+                "sleep_interrupt_count": sleep_intr_cnt,
+                "deep_night_interrupt_count": deep_night_intr_cnt,
+                "hourly_sleep_interrupt_counts": hourly_sleep_intr,
+                "sleep_spans": sleep_spans,
+                "sleep_interrupt_marks": sleep_intr_marks,
+                "sleep_interrupt_seqs": sleep_intr_seqs,
                 "hourly_counts": hourly,
                 "dur_buckets": [b_short, b_mid, b_long],
                 "wear_hours": wear_h,
@@ -1928,19 +1996,25 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
         green_dur_per_h_hist: list[tuple[int, float]] = []
         prev_ema: float | None = None
         agg_hourly = [0] * 24
+        agg_hourly_intr = [0] * 24
         agg_buckets = [0, 0, 0]
         tot_clusters = 0
         tot_sc = 0
         tot_night = 0
+        tot_sleep_intr = 0
+        tot_deep_intr = 0
 
         for r in dlist:
             for h_i in range(24):
                 agg_hourly[h_i] += r["hourly_counts"][h_i]
+                agg_hourly_intr[h_i] += r["hourly_sleep_interrupt_counts"][h_i]
             for b_i in range(3):
                 agg_buckets[b_i] += r["dur_buckets"][b_i]
             tot_clusters += r["cluster_count"]
             tot_sc += r["scratch_count"]
             tot_night += r["night_count"]
+            tot_sleep_intr += r["sleep_interrupt_count"]
+            tot_deep_intr += r["deep_night_interrupt_count"]
 
             ord_day = _date_cls.fromisoformat(r["date"]).toordinal()
             wh = r["wear_hours"]
@@ -2046,9 +2120,17 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
             "ratio_vs_self": latest["ratio_vs_self"],
             "ratio_vs_group": latest["ratio_vs_group"] if latest["ratio_vs_group"] is not None else 0.0,
             "hourly_counts": agg_hourly,
+            "hourly_sleep_interrupt_counts": agg_hourly_intr,
             "dur_buckets": agg_buckets,
             "burst_pct": round((tot_clusters / tot_sc) * 100.0, 1) if tot_sc > 0 else 0.0,
             "night_pct": round((tot_night / tot_sc) * 100.0, 1) if tot_sc > 0 else 0.0,
+            "total_sleep_interrupts": tot_sleep_intr,
+            "deep_night_interrupts": tot_deep_intr,
+            "avg_daily_sleep_interrupts": round(tot_sleep_intr / len(valid_days), 2),
+            "avg_daily_sleep_hours": round(sum(x["sleep_hours"] for x in valid_days) / len(valid_days), 1),
+            "sleep_interrupt_pct": round((tot_sleep_intr / tot_sc) * 100.0, 1) if tot_sc > 0 else 0.0,
+            "latest_sleep_interrupt_count": latest["sleep_interrupt_count"],
+            "latest_sleep_hours": latest["sleep_hours"],
         })
 
     valid_rates = [r["rate_per_hour"] for r in rows if r["rate_per_hour"] is not None and r["wear_hours"] >= 4.0]
