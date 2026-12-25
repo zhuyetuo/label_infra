@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Checkbox, Empty, Segmented, Space, Spin, Table, Tag, Tooltip, Typography } from "antd";
+import { Checkbox, Empty, Popover, Segmented, Space, Spin, Table, Tag, Tooltip, Typography } from "antd";
 import request from "@/utils/request";
 
 const { Text } = Typography;
@@ -114,7 +114,7 @@ const METRIC_THRESHOLDS: Record<
     unit: "次/h",
     lineColor: "#4096ff",
     popLine: 0.65,
-    popLabel: "Whistle健康基线 0.65次/h (≈16次/天)",
+    popLabel: "Whistle健康上界 113s/天 ↔ 0.65次/h (≈16次/天)",
     c1Line: 1.0,
     c2Line: 1.8,
     c0Text: "C0 正常 (<1.0/h)",
@@ -126,7 +126,7 @@ const METRIC_THRESHOLDS: Record<
     unit: "次",
     lineColor: "#36cfc9",
     popLine: 15.6,
-    popLabel: "Whistle健康折算 16次/24h (0.65/h)",
+    popLabel: "Whistle健康上界 113s/天 ↔ 16次/24h (0.65/h)",
     c1Line: 24,
     c2Line: 43,
     c0Text: "C0 正常 (<24次)",
@@ -138,7 +138,7 @@ const METRIC_THRESHOLDS: Record<
     unit: "s",
     lineColor: "#faad14",
     popLine: 113,
-    popLabel: "Whistle健康两档上界 113s/天",
+    popLabel: "Whistle原生健康上界 113s/天 (纯爪抓挠)",
     c1Line: 114,
     c2Line: 315,
     c0Text: "C0 正常 (Whistle①② ≤113s)",
@@ -315,10 +315,17 @@ export default function ItchAnalyticsPanel({
     return C_COLOR[c]?.fg || "#73d13d";
   };
 
-  // Whistle 4 档标尺定位（按 0 ~ 420 秒/24h 折算线性/分段映射）
+  // Whistle 4 档标尺定位（按 Whistle 原生 24h 累计纯抓挠秒数分段映射）
   const focusNormSec = focusRow
     ? (focusRow.norm_24h_duration_s ?? Math.round((focusRow.rate_per_hour ?? 0) * 24 * 7.2))
     : 0;
+  const focusAvgBoutSec =
+    focusRow && focusRow.scratch_count > 0
+      ? Number((focusRow.scratch_duration_s / focusRow.scratch_count).toFixed(1))
+      : null;
+  const dogTotalScratchCnt = useMemo(() => dogRows.reduce((s, r) => s + (r.scratch_count || 0), 0), [dogRows]);
+  const dogTotalScratchDur = useMemo(() => dogRows.reduce((s, r) => s + (r.scratch_duration_s || 0), 0), [dogRows]);
+  const dogAvgBoutSec = dogTotalScratchCnt > 0 ? Number((dogTotalScratchDur / dogTotalScratchCnt).toFixed(1)) : null;
   const whistlePtrPct = (() => {
     const s = Math.max(0, focusNormSec);
     if (s <= 52) return (s / 52) * 22;
@@ -358,17 +365,53 @@ export default function ItchAnalyticsPanel({
           fontSize: 11.5,
         }}
       >
-        <Space size={8} wrap align="center">
-          <Text strong style={{ fontSize: 12, color: "#e6f4ff" }}>📏 Whistle 群体基准 ↔ C0/C1/C2 换算：</Text>
+        <Space size={6} wrap align="center">
+          <Text strong style={{ fontSize: 12, color: "#e6f4ff" }}>📏 Whistle 原生每日时长 ↔ C0/C1/C2：</Text>
+          <Tag color="cyan" style={{ margin: 0, fontWeight: 600 }}>
+            纯爪抓挠（不含舔舐/啃咬/磨蹭）
+          </Tag>
           <Tag color="success" style={{ margin: 0 }}>
-            C0 正常：≤0.65 次/h · ≤16 次/天 · ≤113s/天（Whistle ①极少+②偶尔）
+            C0 正常：原生 ①&lt;52s + ②53~113s/天（≤0.65/h · ≤16次）
           </Tag>
           <Tag color="warning" style={{ margin: 0 }}>
-            C1 轻度：0.65~1.8 次/h · 16~43 次/天 · 114~315s/天（Whistle ③偏高）
+            C1 轻度：原生 ③114~315s/天（0.65~1.8/h · 16~43次）
           </Tag>
           <Tag color="error" style={{ margin: 0 }}>
-            C2 明显异常：&gt;1.8 次/h · &gt;43 次/天 · &gt;315s/天（Whistle ④重度）
+            C2 异常：原生 ④&gt;315s/天（&gt;1.8/h · &gt;43次）
           </Tag>
+          <Popover
+            trigger={["hover", "click"]}
+            placement="bottomLeft"
+            overlayStyle={{ maxWidth: 520 }}
+            content={
+              <div style={{ fontSize: 12, lineHeight: 1.7 }}>
+                <div style={{ fontWeight: 700, marginBottom: 4, color: "#69b1ff" }}>
+                  ① 行为范围 1:1 对齐：为什么只是「纯爪子抓挠」而不含舔舐/啃咬/磨蹭？
+                </div>
+                <div style={{ marginBottom: 8, opacity: 0.92 }}>
+                  • <b>Whistle 官方口径</b>：将瘙痒拆为两个完全独立的指标——<b>Scratching（后爪高频抓挠，原生按「秒/天」分 4 档：&lt;52s / 53~113s / 114~315s / &gt;315s）</b>；而 <b>Licking（舔毛/啃咬）</b> 单独按「分钟/天」统计（正常犬日常理毛可达十余分钟，若混入秒数档会直接爆表）。<br />
+                  • <b>我方 0x09 6分类模型</b>：显式将 <b>舔/啃/蹭、甩头/吠叫、进食/饮水</b> 独立建类竞争抑制，输出 <code>class 3 抓挠</code> <b>仅统计纯爪抓挠</b>，与 Whistle Scratching 物理口径严格一致。
+                </div>
+                <div style={{ fontWeight: 700, marginBottom: 4, color: "#95de64" }}>
+                  ② 原生「秒/天」→「次/天」→「次/h」换算公式验算
+                </div>
+                <div style={{ marginBottom: 6, opacity: 0.92 }}>
+                  按犬群单次抓挠平均持续时长 <b>≈ 7.2 秒/次</b> 桥接（{activeBaseline ? `${activeBaseline.dog_name} 实测均长 ${dogAvgBoutSec ?? "-"}s/次` : "可在下方实时核对每只狗的单次均长"}）：<br />
+                  • <b>W① 极少 &lt;52s/天</b> ÷ 7.2s ≈ <b>&lt;7.2 次/天</b> ÷ 24h ≈ <b>&lt;0.30 次/h</b> → <b>C0</b><br />
+                  • <b>W② 偶尔 53~113s/天</b> ÷ 7.2s ≈ <b>7~15.7 次/天</b> ÷ 24h ≈ <b>0.30~0.65 次/h</b>（健康上界） → <b>C0</b><br />
+                  • <b>W③ 偏高 114~315s/天</b> ÷ 7.2s ≈ <b>16~43.8 次/天</b> ÷ 24h ≈ <b>0.65~1.82 次/h</b> → <b>C1</b><br />
+                  • <b>W④ 重度 &gt;315s/天</b> ÷ 7.2s ≈ <b>&gt;43.8 次/天</b> ÷ 24h ≈ <b>&gt;1.82 次/h</b> → <b>C2</b>
+                </div>
+                <div style={{ fontSize: 11, opacity: 0.75 }}>
+                  注：当日佩戴不满 24h 时，按 <code>Whistle 24h折算秒数 = 实测抓挠总秒数 × (24h ÷ 有效佩戴小时)</code> 对标 Whistle 原生每日总秒数。
+                </div>
+              </div>
+            }
+          >
+            <Tag color="processing" style={{ margin: 0, cursor: "pointer" }}>
+              口径与换算验算 ⓘ
+            </Tag>
+          </Popover>
         </Space>
         <Space size={6} wrap>
           <Tooltip title={`本群实测 ${gb.valid_dog_days} 有效狗天：中位 ${gb.cohort_median_rate_per_hour} 次/h · 均值 ${gb.cohort_mean_rate_per_hour} 次/h · P75 ${gb.cohort_p75_rate_per_hour} 次/h`}>
@@ -427,7 +470,7 @@ export default function ItchAnalyticsPanel({
                 </div>
                 <div style={{ marginTop: 3, display: "flex", justifyContent: "space-between", fontSize: 11.5 }}>
                   <span style={{ color: cc.fg, fontWeight: 600 }}>
-                    最新 {d.latest_rate_per_hour}/h · {d.latest_count}次
+                    {d.latest_rate_per_hour}/h · {d.latest_count}次 · {Math.round(d.latest_duration_s)}s
                   </span>
                   <span style={{ color: "rgba(255,255,255,0.55)", fontSize: 11 }}>
                     基线 {d.median_rate_per_hour}/h
@@ -441,23 +484,31 @@ export default function ItchAnalyticsPanel({
         {/* 右栏：数据可视化主舞台（占 ~78% 高度） + 底部紧凑明细表（占 ~22% 高度） */}
         {activeBaseline ? (
           <div style={{ display: "flex", flexDirection: "column", gap: 8, minHeight: 0, overflow: "hidden" }}>
-            {/* 可视化第一层：双标尺定位仪表（左：Whistle 4档×C0/C1/C2 游标尺；右：逐日动态个体基线演进卡） */}
-            <div style={{ flex: "none", display: "grid", gridTemplateColumns: "1.25fr 1fr", gap: 8 }}>
-              {/* 尺子① Whistle 4 档彩色定位尺 */}
+            {/* 可视化第一层：双标尺定位仪表（左：Whistle 原生4档总秒数×C0/C1/C2 游标尺；右：逐日动态个体基线演进卡） */}
+            <div style={{ flex: "none", display: "grid", gridTemplateColumns: "1.38fr 1fr", gap: 8 }}>
+              {/* 尺子① Whistle 4 档彩色定位尺（原生秒/天 + 换算频次/次数双行直标） */}
               <div
                 style={{
-                  padding: "7px 12px",
+                  padding: "6px 12px",
                   borderRadius: 8,
                   border: "1px solid rgba(255,255,255,0.09)",
                   background: "rgba(255,255,255,0.02)",
                 }}
               >
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5, marginBottom: 6 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5, marginBottom: 4, gap: 6, flexWrap: "wrap" }}>
                   <span>
-                    <b>尺子① 群体 Whistle 定位</b>
+                    <b>尺子① Whistle 原生总时长定位</b>
                     {focusRow && (
-                      <span style={{ marginLeft: 8, opacity: 0.85 }}>
-                        （{focusRow.date.slice(5)}：<b>{focusRow.rate_per_hour ?? 0} 次/h</b> · <b>{focusRow.scratch_count} 次</b> · 24h折算 <b>{Math.round(focusNormSec)}s</b>）
+                      <span style={{ marginLeft: 6, opacity: 0.9 }}>
+                        （{focusRow.date.slice(5)}：实测 <b style={{ color: "#ffd666" }}>{Math.round(focusRow.scratch_duration_s)}s</b>
+                        {Math.abs(Math.round(focusNormSec) - Math.round(focusRow.scratch_duration_s)) >= 2
+                          ? ` [佩戴${focusRow.wear_hours}h→折24h ${Math.round(focusNormSec)}s/天]`
+                          : ` [24h折算 ${Math.round(focusNormSec)}s/天]`}
+                        {" · "}
+                        <b>{focusRow.scratch_count}次</b>
+                        {focusAvgBoutSec !== null ? <span style={{ opacity: 0.72 }}> (均{focusAvgBoutSec}s)</span> : null}
+                        {" · "}
+                        <b>{focusRow.rate_per_hour ?? 0}次/h</b>）
                       </span>
                     )}
                   </span>
@@ -484,18 +535,22 @@ export default function ItchAnalyticsPanel({
                   >
                     ▼
                   </div>
-                  <div style={{ display: "flex", height: 22, borderRadius: 5, overflow: "hidden", fontSize: 10.5, fontWeight: 600 }}>
-                    <div style={{ width: "22%", background: "rgba(82,196,26,0.22)", borderRight: "1px solid rgba(255,255,255,0.15)", display: "flex", alignItems: "center", justifyContent: "center", color: "#95de64" }}>
-                      C0 ①极少 &lt;52s
+                  <div style={{ display: "flex", height: 30, borderRadius: 5, overflow: "hidden", lineHeight: 1.2 }}>
+                    <div style={{ width: "22%", background: "rgba(82,196,26,0.22)", borderRight: "1px solid rgba(255,255,255,0.15)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", color: "#95de64" }}>
+                      <span style={{ fontSize: 10.5, fontWeight: 700 }}>W①极少 &lt;52s/天</span>
+                      <span style={{ fontSize: 9.5, opacity: 0.85 }}>C0 · &lt;0.30/h (&lt;7次)</span>
                     </div>
-                    <div style={{ width: "24%", background: "rgba(82,196,26,0.34)", borderRight: "2px dashed #36cfc9", display: "flex", alignItems: "center", justifyContent: "center", color: "#b7eb8f" }}>
-                      C0 ②偶尔 ≤0.65/h(16次)
+                    <div style={{ width: "24%", background: "rgba(82,196,26,0.34)", borderRight: "2px dashed #36cfc9", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", color: "#b7eb8f" }}>
+                      <span style={{ fontSize: 10.5, fontWeight: 700 }}>W②偶尔 53~113s/天</span>
+                      <span style={{ fontSize: 9.5, opacity: 0.9 }}>C0 · ≤0.65/h (7~16次)</span>
                     </div>
-                    <div style={{ width: "30%", background: "rgba(250,173,20,0.25)", borderRight: "1px solid rgba(255,255,255,0.15)", display: "flex", alignItems: "center", justifyContent: "center", color: "#ffd666" }}>
-                      C1 ③偏高 0.65~1.8/h(16~43次)
+                    <div style={{ width: "30%", background: "rgba(250,173,20,0.25)", borderRight: "1px solid rgba(255,255,255,0.15)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", color: "#ffd666" }}>
+                      <span style={{ fontSize: 10.5, fontWeight: 700 }}>W③偏高 114~315s/天</span>
+                      <span style={{ fontSize: 9.5, opacity: 0.9 }}>C1 · 0.65~1.8/h (16~43次)</span>
                     </div>
-                    <div style={{ width: "24%", background: "rgba(255,77,79,0.26)", display: "flex", alignItems: "center", justifyContent: "center", color: "#ff9c6e" }}>
-                      C2 ④重度 &gt;1.8/h(&gt;43次)
+                    <div style={{ width: "24%", background: "rgba(255,77,79,0.26)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", color: "#ff9c6e" }}>
+                      <span style={{ fontSize: 10.5, fontWeight: 700 }}>W④重度 &gt;315s/天</span>
+                      <span style={{ fontSize: 9.5, opacity: 0.9 }}>C2 · &gt;1.8/h (&gt;43次)</span>
                     </div>
                   </div>
                 </div>
@@ -701,9 +756,9 @@ export default function ItchAnalyticsPanel({
                             : `${Math.round(vals[i])}s`;
                       const subTxt =
                         metric === "rate_per_hour"
-                          ? `${r.scratch_count}次`
+                          ? `${r.scratch_count}次·${Math.round(r.scratch_duration_s)}s`
                           : metric === "scratch_count"
-                            ? `${(r.rate_per_hour ?? 0).toFixed(1)}/h`
+                            ? `${Math.round(r.scratch_duration_s)}s·${(r.rate_per_hour ?? 0).toFixed(1)}/h`
                             : `${r.scratch_count}次`;
 
                       return (
@@ -774,7 +829,9 @@ export default function ItchAnalyticsPanel({
                           {hr.date} · {hr.whistle_tier} → {hr.c_ref_level}（点击圆点直接弹窗播最长抓挠视频）
                         </div>
                         <div>
-                          实测：<b>{hr.rate_per_hour ?? "-"} 次/h</b> ｜ <b>{hr.scratch_count} 次</b> ｜ 总时长 <b>{Math.round(hr.scratch_duration_s)}s</b>（最长 {hr.max_scratch_duration_s}s）
+                          纯爪抓挠实测：<b>{hr.rate_per_hour ?? "-"} 次/h</b> ｜ <b>{hr.scratch_count} 次</b>
+                          {hr.scratch_count > 0 ? `（均 ${(hr.scratch_duration_s / hr.scratch_count).toFixed(1)}s/次 · 最长 ${hr.max_scratch_duration_s}s）` : ""}
+                          {" ｜ "}实测总时长 <b style={{ color: "#ffd666" }}>{Math.round(hr.scratch_duration_s)}s</b>（Whistle 24h折算 <b>{Math.round(hr.norm_24h_duration_s ?? hr.scratch_duration_s)}s/天</b>）
                         </div>
                         <div style={{ color: "#91caff" }}>
                           当日动态个体基线：<b>{hr.dynamic_baseline_rate} 次/h</b>（约 {hr.dynamic_baseline_count} 次/天 · 自身 {hr.ratio_vs_self ?? "-"}× · 群体 {hr.ratio_vs_group ?? "-"}×）
@@ -936,11 +993,25 @@ export default function ItchAnalyticsPanel({
                     ),
                   },
                   {
-                    title: "总时长",
+                    title: "总时长 (Whistle秒/天)",
                     dataIndex: "scratch_duration_s",
-                    width: 78,
+                    width: 132,
                     sorter: (a, b) => a.scratch_duration_s - b.scratch_duration_s,
-                    render: (v: number) => `${Math.round(v)}s`,
+                    render: (v: number, r: ItchDailyRow) => {
+                      const rawS = Math.round(v);
+                      const normS = Math.round(r.norm_24h_duration_s ?? v);
+                      const avgS = r.scratch_count > 0 ? (v / r.scratch_count).toFixed(1) : "-";
+                      return (
+                        <Tooltip title={`实测纯爪抓挠总时长 ${rawS}s（佩戴 ${r.wear_hours}h → Whistle 24h折算 ${normS}s/天 · 单次均长 ${avgS}s）`}>
+                          <span>
+                            <b>{rawS}s</b>
+                            {Math.abs(normS - rawS) >= 2 ? (
+                              <span style={{ opacity: 0.68, fontSize: 11 }}> (折{normS}s)</span>
+                            ) : null}
+                          </span>
+                        </Tooltip>
+                      );
+                    },
                   },
                   {
                     title: "最长单次",
