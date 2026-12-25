@@ -1562,6 +1562,7 @@ class AutoDailyConfigIn(BaseModel):
 
 class AutoDailyRunIn(BaseModel):
     target_date: str | None = None
+    dates: list[str] | None = None
 
 
 def _auto_daily_payload() -> dict:
@@ -1597,8 +1598,13 @@ async def run_auto_daily_now(body: AutoDailyRunIn | None = None):
     if cur.get("running"):
         return ok(_auto_daily_payload())
     t_date = (body.target_date if body else None) or None
+    t_dates = (body.dates if body else None) or None
     if t_date and not _DATE_STR_RE.match(t_date):
         raise HTTPException(status_code=400, detail="非法日期格式")
-    asyncio.create_task(svc.run_auto_daily_all_models(target_date=t_date, trigger="manual"))
+    if t_dates:
+        for d in t_dates:
+            if not _DATE_STR_RE.match(str(d)):
+                raise HTTPException(status_code=400, detail=f"非法日期格式: {d}")
+    asyncio.create_task(svc.run_auto_daily_all_models(target_date=t_date, dates=t_dates, trigger="manual"))
     await asyncio.sleep(0.05)
     return ok(_auto_daily_payload())

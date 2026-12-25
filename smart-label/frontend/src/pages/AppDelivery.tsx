@@ -628,6 +628,7 @@ export default function AppDelivery() {
   const [autoDaily, setAutoDaily] = useState<AutoDailyStatus | null>(null);
   const [autoDailySaving, setAutoDailySaving] = useState<boolean>(false);
   const prevAutoDailyRunningRef = useRef<boolean>(false);
+  const loadDaysReqRef = useRef<number>(0);
 
   const userRole = useAuthStore((s) => s.userInfo?.role);
   const isSuper = userRole === "super_admin";
@@ -1411,10 +1412,12 @@ export default function AppDelivery() {
   };
 
   const loadDays = async (autoPreview = false, modelOverride?: string) => {
+    const reqId = ++loadDaysReqRef.current;
     setLoadingDays(true);
     try {
       const m = modelOverride ?? edgeModel;
       const list = await request.get<never, DayOption[]>("/app-delivery/days", { params: { limit: 90, model: m } });
+      if (reqId !== loadDaysReqRef.current) return;
       setDays(list);
       // 初始化批量起止日期（优先 12-01 到 12-07 或最近 7 天）
       const uniqDates = Array.from(new Set(list.map((d) => d.date))).sort();
@@ -1444,9 +1447,13 @@ export default function AppDelivery() {
         }
       }
     } catch (e) {
-      message.error(`加载日期列表失败：${errMsg(e)}`);
+      if (reqId === loadDaysReqRef.current) {
+        message.error(`加载日期列表失败：${errMsg(e)}`);
+      }
     } finally {
-      setLoadingDays(false);
+      if (reqId === loadDaysReqRef.current) {
+        setLoadingDays(false);
+      }
     }
   };
 
@@ -1809,6 +1816,23 @@ export default function AppDelivery() {
       setAutoDaily(res);
       prevAutoDailyRunningRef.current = !!res.running;
       message.info(`已启动后台跑昨天（${res.default_target_date || "最新"}）全部 ${res.total_models} 个模型`);
+    } catch (e) {
+      message.error(errMsg(e));
+    }
+  };
+
+  const triggerAutoDailyMonth = async () => {
+    const ym = activeMonth || new Date().toISOString().slice(0, 7);
+    const monthDates = Array.from(new Set(days.map((d) => d.date).filter((dt) => dt.startsWith(ym + "-")))).sort();
+    if (monthDates.length === 0) {
+      message.warning(`${ym} 暂无可用原始数据`);
+      return;
+    }
+    try {
+      const res = await request.post<never, AutoDailyStatus>("/app-delivery/auto-daily/run-now", { dates: monthDates });
+      setAutoDaily(res);
+      prevAutoDailyRunningRef.current = !!res.running;
+      message.success(`已启动后台补跑 ${ym}（${monthDates.length}天）全部 ${res.total_models} 个模型（已缓存自动跳过）`);
     } catch (e) {
       message.error(errMsg(e));
     }
@@ -2222,6 +2246,17 @@ export default function AppDelivery() {
                 ? `全模型跑中 ${autoDaily.done_models}/${autoDaily.total_models}`
                 : "立即跑昨天"}
             </Button>
+            <Tooltip title={`一键把 ${activeMonth || "本月"} 的全部可用日期，用全部 ${autoDaily?.total_models ?? 7} 个模型依次补齐（已缓存自动跳过，不覆盖正式交付数据）`}>
+              <Button
+                size="small"
+                type="primary"
+                ghost
+                disabled={!!autoDaily?.running}
+                onClick={() => void triggerAutoDailyMonth()}
+              >
+                {`跑${(activeMonth || "本月").slice(5)}月全模型`}
+              </Button>
+            </Tooltip>
             <Button size="small" icon={<ReloadOutlined />} loading={loadingDays} onClick={() => void loadDays(false)}>
               刷新
             </Button>

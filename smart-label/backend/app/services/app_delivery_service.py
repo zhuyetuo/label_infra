@@ -172,11 +172,14 @@ import threading as _threading  # noqa: E402
 _threading.Thread(target=_warm_imu_scan, name="app-delivery-warm", daemon=True).start()
 
 
+_RAW_SCAN_CACHE: dict[int, tuple[float, Any]] = {}
+
+
 async def list_available_days(db: AsyncSession, limit: int = 30, model: str = "v11_micro_kd61_b045") -> list[dict[str, Any]]:
     _ck = (limit, model)
     _now = time.time()
     _hit = _DAYS_LIST_CACHE.get(_ck)
-    if _hit and (_now - _hit[0]) < 15.0:
+    if _hit and (_now - _hit[0]) < 120.0:
         return _hit[1]
     res = await _list_available_days_uncached(db, limit=limit, model=model)
     _DAYS_LIST_CACHE[_ck] = (time.time(), res)
@@ -218,7 +221,14 @@ def _scan_raw_days_sync(limit: int) -> tuple[list[tuple[str, str, list[str]]], s
 
 async def _list_available_days_uncached(db: AsyncSession, limit: int = 30, model: str = "v11_micro_kd61_b045") -> list[dict[str, Any]]:
     idx = await dog_index(db)
-    scan_res = await asyncio.to_thread(_scan_raw_days_sync, limit)
+    _rnow = time.time()
+    _rhit = _RAW_SCAN_CACHE.get(limit)
+    if _rhit and (_rnow - _rhit[0]) < 120.0:
+        scan_res = _rhit[1]
+    else:
+        scan_res = await asyncio.to_thread(_scan_raw_days_sync, limit)
+        if scan_res is not None:
+            _RAW_SCAN_CACHE[limit] = (time.time(), scan_res)
     if scan_res is None:
         return []
     scanned, day_cache_names, dog_cache_names = scan_res
@@ -994,69 +1004,71 @@ async def generate_delivery(
         all_mstd, sleep_err = None, str(e)[:200]
     sleep_wait_s = round(time.time() - t0 - elapsed_s, 2)
 
-    # 3. 按狗合并双项圈并写入单狗缓存
-    dogs_out: list[dict[str, Any]] = []
-    for dn in sorted(dog_imus.keys()):
-        if dn in cached_dog_map:
-            dogs_out.append(cached_dog_map[dn])
-            continue
-        imus_sorted = sorted(list(dog_imus[dn]), key=lambda x: int(x[3:]) if x[3:].isdigit() else 0)
-        mstd = None if all_mstd is None else {imu: all_mstd.get(imu, {}) for imu in imus_sorted}
-        dog_obj = _merge_dog_day(
-            date_str=date_str,
-            dog_name=dn,
-            imu_ids=imus_sorted,
-            raw_segments=dog_raw_segs.get(dn) or [],
-            gap_mode=gap_mode,
-            slice_checkpoints=slice_checkpoints,
-            board_post=not algo_client.is_srv(model),
-            bin_feats=mstd,
-        )
-        if sleep_err:
-            dog_obj["summary"]["sleep_error"] = sleep_err
-        if mstd is not None:
-            _annotate_sleep(dog_obj, mstd)
-        # 两个项圈的狗：再给每个项圈单独出一份（不融合、断档不桥接），页面上可以切过去只看一个项圈，
-        # 查「是不是融合出的问题」。没数据的时间段就是空着
-        if len(imus_sorted) > 1:
-            per_imu: dict[str, Any] = {}
-            for imu in imus_sorted:
-                one = _merge_dog_day(
-                    date_str=date_str, dog_name=dn, imu_ids=[imu],
-                    raw_segments=[sg for sg in dog_raw_segs.get(dn) or [] if sg.get("imu_id") == imu],
-                    gap_mode="strict", slice_checkpoints=slice_checkpoints,
-                    board_post=not algo_client.is_srv(model),
-                    bin_feats=None if mstd is None else {imu: mstd.get(imu, {})},
-                )
-                if mstd is not None:
-                    _annotate_sleep(one, {imu: mstd.get(imu, {})})
-                per_imu[imu] = {k: one[k] for k in ("coverage", "summary", "events")}
-            dog_obj["per_imu"] = per_imu
-        dc_file = dog_cache_dir / f"{date_str}_{site}_{dn}_{cfg_suffix}.json"
-        tmp_d = dc_file.with_suffix(".tmp")
-        tmp_d.write_text(json.dumps(dog_obj, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp_d, dc_file)
-        dogs_out.append(dog_obj)
+    # 3. 按狗合并双项圈并写入单狗缓存（放进独立线程，绝不阻塞 FastAPI 主事件循环）
+    def _merge_and_save_sync() -> dict[str, Any]:
+        dogs_out: list[dict[str, Any]] = []
+        for dn in sorted(dog_imus.keys()):
+            if dn in cached_dog_map:
+                dogs_out.append(cached_dog_map[dn])
+                continue
+            imus_sorted = sorted(list(dog_imus[dn]), key=lambda x: int(x[3:]) if x[3:].isdigit() else 0)
+            mstd = None if all_mstd is None else {imu: all_mstd.get(imu, {}) for imu in imus_sorted}
+            dog_obj = _merge_dog_day(
+                date_str=date_str,
+                dog_name=dn,
+                imu_ids=imus_sorted,
+                raw_segments=dog_raw_segs.get(dn) or [],
+                gap_mode=gap_mode,
+                slice_checkpoints=slice_checkpoints,
+                board_post=not algo_client.is_srv(model),
+                bin_feats=mstd,
+            )
+            if sleep_err:
+                dog_obj["summary"]["sleep_error"] = sleep_err
+            if mstd is not None:
+                _annotate_sleep(dog_obj, mstd)
+            if len(imus_sorted) > 1:
+                per_imu: dict[str, Any] = {}
+                for imu in imus_sorted:
+                    one = _merge_dog_day(
+                        date_str=date_str, dog_name=dn, imu_ids=[imu],
+                        raw_segments=[sg for sg in dog_raw_segs.get(dn) or [] if sg.get("imu_id") == imu],
+                        gap_mode="strict", slice_checkpoints=slice_checkpoints,
+                        board_post=not algo_client.is_srv(model),
+                        bin_feats=None if mstd is None else {imu: mstd.get(imu, {})},
+                    )
+                    if mstd is not None:
+                        _annotate_sleep(one, {imu: mstd.get(imu, {})})
+                    per_imu[imu] = {k: one[k] for k in ("coverage", "summary", "events")}
+                dog_obj["per_imu"] = per_imu
+            dc_file = dog_cache_dir / f"{date_str}_{site}_{dn}_{cfg_suffix}.json"
+            tmp_d = dc_file.with_suffix(".tmp")
+            tmp_d.write_text(json.dumps(dog_obj, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp_d, dc_file)
+            dogs_out.append(dog_obj)
 
-    payload = {
-        "schema_version": "0x09-app-delivery-v1",
-        "date": date_str,
-        "site": site,
-        "model": model if algo_client.is_srv(model) else f"edge:{model}@board",
-        "gap_mode": gap_mode,
-        "slice_checkpoints": slice_checkpoints,
-        "generated_at": datetime.now(TZ_CN).isoformat(),
-        "elapsed_s": elapsed_s,
-        "sleep_wait_s": sleep_wait_s,  # 推理完之后还要等睡眠特征多久（0 = 已经跟推理并行算完）
-        "source_files": {"total": len(items), "ok": ok_files, "error": err_files},
-        "dogs": dogs_out,
-    }
+        _payload = {
+            "schema_version": "0x09-app-delivery-v1",
+            "date": date_str,
+            "site": site,
+            "model": model if algo_client.is_srv(model) else f"edge:{model}@board",
+            "gap_mode": gap_mode,
+            "slice_checkpoints": slice_checkpoints,
+            "generated_at": datetime.now(TZ_CN).isoformat(),
+            "elapsed_s": elapsed_s,
+            "sleep_wait_s": sleep_wait_s,
+            "source_files": {"total": len(items), "ok": ok_files, "error": err_files},
+            "dogs": dogs_out,
+        }
+        if not want_dogs and not (len(items) > 0 and ok_files == 0 and err_files > 0):
+            tmp = cache_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(_payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, cache_file)
+            _DAYS_LIST_CACHE.clear()
+            _RAW_SCAN_CACHE.clear()
+        return _payload
 
-    if not want_dogs and not (len(items) > 0 and ok_files == 0 and err_files > 0):
-        tmp = cache_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, cache_file)
-        _DAYS_LIST_CACHE.clear()
+    payload = await asyncio.to_thread(_merge_and_save_sync)
 
     return payload
 
@@ -1413,6 +1425,7 @@ def save_auto_daily_config(patch: dict[str, Any]) -> dict[str, Any]:
 
 async def run_auto_daily_all_models(
     target_date: str | None = None,
+    dates: list[str] | None = None,
     trigger: str = "manual",
 ) -> dict[str, Any]:
     from app.db.session import SessionLocal
@@ -1421,17 +1434,26 @@ async def run_auto_daily_all_models(
     if cur.get("running"):
         return cur
 
-    t_date = (target_date or "").strip() or yesterday_cn()
+    clean_dates = sorted({str(x).strip() for x in (dates or []) if str(x).strip()})
+    if clean_dates:
+        date_set = set(clean_dates)
+        t_label = f"{clean_dates[0]} ~ {clean_dates[-1]}（{len(clean_dates)}天）" if len(clean_dates) > 1 else clean_dates[0]
+        t_date = t_label
+    else:
+        t_date = (target_date or "").strip() or yesterday_cn()
+        date_set = {t_date}
+        t_label = t_date
+
     now_cn = _cn_now()
     today_str = now_cn.date().isoformat()
     save_auto_daily_config({
         "running": True,
         "trigger": trigger,
-        "target_date": t_date,
+        "target_date": t_label,
         "done_models": 0,
         "total_models": len(ALL_AUTO_DAILY_MODELS),
         "current_model": "",
-        "current_detail": f"正在扫描 {t_date} 可用数据...",
+        "current_detail": f"正在扫描 {t_label} 可用数据...",
         "started_at": round(time.time(), 1),
         "finished_at": 0.0,
         "last_status": "running",
@@ -1441,37 +1463,37 @@ async def run_auto_daily_all_models(
     errors: list[str] = []
     try:
         async with SessionLocal() as db:
-            all_days = await list_available_days(db, limit=45)
-        targets = [d for d in all_days if d["date"] == t_date]
-        targets.sort(key=lambda x: x["site"])
+            all_days = await list_available_days(db, limit=90)
+        targets = [d for d in all_days if d["date"] in date_set]
+        targets.sort(key=lambda x: (x["date"], x["site"]))
         if not targets:
             patch = {
                 "running": False,
                 "current_model": "",
-                "current_detail": f"{t_date} 暂无可用原始数据",
+                "current_detail": f"{t_label} 暂无可用原始数据",
                 "finished_at": round(time.time(), 1),
-                "last_target_date": t_date,
+                "last_target_date": t_label,
                 "last_run_at": _cn_now().strftime("%Y-%m-%d %H:%M:%S"),
                 "last_status": "empty",
-                "last_summary": f"{t_date} 暂无可用原始数据",
+                "last_summary": f"{t_label} 暂无可用原始数据",
                 "last_errors": [],
             }
             return save_auto_daily_config(patch)
 
-        total_sites = len(targets)
+        total_items = len(targets)
         for idx, m in enumerate(ALL_AUTO_DAILY_MODELS, 1):
             short_m = m.replace("srv:", "").split("@")[0]
             for s_idx, item in enumerate(targets, 1):
-                st_name = item["site"]
+                d_str, st_name = item["date"], item["site"]
                 save_auto_daily_config({
                     "current_model": m,
-                    "current_detail": f"模型 {idx}/{len(ALL_AUTO_DAILY_MODELS)} ({short_m}) · {t_date} {st_name} ({s_idx}/{total_sites})",
+                    "current_detail": f"模型 {idx}/{len(ALL_AUTO_DAILY_MODELS)} ({short_m}) · {d_str} {st_name} ({s_idx}/{total_items})",
                 })
                 try:
                     async with SessionLocal() as db:
                         await generate_delivery(
                             db=db,
-                            date_str=t_date,
+                            date_str=d_str,
                             site=st_name,
                             model=m,
                             gap_mode="bridge_short",
@@ -1480,11 +1502,11 @@ async def run_auto_daily_all_models(
                             force=False,
                         )
                 except Exception as exc:
-                    errors.append(f"{short_m} {t_date} {st_name}: {exc}")
+                    errors.append(f"{short_m} {d_str} {st_name}: {exc}")
             save_auto_daily_config({"done_models": idx})
 
         status_val = "done" if not errors else "partial"
-        summary = f"{t_date} 全部 {len(ALL_AUTO_DAILY_MODELS)} 个模型 × {total_sites} 场地完成" + (f"（失败 {len(errors)}）" if errors else "")
+        summary = f"{t_label} 全部 {len(ALL_AUTO_DAILY_MODELS)} 个模型 × {total_items} 项完成" + (f"（失败 {len(errors)}）" if errors else "")
         final_patch: dict[str, Any] = {
             "running": False,
             "current_model": "",
