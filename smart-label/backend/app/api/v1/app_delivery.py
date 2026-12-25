@@ -1435,16 +1435,34 @@ async def day_video_health(
                         mp = {}
                 cam_maps[sk] = mp if isinstance(mp, dict) else {}
 
+        def _resolve_mapped_cam(raw_cam_s: str, mp_d: dict) -> str:
+            rc_num = raw_cam_s[3:] if raw_cam_s.startswith("cam") else ""
+            if not rc_num.isdigit():
+                return raw_cam_s
+            rc_i = int(rc_num)
+            # 1) 显式正向映射（如 {"1": 2} 表示原始 cam1 → 真实 cam2）
+            mapped = mp_d.get(rc_num, mp_d.get(rc_i))
+            if mapped is not None:
+                return f"cam{mapped}"
+            # 2) 若校准只写了单边映射 {"1": 2} 未写反向 {"2": 1}，自动按互换推导
+            if str(rc_i) not in mp_d and rc_i not in mp_d:
+                for k, v in mp_d.items():
+                    try:
+                        ki, vi = int(k), int(v)
+                    except Exception:
+                        continue
+                    if vi == rc_i:
+                        return f"cam{ki}"
+            return raw_cam_s
+
         seen_fnames: set[str] = set()
         for m, fname, skey, vs, ve, raw_cam in parsed:
             seen_fnames.add(fname)
             v = str(m["verdict"] or "")
             if v in counts:
                 counts[v] += 1
-            rc_num = raw_cam[3:] if raw_cam.startswith("cam") else ""
             mp = cam_maps.get(skey) or {}
-            mapped = mp.get(rc_num, mp.get(int(rc_num)) if rc_num.isdigit() else None)
-            real_cam = f"cam{mapped}" if mapped is not None else raw_cam
+            real_cam = _resolve_mapped_cam(raw_cam, mp)
             coverage.append({
                 "site": st,
                 "real_cam": real_cam,
@@ -1494,10 +1512,8 @@ async def day_video_health(
                             mp = {}
                     cam_maps[sk] = mp if isinstance(mp, dict) else {}
             for skey, vs, raw_cam in extra_files:
-                rc_num = raw_cam[3:] if raw_cam.startswith("cam") else ""
                 mp = cam_maps.get(skey) or {}
-                mapped = mp.get(rc_num, mp.get(int(rc_num)) if rc_num.isdigit() else None)
-                real_cam = f"cam{mapped}" if mapped is not None else raw_cam
+                real_cam = _resolve_mapped_cam(raw_cam, mp)
                 coverage.append({
                     "site": st,
                     "real_cam": real_cam,
