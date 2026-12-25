@@ -4471,7 +4471,9 @@ export default function AppDelivery() {
 
       <Modal
         open={vidModal.open}
-        width={1180}
+        width={1260}
+        style={{ top: 10, paddingBottom: 0 }}
+        styles={{ content: { padding: "10px 14px 12px" }, header: { marginBottom: 6 }, body: { padding: 0 } }}
         destroyOnClose
         footer={null}
         onCancel={() => { pendingSeqRef.current = null; pendingCamRef.current = ""; setVidModal((o) => ({ ...o, open: false })); }}
@@ -4586,7 +4588,7 @@ export default function AppDelivery() {
                 );
               })()}
           <div style={{ flex: "1 1 740px", minWidth: 0 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 8 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 5, marginBottom: 6 }}>
               <Space size={8} wrap>
                 {cams.length > 1 ? (
                   <Space size={4}>
@@ -4612,10 +4614,30 @@ export default function AppDelivery() {
                   <Tag color="blue">{curCam.label || curCam.camera || "cam"}</Tag>
                 )}
                 <Text type="secondary" style={{ fontSize: 12 }}>
-                  文件：{curCam.filename}（事件在视频 {(segStart + (curCam.clip_base_s || 0)).toFixed(1)}s – {(segEnd + (curCam.clip_base_s || 0)).toFixed(1)}s）
+                  文件：{curCam.filename}（{(segStart + (curCam.clip_base_s || 0)).toFixed(1)}s – {(segEnd + (curCam.clip_base_s || 0)).toFixed(1)}s）
                 </Text>
               </Space>
-              <Space size={[6, 6]} wrap align="center" style={{ width: "100%" }}>
+              {vidModal.dog && vidModal.list.length > 1 && (
+                <Space size={4}>
+                  <Button
+                    size="small"
+                    icon={<StepBackwardOutlined />}
+                    disabled={vidModal.idx <= 0}
+                    onClick={() => void openVideoFor(vidModal.dog!, vidModal.list[vidModal.idx - 1], vidModal.list)}
+                  >
+                    上一条
+                  </Button>
+                  <Button
+                    size="small"
+                    icon={<StepForwardOutlined />}
+                    disabled={vidModal.idx < 0 || vidModal.idx >= vidModal.list.length - 1}
+                    onClick={() => void openVideoFor(vidModal.dog!, vidModal.list[vidModal.idx + 1], vidModal.list)}
+                  >
+                    下一条
+                  </Button>
+                </Space>
+              )}
+              <Space size={[5, 4]} wrap align="center" style={{ width: "100%" }}>
                 <Segmented
                   size="small"
                   value={playRate}
@@ -4627,10 +4649,10 @@ export default function AppDelivery() {
                   checked={loopSeg}
                   onChange={(e) => { setLoopSeg(e.target.checked); localStorage.setItem(LOOP_KEY, e.target.checked ? "1" : "0"); }}
                 >
-                  循环本段
+                  循环
                 </Checkbox>
                 <Button size="small" onClick={() => { if (videoRef.current) { videoRef.current.currentTime = activeSegStart; void videoRef.current.play(); } }}>
-                  重播本段
+                  重播
                 </Button>
                 <Button size="small" onClick={() => { if (videoRef.current) videoRef.current.currentTime = Math.max(0, videoRef.current.currentTime - 5); }}>
                   -5s
@@ -4652,7 +4674,7 @@ export default function AppDelivery() {
                     }}
                     options={[
                       { label: "仅看本段", value: "off" },
-                      { label: "🛌 三段联看(前20s+后25s)", value: "std" },
+                      { label: "🛌三段联看", value: "std" },
                       { label: "前后60s", value: "wide" },
                     ]}
                   />
@@ -4701,26 +4723,7 @@ export default function AppDelivery() {
                     )}
                   </Space>
                 </Tooltip>
-                {vidModal.dog && vidModal.list.length > 1 && (
-                  <Space size={4} style={{ marginLeft: "auto" }}>
-                    <Button
-                      size="small"
-                      icon={<StepBackwardOutlined />}
-                      disabled={vidModal.idx <= 0}
-                      onClick={() => void openVideoFor(vidModal.dog!, vidModal.list[vidModal.idx - 1], vidModal.list)}
-                    >
-                      上一条
-                    </Button>
-                    <Button
-                      size="small"
-                      icon={<StepForwardOutlined />}
-                      disabled={vidModal.idx < 0 || vidModal.idx >= vidModal.list.length - 1}
-                      onClick={() => void openVideoFor(vidModal.dog!, vidModal.list[vidModal.idx + 1], vidModal.list)}
-                    >
-                      下一条
-                    </Button>
-                  </Space>
-                )}
+
               </Space>
             </div>
             <div
@@ -4728,7 +4731,7 @@ export default function AppDelivery() {
               style={{
                 position: "relative",
                 width: "100%",
-                maxHeight: 460,
+                maxHeight: triCtx ? "calc(100vh - 345px)" : "calc(100vh - 295px)",
                 background: "#000",
                 borderRadius: 6,
                 overflow: "hidden",
@@ -4770,7 +4773,7 @@ export default function AppDelivery() {
                 loop={loopSeg && enhActive}
                 style={{
                   width: "100%",
-                  maxHeight: 460,
+                  maxHeight: triCtx ? "calc(100vh - 345px)" : "calc(100vh - 295px)",
                   display: "block",
                   background: "#000",
                   transformOrigin: "center center",
@@ -4816,8 +4819,8 @@ export default function AppDelivery() {
             {triCtx && (
               <div
                 style={{
-                  marginTop: 8,
-                  padding: "6px 8px",
+                  marginTop: 5,
+                  padding: "4px 6px",
                   borderRadius: 6,
                   background: "rgba(255,255,255,0.03)",
                   border: "1px solid rgba(255,133,192,0.28)",

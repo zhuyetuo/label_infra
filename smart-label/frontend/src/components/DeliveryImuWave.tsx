@@ -118,7 +118,7 @@ export default function DeliveryImuWave(p: DeliveryImuWaveProps) {
     const shade = p.color ?? "#1677ff";
     const opts: uPlot.Options = {
       width: el.clientWidth || 760,
-      height: 150,
+      height: 134,
       legend: { show: false },
       cursor: { drag: { x: false, y: false } },
       scales: { x: { time: false } },
@@ -176,7 +176,7 @@ export default function DeliveryImuWave(p: DeliveryImuWaveProps) {
     };
     const plot = new uPlot(opts, [xs, ...chans.map((c) => data[c.key])] as uPlot.AlignedData, el);
     plotRef.current = plot;
-    const ro = new ResizeObserver(() => plot.setSize({ width: el.clientWidth, height: 150 }));
+    const ro = new ResizeObserver(() => plot.setSize({ width: el.clientWidth, height: 134 }));
     ro.observe(el);
     return () => {
       ro.disconnect();
@@ -235,7 +235,7 @@ export default function DeliveryImuWave(p: DeliveryImuWaveProps) {
   };
 
   return (
-    <div style={{ marginTop: 8 }}>
+    <div style={{ marginTop: 5 }}>
       <Space size={12} style={{ marginBottom: 2 }}>
         <span style={{ fontSize: 12 }}>
           <ImuTag imu={p.imu} />
@@ -255,7 +255,7 @@ export default function DeliveryImuWave(p: DeliveryImuWaveProps) {
       {err ? (
         <Typography.Text type="warning" style={{ fontSize: 12 }}>波形加载失败：{err}</Typography.Text>
       ) : !data ? (
-        <div style={{ height: 150, display: "flex", alignItems: "center", justifyContent: "center" }}><Spin size="small" /></div>
+        <div style={{ height: 134, display: "flex", alignItems: "center", justifyContent: "center" }}><Spin size="small" /></div>
       ) : !data.t.length ? (
         <Typography.Text type="secondary" style={{ fontSize: 12 }}>这段时间这只项圈没有 IMU 数据（可能断连）</Typography.Text>
       ) : (
