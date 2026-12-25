@@ -156,11 +156,9 @@ export default function BlindGold() {
     if (isDrag) {
       scrubbingRef.current = true;
       const now = performance.now();
-      if (videoRef.current && now - lastVideoSeekRef.current >= 85) {
+      if (videoRef.current && now - lastVideoSeekRef.current >= 100) {
         lastVideoSeekRef.current = now;
-        const v = videoRef.current as HTMLVideoElement & { fastSeek?: (time: number) => void };
-        if (v.fastSeek) v.fastSeek(clamped);
-        else v.currentTime = clamped;
+        videoRef.current.currentTime = clamped;
       }
     } else {
       scrubbingRef.current = false;
@@ -389,7 +387,14 @@ export default function BlindGold() {
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    const releaseScrub = () => { scrubbingRef.current = false; };
+    window.addEventListener("pointerup", releaseScrub);
+    window.addEventListener("blur", releaseScrub);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("pointerup", releaseScrub);
+      window.removeEventListener("blur", releaseScrub);
+    };
   }, [openSlot]);
 
   useEffect(() => {
