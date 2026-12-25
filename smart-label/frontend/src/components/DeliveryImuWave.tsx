@@ -118,9 +118,12 @@ export default function DeliveryImuWave(p: DeliveryImuWaveProps) {
     const evS = 0;
     const evE = p.evDurS;
     const shade = p.color ?? "#1677ff";
+    const hasZones = !!(p.zones && p.zones.length > 0);
+    const plotH = hasZones ? 148 : 134;
     const opts: uPlot.Options = {
       width: el.clientWidth || 760,
-      height: 134,
+      height: plotH,
+      padding: hasZones ? [24, 8, 0, 0] : [8, 8, 0, 0],
       legend: { show: false },
       cursor: { drag: { x: false, y: false } },
       scales: { x: { time: false } },
@@ -176,7 +179,7 @@ export default function DeliveryImuWave(p: DeliveryImuWaveProps) {
                     ctx.font = "bold 11px system-ui, -apple-system, sans-serif";
                     ctx.fillStyle = z.textColor || "rgba(255,255,255,0.82)";
                     ctx.textAlign = "center";
-                    ctx.fillText(z.label, cx, u.bbox.top + 14);
+                    ctx.fillText(z.label, cx, Math.max(12, u.bbox.top - 7));
                   }
                 }
               }
@@ -190,14 +193,14 @@ export default function DeliveryImuWave(p: DeliveryImuWaveProps) {
                 ctx.fillRect(curX1, u.bbox.top, bRight - curX1, u.bbox.height);
               }
 
-              // 醒目高亮当前段 [0, evDurS]：金色聚光底色 + 左右实线边界 + 上下金色横梁 + 顶部实心「★ 当前段」铭牌
+              // 醒目高亮当前段 [0, evDurS]：金色聚光底色 + 左右实线边界 + 上下金色横梁
               const curW = Math.max(3, curX1 - curX0);
-              ctx.fillStyle = "rgba(250, 219, 20, 0.13)";
+              ctx.fillStyle = "rgba(250, 219, 20, 0.12)";
               ctx.fillRect(curX0, u.bbox.top, curW, u.bbox.height);
 
               ctx.fillStyle = "#fadb14";
-              ctx.fillRect(curX0, u.bbox.top, curW, 3);
-              ctx.fillRect(curX0, u.bbox.top + u.bbox.height - 3, curW, 3);
+              ctx.fillRect(curX0, u.bbox.top, curW, 2.5);
+              ctx.fillRect(curX0, u.bbox.top + u.bbox.height - 2.5, curW, 2.5);
 
               ctx.strokeStyle = "#fadb14";
               ctx.lineWidth = 2;
@@ -209,9 +212,9 @@ export default function DeliveryImuWave(p: DeliveryImuWaveProps) {
               ctx.lineTo(Math.max(curX0 + 2, curX1 - 0.5), u.bbox.top + u.bbox.height);
               ctx.stroke();
 
-              // 顶部实心胶囊标签（即使当前段只有 2~3s 窄条也始终完整显示，并带小三角指向当前段中心）
+              // 顶部实心胶囊标签放在波形区上方专属留白带（完全不与红/绿/蓝波形线条重叠！）
               const badgeH = 17;
-              const badgeY = u.bbox.top + 3;
+              const badgeY = Math.max(1, u.bbox.top - badgeH - 5);
               ctx.fillStyle = "#fadb14";
               ctx.beginPath();
               ctx.roundRect(badgeLeft, badgeY, badgeW, badgeH, 4);
@@ -220,7 +223,7 @@ export default function DeliveryImuWave(p: DeliveryImuWaveProps) {
               ctx.beginPath();
               ctx.moveTo(arrowX - 4, badgeY + badgeH);
               ctx.lineTo(arrowX + 4, badgeY + badgeH);
-              ctx.lineTo(arrowX, badgeY + badgeH + 4);
+              ctx.lineTo(arrowX, u.bbox.top);
               ctx.closePath();
               ctx.fill();
 
@@ -241,7 +244,7 @@ export default function DeliveryImuWave(p: DeliveryImuWaveProps) {
     };
     const plot = new uPlot(opts, [xs, ...chans.map((c) => data[c.key])] as uPlot.AlignedData, el);
     plotRef.current = plot;
-    const ro = new ResizeObserver(() => plot.setSize({ width: el.clientWidth, height: 134 }));
+    const ro = new ResizeObserver(() => plot.setSize({ width: el.clientWidth, height: plotH }));
     ro.observe(el);
     return () => {
       ro.disconnect();
