@@ -7,7 +7,7 @@ import { CalendarOutlined, CheckCircleFilled, CheckCircleOutlined, CloseCircleFi
 import request, { errMsg } from "@/utils/request";
 import { useAuthStore } from "@/stores/authStore";
 import DeliveryImuWave, { ImuTag, loadImuWindow } from "@/components/DeliveryImuWave";
-import ItchAnalyticsPanel from "@/components/ItchAnalyticsPanel";
+import ItchAnalyticsPanel, { type ItchMetricKey } from "@/components/ItchAnalyticsPanel";
 
 interface LocateCam {
   video_url: string; filename: string; camera: string; label?: string; imu: string;
@@ -756,6 +756,10 @@ export default function AppDelivery() {
   const [busy, setBusy] = useState(false);
   const [data, setData] = useState<DeliveryPayload | null>(null);
   const [clsFilter, setClsFilter] = useState<number>(() => {
+    const urlCls = searchParams.get("cls");
+    if (urlCls !== null && urlCls !== "" && Number.isFinite(Number(urlCls))) {
+      return Number(urlCls);
+    }
     try {
       const saved = localStorage.getItem("ad_cls_filter");
       return saved !== null ? Number(saved) : -1;
@@ -777,6 +781,9 @@ export default function AppDelivery() {
     if (gapMode !== "bridge_short") u.searchParams.set("gap", gapMode);
     else u.searchParams.delete("gap");
     u.searchParams.set("seq", String(seq));
+    if (triCtxMode !== "off") u.searchParams.set("ctx", triCtxMode);
+    else u.searchParams.delete("ctx");
+    if (vidModal.activeCam) u.searchParams.set("cam", vidModal.activeCam);
     const urlStr = u.toString();
     if (navigator.clipboard && window.isSecureContext) {
       void navigator.clipboard.writeText(urlStr).then(
@@ -803,20 +810,42 @@ export default function AppDelivery() {
   // 按时段筛选（小时，[起, 止)），默认整天；跟片段有重叠就显示
   const [hourRange, setHourRange] = useState<Record<string, [number, number]>>({});
   // 每只狗看融合还是只看某个项圈（"" = 融合）
-  const [imuViewMap, setImuViewMap] = useState<Record<string, string>>({});
+  const [imuViewMap, setImuViewMap] = useState<Record<string, string>>(() => {
+    const d = searchParams.get("dog");
+    const im = searchParams.get("imu");
+    return d && im ? { [d]: im } : {};
+  });
   // 表格分页受控 & 时间轴点击定位高亮（不直接弹播放）
   const [tablePageMap, setTablePageMap] = useState<Record<string, number>>({});
   const [tablePageSize, setTablePageSize] = useState<number>(50);
-  const [calExpanded, setCalExpanded] = useState<boolean>(true);
+  const [calExpanded, setCalExpanded] = useState<boolean>(() => searchParams.get("cal") !== "0");
   const [highlightKeyMap, setHighlightKeyMap] = useState<Record<string, string>>({});
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
 
-  // 热力日历视图模式：按月 | 全部
+  // 热力日历视图模式：按月 | 全部 | 准确率 | 瘙痒分析
   const [calMode, setCalMode] = useState<"month" | "all" | "accuracy" | "itch">(() => {
     const v = searchParams.get("view");
     return v === "all" || v === "accuracy" || v === "itch" ? v : "month";
   });
-  const [activeMonth, setActiveMonth] = useState<string>("");
+  const calModeRef = useRef(calMode);
+  calModeRef.current = calMode;
+  const [activeMonth, setActiveMonth] = useState<string>(() => searchParams.get("month") || (searchParams.get("date")?.slice(0, 7) ?? ""));
+  const [itchMetric, setItchMetric] = useState<ItchMetricKey>(() => {
+    const m = searchParams.get("metric");
+    return m === "scratch_count" || m === "scratch_duration_s" || m === "max_scratch_duration_s" || m === "sleep_interrupt_count"
+      ? m
+      : "rate_per_hour";
+  });
+  const [itchBarScope, setItchBarScope] = useState<"day" | "all">(() =>
+    searchParams.get("scope") === "all" ? "all" : "day",
+  );
+  const [itchLines, setItchLines] = useState<{ self: boolean; pop: boolean; ema3: boolean }>(() => {
+    const raw = searchParams.get("lines");
+    if (!raw) return { self: true, pop: true, ema3: true };
+    if (raw === "none") return { self: false, pop: false, ema3: false };
+    const set = new Set(raw.split(","));
+    return { self: set.has("self"), pop: set.has("pop"), ema3: set.has("ema3") };
+  });
 
   // 批量推理 & 批量导出状态
   const [batchStart, setBatchStart] = useState<string>("");
@@ -847,7 +876,11 @@ export default function AppDelivery() {
   const [autoDailySaving, setAutoDailySaving] = useState<boolean>(false);
   const prevAutoDailyRunningRef = useRef<boolean>(false);
   const loadDaysReqRef = useRef<number>(0);
-  const [toolsDrawerOpen, setToolsDrawerOpen] = useState<boolean>(false);
+  const [revFilter, setRevFilter] = useState<"all" | "pending" | "scratch" | "not_scratch" | "unsure">(() => {
+    const r = searchParams.get("rev");
+    return r === "pending" || r === "scratch" || r === "not_scratch" || r === "unsure" ? r : "all";
+  });
+  const [toolsDrawerOpen, setToolsDrawerOpen] = useState<boolean>(() => searchParams.get("drawer") === "tools");
   const [pendingByModel, setPendingByModel] = useState<Record<string, { model: string; label: string; pending: number; total: number }[]>>({});
 
   const userRole = useAuthStore((s) => s.userInfo?.role);
@@ -1069,8 +1102,11 @@ export default function AppDelivery() {
   }>({ open: false, loading: false, dog: null, ev: null, list: [], idx: -1, activeCam: "", info: null, err: null });
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const videoWrapRef = useRef<HTMLDivElement | null>(null);
-  const [triCtxMode, setTriCtxMode] = useState<"off" | "std" | "wide">("off");
-  const triCtxModeRef = useRef<"off" | "std" | "wide">("off");
+  const initCtxParam = searchParams.get("ctx");
+  const initTriMode: "off" | "std" | "wide" = initCtxParam === "std" || initCtxParam === "wide" ? initCtxParam : "off";
+  const [triCtxMode, setTriCtxMode] = useState<"off" | "std" | "wide">(initTriMode);
+  const triCtxModeRef = useRef<"off" | "std" | "wide">(initTriMode);
+  const pendingCamRef = useRef<string>(searchParams.get("cam") || "");
   const updateTriCtxMode = (m: "off" | "std" | "wide") => {
     triCtxModeRef.current = m;
     setTriCtxMode(m);
@@ -1527,7 +1563,9 @@ export default function AppDelivery() {
         const dogKey = `${siteKey}:${dog.dog_name || ""}`;
         const savedDog = localStorage.getItem(`app_delivery_cam_dog:${dogKey}`) || "";
         const savedSite = localStorage.getItem(`app_delivery_cam_site:${siteKey}`) || "";
-        const candidates = [sameDogOpen ? old.activeCam : "", savedDog, savedSite];
+        const urlCam = pendingCamRef.current;
+        pendingCamRef.current = "";
+        const candidates = [urlCam, sameDogOpen ? old.activeCam : "", savedDog, savedSite];
         const matched = candidates.find((c) => c && info.cameras?.some((x) => x.camera === c));
         const keepCam = matched || info.camera;
         return { ...old, loading: false, activeCam: keepCam, info, err: null };
@@ -1537,22 +1575,69 @@ export default function AppDelivery() {
     }
   };
 
+  const curActiveImu = activeDog ? (imuViewMap[activeDog] || "") : "";
   useEffect(() => {
     const next = new URLSearchParams();
     if (calMode !== "month") next.set("view", calMode);
+    if (calMode === "itch") {
+      if (itchMetric !== "rate_per_hour") next.set("metric", itchMetric);
+      if (itchBarScope !== "day") next.set("scope", itchBarScope);
+      if (!(itchLines.self && itchLines.pop && itchLines.ema3)) {
+        const on = [itchLines.self ? "self" : "", itchLines.pop ? "pop" : "", itchLines.ema3 ? "ema3" : ""].filter(Boolean);
+        next.set("lines", on.length > 0 ? on.join(",") : "none");
+      }
+    } else {
+      if (calMode === "month") {
+        if (activeMonth) next.set("month", activeMonth);
+        if (!calExpanded) next.set("cal", "0");
+      }
+      if (calMode !== "accuracy") {
+        if (clsFilter !== -1) next.set("cls", String(clsFilter));
+        if (revFilter !== "all") next.set("rev", revFilter);
+        if (curActiveImu) next.set("imu", curActiveImu);
+      }
+    }
     if (selectedDate) next.set("date", selectedDate);
     if (siteFilter && siteFilter !== "__all") next.set("site", siteFilter);
     if (activeDog) next.set("dog", activeDog);
     if (edgeModel) next.set("model", edgeModel);
     if (gapMode !== "bridge_short") next.set("gap", gapMode);
+    if (toolsDrawerOpen) next.set("drawer", "tools");
     const openSeq = vidModal.open && vidModal.ev ? vidModal.ev.seq : pendingSeqRef.current;
-    if (openSeq != null && Number.isFinite(openSeq)) next.set("seq", String(openSeq));
+    if (openSeq != null && Number.isFinite(openSeq)) {
+      next.set("seq", String(openSeq));
+      if (triCtxMode !== "off") next.set("ctx", triCtxMode);
+      const curCamVal = vidModal.open ? vidModal.activeCam : pendingCamRef.current;
+      if (curCamVal) next.set("cam", curCamVal);
+    }
     if (next.toString() !== searchParams.toString()) {
       setSearchParams(next, { replace: true });
     }
-  }, [calMode, selectedDate, siteFilter, activeDog, edgeModel, gapMode, vidModal.open, vidModal.ev, searchParams, setSearchParams]);
+  }, [
+    calMode,
+    itchMetric,
+    itchBarScope,
+    itchLines,
+    activeMonth,
+    calExpanded,
+    clsFilter,
+    revFilter,
+    curActiveImu,
+    selectedDate,
+    siteFilter,
+    activeDog,
+    edgeModel,
+    gapMode,
+    toolsDrawerOpen,
+    vidModal.open,
+    vidModal.ev,
+    vidModal.activeCam,
+    triCtxMode,
+    searchParams,
+    setSearchParams,
+  ]);
 
-  // URL 带 ?seq=xxx 时，数据加载完自动弹出对应片段视频（必须等当前日期与狗狗数据就绪，避免被旧数据提前清空）
+  // URL 带 ?seq=xxx 时，数据加载完自动弹出对应片段视频（含三段联看 ctx 模式与视角恢复）
   const urlSeqParam = searchParams.get("seq");
   useEffect(() => {
     if (urlSeqParam && Number.isFinite(Number(urlSeqParam)) && !(vidModal.open && vidModal.ev?.seq === Number(urlSeqParam))) {
@@ -1571,7 +1656,7 @@ export default function AppDelivery() {
     pendingSeqRef.current = null;
     if (ev) {
       const sameCls = dog.events.filter((e) => e.class_id === ev.class_id);
-      void openVideoFor(dog, ev, sameCls.length > 0 ? sameCls : dog.events);
+      void openVideoFor(dog, ev, sameCls.length > 0 ? sameCls : dog.events, true, triCtxModeRef.current);
     } else {
       message.info(`当前模型中未找到片段 #${targetSeq}`);
     }
@@ -1639,7 +1724,10 @@ export default function AppDelivery() {
       };
       setData(merged);
       const firstKey = mergedDogs[0] ? `${mergedDogs[0].site || merged.site}::${mergedDogs[0].dog_name}` : "";
-      setActiveDog((prev) => (mergedDogs.some((d) => `${d.site || merged.site}::${d.dog_name}` === prev) ? prev : firstKey));
+      setActiveDog((prev) => {
+        if (calModeRef.current === "itch" && prev) return prev;
+        return mergedDogs.some((d) => `${d.site || merged.site}::${d.dog_name}` === prev) ? prev : firstKey;
+      });
       if (!silent) {
         message.success(
           merged.elapsed_s <= 0.15
@@ -1678,17 +1766,22 @@ export default function AppDelivery() {
       }
       if (list.length > 0 && autoPreview) {
         const merged = buildMergedDays(list, siteFilter);
-        const pref =
-          (selectedDate ? merged.find((x) => x.date === selectedDate) : undefined) ??
-          merged.find((x) => x.cached_dogs > 0) ??
-          merged.find((x) => x.date === "2026-12-07") ??
-          merged[0];
-        if (pref) {
-          setSelectedDate(pref.date);
-          setSelectedDogs(pref.dogs.map((d) => d.key));
-          if (pref.cached_dogs > 0) {
-            const cachedKeys = pref.dogs.filter((d) => d.cached).map((d) => d.key);
-            void runGenerateFor(pref, cachedKeys, false, true);
+        // 在瘙痒分析视图下，如果 URL 本身未锁定某天（且没有待打开的视频 seq），保持未锁定状态，不强塞默认日期
+        if (calModeRef.current === "itch" && !selectedDate && pendingSeqRef.current == null) {
+          // keep selectedDate === ""
+        } else {
+          const pref =
+            (selectedDate ? merged.find((x) => x.date === selectedDate) : undefined) ??
+            merged.find((x) => x.cached_dogs > 0) ??
+            merged.find((x) => x.date === "2026-12-07") ??
+            merged[0];
+          if (pref) {
+            setSelectedDate(pref.date);
+            setSelectedDogs(pref.dogs.map((d) => d.key));
+            if (pref.cached_dogs > 0) {
+              const cachedKeys = pref.dogs.filter((d) => d.cached).map((d) => d.key);
+              void runGenerateFor(pref, cachedKeys, false, true);
+            }
           }
         }
       }
@@ -1724,7 +1817,6 @@ export default function AppDelivery() {
   // 人工复核确认状态（当日详情 + 日历总览进度 + 弹窗右侧编辑草稿）
   const [dateReviews, setDateReviews] = useState<DateReviewsPayload>({ date: "", updated_at: "", items: {}, dogs_done: {} });
   const [reviewsSummary, setReviewsSummary] = useState<ReviewsSummaryPayload>({ by_date: {} });
-  const [revFilter, setRevFilter] = useState<"all" | "pending" | "scratch" | "not_scratch" | "unsure">("all");
   const [revVerdict, setRevVerdict] = useState<"" | "scratch" | "not_scratch" | "unsure">("");
   const [revTags, setRevTags] = useState<string[]>([]);
   const [revNote, setRevNote] = useState<string>("");
@@ -2434,7 +2526,15 @@ export default function AppDelivery() {
           <Segmented
             size="small"
             value={calMode}
-            onChange={(v) => setCalMode(v as "month" | "all" | "accuracy" | "itch")}
+            onChange={(v) => {
+              const nv = v as "month" | "all" | "accuracy" | "itch";
+              calModeRef.current = nv;
+              setCalMode(nv);
+              if (nv !== "itch" && !selectedDate && visibleDays.length > 0) {
+                const fallback = visibleDays.find((x) => x.cached_dogs > 0) ?? visibleDays[visibleDays.length - 1];
+                if (fallback) pickDay(fallback);
+              }
+            }}
             options={[
               { label: "日历复核", value: "month" },
               { label: `全部 (${visibleDays.length}天)`, value: "all" },
@@ -2933,8 +3033,14 @@ export default function AppDelivery() {
                 siteFilter={siteFilter}
                 selectedDogKey={activeDog}
                 selectedDateKey={selectedDate}
+                metricProp={itchMetric}
+                barScopeProp={itchBarScope}
+                linesProp={itchLines}
                 onSelectDog={(dk) => setActiveDog(dk)}
                 onSelectDate={(dt) => setSelectedDate(dt)}
+                onChangeMetric={(m) => setItchMetric(m)}
+                onChangeBarScope={(sc) => setItchBarScope(sc)}
+                onChangeLines={(ln) => setItchLines(ln)}
                 onPreviewClip={(dt, dogKey, opts) => {
                   void openClipFromItch(dt, dogKey, opts);
                 }}
@@ -4368,7 +4474,7 @@ export default function AppDelivery() {
         width={1180}
         destroyOnClose
         footer={null}
-        onCancel={() => setVidModal((o) => ({ ...o, open: false }))}
+        onCancel={() => { pendingSeqRef.current = null; pendingCamRef.current = ""; setVidModal((o) => ({ ...o, open: false })); }}
         title={
           vidModal.dog && vidModal.ev ? (
             <Space size={8} wrap>

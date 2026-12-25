@@ -95,7 +95,8 @@ export interface ItchAnalyticsResp {
   daily_rows: ItchDailyRow[];
 }
 
-type MetricKey = "rate_per_hour" | "scratch_count" | "scratch_duration_s" | "max_scratch_duration_s" | "sleep_interrupt_count";
+export type ItchMetricKey = "rate_per_hour" | "scratch_count" | "scratch_duration_s" | "max_scratch_duration_s" | "sleep_interrupt_count";
+type MetricKey = ItchMetricKey;
 
 const SITE_SHORT: Record<string, string> = {
   bolangwang: "博朗旺",
@@ -197,8 +198,14 @@ export default function ItchAnalyticsPanel({
   siteFilter,
   selectedDogKey,
   selectedDateKey,
+  metricProp,
+  barScopeProp,
+  linesProp,
   onSelectDog,
   onSelectDate,
+  onChangeMetric,
+  onChangeBarScope,
+  onChangeLines,
   onPreviewClip,
   onJumpDayDog,
 }: {
@@ -206,8 +213,14 @@ export default function ItchAnalyticsPanel({
   siteFilter: string;
   selectedDogKey?: string;
   selectedDateKey?: string;
+  metricProp?: ItchMetricKey;
+  barScopeProp?: "day" | "all";
+  linesProp?: { self: boolean; pop: boolean; ema3: boolean };
   onSelectDog?: (dogKey: string) => void;
   onSelectDate?: (date: string) => void;
+  onChangeMetric?: (m: ItchMetricKey) => void;
+  onChangeBarScope?: (s: "day" | "all") => void;
+  onChangeLines?: (l: { self: boolean; pop: boolean; ema3: boolean }) => void;
   onPreviewClip?: (date: string, dogKey: string, opts?: { seq?: number; filterSeqs?: number[]; triStage?: boolean }) => void;
   onJumpDayDog?: (date: string, dogKey: string) => void;
 }) {
@@ -215,12 +228,50 @@ export default function ItchAnalyticsPanel({
   const [data, setData] = useState<ItchAnalyticsResp | null>(null);
   const [selectedDog, setSelectedDog] = useState<string>(() => selectedDogKey || "");
   const [pinnedDate, setPinnedDate] = useState<string>(() => selectedDateKey || "");
-  const [barScope, setBarScope] = useState<"day" | "all">("day");
-  const [metric, setMetric] = useState<MetricKey>("rate_per_hour");
+  const [barScope, setBarScopeState] = useState<"day" | "all">(() => barScopeProp || "day");
+  const [metric, setMetricState] = useState<MetricKey>(() => metricProp || "rate_per_hour");
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-  const [showSelfBase, setShowSelfBase] = useState(true);
-  const [showPopBase, setShowPopBase] = useState(true);
-  const [showEma3, setShowEma3] = useState(true);
+  const [showSelfBase, setShowSelfBaseState] = useState<boolean>(() => linesProp?.self ?? true);
+  const [showPopBase, setShowPopBaseState] = useState<boolean>(() => linesProp?.pop ?? true);
+  const [showEma3, setShowEma3State] = useState<boolean>(() => linesProp?.ema3 ?? true);
+
+  const setMetric = (m: MetricKey) => {
+    setMetricState(m);
+    onChangeMetric?.(m);
+  };
+  const setBarScope = (s: "day" | "all") => {
+    setBarScopeState(s);
+    onChangeBarScope?.(s);
+  };
+  const setShowSelfBase = (v: boolean) => {
+    setShowSelfBaseState(v);
+    onChangeLines?.({ self: v, pop: showPopBase, ema3: showEma3 });
+  };
+  const setShowPopBase = (v: boolean) => {
+    setShowPopBaseState(v);
+    onChangeLines?.({ self: showSelfBase, pop: v, ema3: showEma3 });
+  };
+  const setShowEma3 = (v: boolean) => {
+    setShowEma3State(v);
+    onChangeLines?.({ self: showSelfBase, pop: showPopBase, ema3: v });
+  };
+
+  useEffect(() => {
+    if (selectedDogKey !== undefined && selectedDogKey !== selectedDog) {
+      setSelectedDog(selectedDogKey);
+    }
+  }, [selectedDogKey]);
+  useEffect(() => {
+    if (selectedDateKey !== undefined && selectedDateKey !== pinnedDate) {
+      setPinnedDate(selectedDateKey);
+    }
+  }, [selectedDateKey]);
+  useEffect(() => {
+    if (metricProp && metricProp !== metric) setMetricState(metricProp);
+  }, [metricProp]);
+  useEffect(() => {
+    if (barScopeProp && barScopeProp !== barScope) setBarScopeState(barScopeProp);
+  }, [barScopeProp]);
 
   const chartBoxRef = useRef<HTMLDivElement | null>(null);
   const [chartSize, setChartSize] = useState<{ w: number; h: number }>({ w: 860, h: 280 });
@@ -451,15 +502,18 @@ export default function ItchAnalyticsPanel({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 8, height: "100%", minHeight: 0, flex: 1 }}>
-      {/* 顶部一行：Whistle 百万犬 4 档 ↔ C0/C1/C2 换算总览 */}
+      {/* 顶部一行（单行自适应不换行）：Whistle 百万犬 4 档 ↔ C0/C1/C2 换算总览 */}
       <div
         style={{
           flex: "none",
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          gap: 8,
-          flexWrap: "wrap",
+          gap: 6,
+          flexWrap: "nowrap",
+          whiteSpace: "nowrap",
+          overflowX: "auto",
+          scrollbarWidth: "none",
           padding: "4px 10px",
           borderRadius: 6,
           background: "rgba(255,255,255,0.025)",
@@ -467,19 +521,19 @@ export default function ItchAnalyticsPanel({
           fontSize: 11.5,
         }}
       >
-        <Space size={6} wrap align="center">
-          <Text strong style={{ fontSize: 12, color: "#e6f4ff" }}>📏 Whistle 原生每日时长 ↔ C0/C1/C2：</Text>
-          <Tag color="cyan" style={{ margin: 0, fontWeight: 600 }}>
-            纯爪抓挠（不含舔舐/啃咬/磨蹭）
+        <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "nowrap", minWidth: 0 }}>
+          <Text strong style={{ fontSize: 11.5, color: "#e6f4ff", flexShrink: 0 }}>📏 Whistle原生↔C档：</Text>
+          <Tag color="cyan" style={{ margin: 0, fontWeight: 600, fontSize: 11 }}>
+            纯爪抓挠(不含舔啃蹭)
           </Tag>
-          <Tag color="success" style={{ margin: 0 }}>
-            C0 正常：原生 ①&lt;52s + ②53~113s/天（≤0.65/h · ≤16次）
+          <Tag color="success" style={{ margin: 0, fontSize: 11 }}>
+            C0 ≤113s/天 (①&lt;52·②53~113s｜≤0.65/h·≤16次)
           </Tag>
-          <Tag color="warning" style={{ margin: 0 }}>
-            C1 轻度：原生 ③114~315s/天（0.65~1.8/h · 16~43次）
+          <Tag color="warning" style={{ margin: 0, fontSize: 11 }}>
+            C1 114~315s/天 (③｜0.65~1.8/h·16~43次)
           </Tag>
-          <Tag color="error" style={{ margin: 0 }}>
-            C2 异常：原生 ④&gt;315s/天（&gt;1.8/h · &gt;43次）
+          <Tag color="error" style={{ margin: 0, fontSize: 11 }}>
+            C2 &gt;315s/天 (④｜&gt;1.8/h·&gt;43次)
           </Tag>
           <Popover
             trigger={["hover", "click"]}
@@ -510,21 +564,21 @@ export default function ItchAnalyticsPanel({
               </div>
             }
           >
-            <Tag color="processing" style={{ margin: 0, cursor: "pointer" }}>
-              口径与换算验算 ⓘ
+            <Tag color="processing" style={{ margin: 0, cursor: "pointer", fontSize: 11 }}>
+              验算 ⓘ
             </Tag>
           </Popover>
-        </Space>
-        <Space size={6} wrap>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "nowrap", flexShrink: 0 }}>
           <Tooltip title={`本群实测 ${gb.valid_dog_days} 有效狗天：中位 ${gb.cohort_median_rate_per_hour} 次/h · 均值 ${gb.cohort_mean_rate_per_hour} 次/h · P75 ${gb.cohort_p75_rate_per_hour} 次/h`}>
-            <Tag style={{ margin: 0, cursor: "help" }}>
-              本群中位 {gb.cohort_median_rate_per_hour}/h（{gb.valid_dog_days}狗天）
+            <Tag style={{ margin: 0, cursor: "help", fontSize: 11 }}>
+              群中位 {gb.cohort_median_rate_per_hour}/h
             </Tag>
           </Tooltip>
-          {levelCounts.c2 > 0 && <Tag color="error" style={{ margin: 0, fontWeight: 600 }}>C2 异常 {levelCounts.c2} 只</Tag>}
-          {levelCounts.c1 > 0 && <Tag color="warning" style={{ margin: 0, fontWeight: 600 }}>C1 轻度 {levelCounts.c1} 只</Tag>}
-          <Tag color="success" style={{ margin: 0 }}>C0 正常 {levelCounts.c0} 只</Tag>
-        </Space>
+          {levelCounts.c2 > 0 && <Tag color="error" style={{ margin: 0, fontWeight: 600, fontSize: 11 }}>C2 {levelCounts.c2}只</Tag>}
+          {levelCounts.c1 > 0 && <Tag color="warning" style={{ margin: 0, fontWeight: 600, fontSize: 11 }}>C1 {levelCounts.c1}只</Tag>}
+          <Tag color="success" style={{ margin: 0, fontSize: 11 }}>C0 {levelCounts.c0}只</Tag>
+        </div>
       </div>
 
       {/* 主体左右双栏 */}
@@ -597,7 +651,7 @@ export default function ItchAnalyticsPanel({
                   background: "rgba(255,255,255,0.02)",
                 }}
               >
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5, marginBottom: 4, gap: 6, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5, marginBottom: 4, gap: 6, flexWrap: "nowrap", whiteSpace: "nowrap", overflow: "hidden" }}>
                   <span>
                     <b>尺子① Whistle 原生总时长定位</b>
                     {focusRow && (
@@ -713,20 +767,35 @@ export default function ItchAnalyticsPanel({
                   minHeight: 0,
                 }}
               >
-                <div style={{ flex: "none", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 4 }}>
-                  <Space size={8} wrap align="center">
-                    <Text strong style={{ fontSize: 14 }}>{activeBaseline.dog_name}</Text>
-                    <span style={{ fontSize: 11.5, color: th.lineColor, fontWeight: 600 }}>● 当日{th.label}</span>
-                    {pinnedRow ? (
+                <div
+                  style={{
+                    flex: "none",
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 6,
+                    flexWrap: "nowrap",
+                    whiteSpace: "nowrap",
+                    marginBottom: 4,
+                    minWidth: 0,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "nowrap", minWidth: 0, overflow: "hidden" }}>
+                    <Text strong style={{ fontSize: 13.5, flexShrink: 0 }}>{activeBaseline.dog_name}</Text>
+                    <span style={{ fontSize: 11.5, color: th.lineColor, fontWeight: 600, flexShrink: 0 }}>● {th.label}</span>
+                    {pinnedRow && (
                       <Tag
                         color="magenta"
                         closable
-                        onClose={() => setPinnedDate("")}
-                        style={{ margin: 0, fontWeight: 600 }}
+                        onClose={() => {
+                          setPinnedDate("");
+                          onSelectDate?.("");
+                        }}
+                        style={{ margin: 0, fontWeight: 600, fontSize: 11, paddingInline: 5, flexShrink: 0 }}
                       >
-                        📌 已锁定 {pinnedRow.date.slice(5)}
+                        📌{pinnedRow.date.slice(5)}
                         <a
-                          style={{ marginLeft: 6, color: "#ffd666" }}
+                          style={{ marginLeft: 5, color: "#ffd666" }}
                           onClick={(e) => {
                             e.stopPropagation();
                             onPreviewClip?.(
@@ -738,36 +807,41 @@ export default function ItchAnalyticsPanel({
                             );
                           }}
                         >
-                          ▶ 播视频
+                          ▶视频
                         </a>
                       </Tag>
-                    ) : (
-                      <span style={{ fontSize: 11, opacity: 0.58 }}>（单击圆点固定该天看右侧详情 · 双击/再点播视频）</span>
                     )}
                     {hasSelfCurve && (
-                      <Checkbox checked={showSelfBase} onChange={(e) => setShowSelfBase(e.target.checked)} style={{ fontSize: 11.5 }}>
-                        <span style={{ color: "#91caff" }}>━ 动态个体基线</span>
-                      </Checkbox>
+                      <Tooltip title="逐日实时演进动态个体基线（30天绿灯滑动 / 贝叶斯先验收缩）">
+                        <Checkbox checked={showSelfBase} onChange={(e) => setShowSelfBase(e.target.checked)} style={{ fontSize: 11.5, marginInlineStart: 0 }}>
+                          <span style={{ color: "#91caff" }}>━个体基线</span>
+                        </Checkbox>
+                      </Tooltip>
                     )}
                     {metric === "rate_per_hour" && (
-                      <Checkbox checked={showEma3} onChange={(e) => setShowEma3(e.target.checked)} style={{ fontSize: 11.5 }}>
-                        <span style={{ color: "#ffc069" }}>┄ 3日平滑</span>
-                      </Checkbox>
+                      <Tooltip title="3日指数加权移动平滑趋势线">
+                        <Checkbox checked={showEma3} onChange={(e) => setShowEma3(e.target.checked)} style={{ fontSize: 11.5, marginInlineStart: 0 }}>
+                          <span style={{ color: "#ffc069" }}>┄3日平滑</span>
+                        </Checkbox>
+                      </Tooltip>
                     )}
-                    <Checkbox checked={showPopBase} onChange={(e) => setShowPopBase(e.target.checked)} style={{ fontSize: 11.5 }}>
-                      <span style={{ color: "#5cdbd3" }}>┈ {th.popLabel}</span>
-                    </Checkbox>
-                  </Space>
+                    <Tooltip title={th.popLabel}>
+                      <Checkbox checked={showPopBase} onChange={(e) => setShowPopBase(e.target.checked)} style={{ fontSize: 11.5, marginInlineStart: 0 }}>
+                        <span style={{ color: "#5cdbd3" }}>┈{th.popShort}</span>
+                      </Checkbox>
+                    </Tooltip>
+                  </div>
                   <Segmented
                     size="small"
+                    style={{ flexShrink: 0 }}
                     value={metric}
                     onChange={(v) => setMetric(v as MetricKey)}
                     options={[
-                      { label: "频率 (次/h)", value: "rate_per_hour" },
-                      { label: "次数 (次/天)", value: "scratch_count" },
-                      { label: "总时长 (Whistle秒)", value: "scratch_duration_s" },
+                      { label: "频率(次/h)", value: "rate_per_hour" },
+                      { label: "次数", value: "scratch_count" },
+                      { label: "总时长(秒)", value: "scratch_duration_s" },
                       { label: "最长单次", value: "max_scratch_duration_s" },
-                      { label: "🛌 睡眠打断", value: "sleep_interrupt_count" },
+                      { label: "🛌睡眠打断", value: "sleep_interrupt_count" },
                     ]}
                   />
                 </div>
