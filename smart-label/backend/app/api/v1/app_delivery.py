@@ -1958,7 +1958,7 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
             b_mid = sum(1 for d in durs if 5.0 <= d < 15.0)
             b_long = sum(1 for d in durs if d >= 15.0)
 
-            # 构建连续睡眠区间（对齐 algo_service skin_ml.py：连续睡眠 ≥5min 后 ≤180s 内被抓挠打断记为睡眠痒醒；
+            # 构建连续睡眠区间（连续睡眠 ≥5min 后紧邻唤醒过渡 ≤45s 且唤醒活动 ≤35s 内发生抓挠，才记为真实睡眠痒醒；
             # 若两段睡眠中间无抓挠且翻身间隔 ≤60s 则合并为同一段睡眠，若有抓挠则保留断点以精确标出睡中痒醒位置）
             sleep_segs: list[list[float]] = []
             saw_sc_since_sleep = False
@@ -2016,20 +2016,48 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
                     for sl_s, sl_e in valid_sleep:
                         if sl_s > ts_f:
                             break
-                        if sl_e <= ts_f and (ts_f - sl_e) <= 180.0:
-                            hit_sl = (sl_s, sl_e)
+                        if sl_e <= ts_f and (ts_f - sl_e) <= 45.0:
+                            # 核查 [sl_e, ts_f] 过渡期：若狗狗早已起床连续活动 >35s 或摘除项圈，则非睡中痒醒
+                            act_gap_s = 0.0
+                            unworn_gap_s = 0.0
+                            for pe in all_evs:
+                                ps = float(pe.get("start_ts") or 0.0)
+                                pd = float(pe.get("duration_s") or 0.0)
+                                pe_end = ps + pd
+                                if pe_end <= sl_e:
+                                    continue
+                                if ps >= ts_f:
+                                    break
+                                ov = max(0.0, min(pe_end, ts_f) - max(ps, sl_e))
+                                pcid = int(pe.get("class_id", -1))
+                                if pcid == 2:
+                                    act_gap_s += ov
+                                elif pcid == 0:
+                                    unworn_gap_s += ov
+                            if act_gap_s <= 35.0 and unworn_gap_s <= 2.0:
+                                hit_sl = (sl_s, sl_e)
                         elif sl_s <= ts_f <= sl_e and (ts_f - sl_s) >= 300.0:
                             hit_sl = (sl_s, sl_e)
                             break
-                    # 若前一个痒醒簇刚发生且间隔 ≤90s（中间未重新入睡），将醒后连挠并入同一次痒醒事件
-                    if intr_clusters and (ts_f - intr_clusters[-1]["last_end_ts"]) <= 90.0:
-                        has_sleep_between = any(
-                            ev_b.get("sleep") and float(ev_b.get("duration_s") or 0.0) >= 20.0
-                            and float(ev_b.get("start_ts") or 0.0) >= intr_clusters[-1]["last_end_ts"]
-                            and float(ev_b.get("start_ts") or 0.0) < ts_f
-                            for ev_b in all_evs
-                        )
-                        if not has_sleep_between:
+                    # 若前一个真实痒醒簇刚发生且间隔 ≤60s（中间未重新入睡且未走开持续活动 >45s），将紧邻连挠并入同一次痒醒事件
+                    if intr_clusters and (ts_f - intr_clusters[-1]["last_end_ts"]) <= 60.0:
+                        prev_ce = intr_clusters[-1]["last_end_ts"]
+                        has_sleep_between = False
+                        between_act_s = 0.0
+                        for ev_b in all_evs:
+                            bs = float(ev_b.get("start_ts") or 0.0)
+                            bd = float(ev_b.get("duration_s") or 0.0)
+                            be_end = bs + bd
+                            if be_end <= prev_ce:
+                                continue
+                            if bs >= ts_f:
+                                break
+                            if ev_b.get("sleep") and bd >= 20.0 and bs >= prev_ce:
+                                has_sleep_between = True
+                                break
+                            if int(ev_b.get("class_id", -1)) == 2:
+                                between_act_s += max(0.0, min(be_end, ts_f) - max(bs, prev_ce))
+                        if not has_sleep_between and between_act_s <= 45.0:
                             c_last = intr_clusters[-1]
                             c_last["last_end_ts"] = ts_f + dur_e
                             c_last["tot_dur"] += dur_e
@@ -2068,16 +2096,20 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
                         deep_night_intr_cnt += 1
                 sc_end_ts = ic["last_end_ts"]
                 resumed_sl = 0
+                post_act_before_sl = 0.0
                 for af_ev in all_evs:
                     af_s = float(af_ev.get("start_ts") or 0.0)
                     af_d = float(af_ev.get("duration_s") or 0.0)
-                    if af_s + af_d <= sc_end_ts:
+                    af_e = af_s + af_d
+                    if af_e <= sc_end_ts:
                         continue
-                    if af_s - sc_end_ts > 90.0:
+                    if af_s - sc_end_ts > 60.0:
                         break
-                    if af_ev.get("sleep") and af_d >= 20.0:
+                    if af_ev.get("sleep") and af_d >= 30.0 and post_act_before_sl <= 30.0:
                         resumed_sl = 1
                         break
+                    if int(af_ev.get("class_id", -1)) == 2:
+                        post_act_before_sl += max(0.0, min(af_e, sc_end_ts + 60.0) - max(af_s, sc_end_ts))
                 if day_start_ts > 0:
                     sl_s0, sl_e0 = ic["hit_sl"]
                     m_at = round(max(0.0, min(1440.0, (ic["first_ts"] - day_start_ts) / 60.0)), 1)

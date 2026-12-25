@@ -964,118 +964,179 @@ function buildTriStageContext(
       zones,
     };
   }
-  const preSpan = mode === "wide" ? 60 : 20;
+  const preSpan = mode === "wide" ? 60 : 25;
   const postSpan = mode === "wide" ? 60 : 25;
   const idx = evs.findIndex((e) => e.seq === ev.seq);
 
-  // 1) 向前找同一次痒醒簇的最早抓挠 & 前序睡眠段
+  // 1) 向前合并同一次连挠簇的最早抓挠（间隔 ≤60s、中间无睡眠 ≥20s 且活动 ≤45s）
   let firstScStart = ev.start_ts;
-  let preSleepEnd: number | null = null;
-  let preSleepTotalS = 0;
+  let firstScIdx = idx;
   if (idx >= 0) {
+    let betweenAct = 0;
     for (let j = idx - 1; j >= 0; j--) {
       const pe = evs[j];
       const peEnd = pe.start_ts + pe.duration_s;
-      if (firstScStart - peEnd > 180) break;
-      if (pe.class_id === 3 && firstScStart - peEnd <= 90 && preSleepEnd === null) {
+      if (firstScStart - peEnd > 60) break;
+      if (pe.sleep && pe.duration_s >= 20) break;
+      if (pe.class_id === 2) betweenAct += pe.duration_s;
+      if (betweenAct > 45) break;
+      if (pe.class_id === 3) {
         firstScStart = pe.start_ts;
-        continue;
-      }
-      if (pe.sleep) {
-        if (preSleepEnd === null) preSleepEnd = peEnd;
-        preSleepTotalS += pe.duration_s;
-      } else if (preSleepEnd !== null && pe.duration_s > 60) {
-        break;
+        firstScIdx = j;
+        betweenAct = 0;
       }
     }
   }
 
-  // 2) 向后合并同一次痒醒簇内 ≤25s 紧邻的连续抓挠（例如 #882 挠4s → 动13s → #884 再挠5s）
+  // 检查 firstScStart 前是否为真实「睡眠被痒醒」（严格与后端一致：唤醒间隔 ≤45s 且唤醒活动 ≤35s，且前序连续睡眠 ≥5min）
+  let preSleepEnd: number | null = null;
+  let preSleepBlockStart: number | null = null;
+  let preSleepTotalS = 0;
+  let preActBetweenS = 0;
+  let preAwakeActRunS = 0;
+  if (firstScIdx >= 0) {
+    for (let j = firstScIdx - 1; j >= 0; j--) {
+      const pe = evs[j];
+      const peEnd = pe.start_ts + pe.duration_s;
+      if (pe.sleep) {
+        preSleepEnd = peEnd;
+        preSleepBlockStart = pe.start_ts;
+        preSleepTotalS = pe.duration_s;
+        // 继续向前累计完整连续熟睡时长（允许 ≤60s 无抓挠翻身）
+        let lastSlStart = pe.start_ts;
+        for (let k = j - 1; k >= 0; k--) {
+          const ke = evs[k];
+          const keEnd = ke.start_ts + ke.duration_s;
+          if (ke.class_id === 3) break;
+          if (lastSlStart - keEnd > 60) break;
+          if (ke.sleep) {
+            preSleepTotalS += ke.duration_s;
+            preSleepBlockStart = ke.start_ts;
+            lastSlStart = ke.start_ts;
+          } else if (ke.duration_s > 60) {
+            break;
+          }
+        }
+        break;
+      }
+      const ov = Math.max(0, Math.min(peEnd, firstScStart) - pe.start_ts);
+      if (pe.class_id === 2) {
+        preActBetweenS += ov;
+        preAwakeActRunS += ov;
+      }
+      if (firstScStart - pe.start_ts > 240) break;
+    }
+  }
+
+  const wakeGapS = preSleepEnd !== null ? Math.max(0, firstScStart - preSleepEnd) : 9999;
+  const isTrueSleepAwakening =
+    preSleepEnd !== null &&
+    wakeGapS <= 45 &&
+    preActBetweenS <= 35 &&
+    preSleepTotalS >= 300;
+
+  // 2) 向后合并同一簇 ≤60s 紧邻的连续抓挠（中间无 ≥20s 睡眠且活动 ≤45s）
   let lastScEnd = ev.start_ts + ev.duration_s;
   let clusterScCnt = 1;
   let clusterScDur = ev.duration_s;
   const clusterSeqs: number[] = [ev.seq];
   if (idx >= 0) {
-    for (let j = idx - 1; j >= 0; j--) {
+    for (let j = idx - 1; j >= firstScIdx && j >= 0; j--) {
       const pe = evs[j];
-      if (pe.start_ts + pe.duration_s < firstScStart) break;
       if (pe.class_id === 3 && pe.seq !== ev.seq) {
         clusterScCnt++;
         clusterScDur += pe.duration_s;
         clusterSeqs.unshift(pe.seq);
       }
     }
+    let postBetweenAct = 0;
     for (let j = idx + 1; j < evs.length; j++) {
       const ne = evs[j];
-      if (ne.start_ts - lastScEnd > 90) break;
+      if (ne.start_ts - lastScEnd > 60) break;
       if (ne.sleep && ne.duration_s >= 20) break;
+      if (ne.class_id === 2) postBetweenAct += ne.duration_s;
+      if (postBetweenAct > 45) break;
       if (ne.class_id === 3) {
         lastScEnd = ne.start_ts + ne.duration_s;
         clusterScCnt++;
         clusterScDur += ne.duration_s;
         clusterSeqs.push(ne.seq);
+        postBetweenAct = 0;
       }
     }
   }
 
-  // 计算三段合并播放起止时间：确保一定覆盖「睡前静息段 + 唤醒抬头过渡 + 抓挠全段 + 挠后状态段」
-  const anchorPre = preSleepEnd !== null ? Math.min(firstScStart, preSleepEnd) : firstScStart;
-  const winStartTs = Math.max(ev.start_ts - 160, anchorPre - preSpan);
+  // 计算三段合并播放起止时间：
+  // - 真实睡中痒醒：起点定在 preSleepEnd 前 preSpan（25s/60s），保证画面开头一定有充足可见的紫色睡眠段！
+  // - 非睡中痒醒（早已起床活动）：只取 firstScStart 前 preSpan，绝不往前硬拉百余秒清醒活动冒充睡前！
+  const winStartTs = isTrueSleepAwakening && preSleepEnd !== null
+    ? Math.max(preSleepBlockStart ?? (preSleepEnd - preSpan), preSleepEnd - preSpan)
+    : firstScStart - preSpan;
   const winEndTs = Math.min(ev.start_ts + ev.duration_s + 260, lastScEnd + postSpan);
   const prePadS = Math.max(0, Math.ceil(ev.start_ts - winStartTs));
   const postPadS = Math.max(0, Math.ceil(winEndTs - (ev.start_ts + ev.duration_s)));
 
-  // 3) 统计挠后 90s 内的真实去向（恢复睡眠 vs 安静趴卧 vs 彻底醒来活动）
-  let postSleepS = 0;
+  // 3) 统计挠后 60s 内的真实去向（必须出现 ≥30s 连续睡眠且复睡前活动 ≤30s 才算重新入睡，杜绝零碎几秒误判复睡）
   let postRestS = 0;
   let postActS = 0;
+  let postActBeforeSleep = 0;
   let firstResumeSleepGap: number | null = null;
+  const postCheckWin = Math.max(postSpan, 60);
   for (const ne of evs) {
     const neEnd = ne.start_ts + ne.duration_s;
     if (neEnd <= lastScEnd) continue;
-    if (ne.start_ts >= lastScEnd + Math.max(postSpan, 90)) break;
-    const ov = Math.max(0, Math.min(neEnd, lastScEnd + Math.max(postSpan, 90)) - Math.max(ne.start_ts, lastScEnd));
+    if (ne.start_ts >= lastScEnd + postCheckWin) break;
+    const ov = Math.max(0, Math.min(neEnd, lastScEnd + postCheckWin) - Math.max(ne.start_ts, lastScEnd));
     if (ne.sleep) {
-      postSleepS += ov;
-      if (firstResumeSleepGap === null && ne.duration_s >= 15) {
+      if (firstResumeSleepGap === null && ne.duration_s >= 30 && (ne.start_ts - lastScEnd) <= 60 && postActBeforeSleep <= 30) {
         firstResumeSleepGap = Math.max(0, Math.round(ne.start_ts - lastScEnd));
+      } else {
+        postRestS += ov;
       }
     } else if (ne.class_id === 1) {
       postRestS += ov;
     } else if (ne.class_id === 2) {
       postActS += ov;
+      if (firstResumeSleepGap === null) postActBeforeSleep += ov;
     }
   }
 
   const shownPreS = Math.max(1, Math.round(firstScStart - winStartTs));
-  const stage1Title = preSleepTotalS >= 60
-    ? `🛌 ① 睡前状态：连续熟睡 ${(preSleepTotalS / 60).toFixed(1)}min`
-    : preSleepTotalS > 0
-      ? `🛌 ① 睡前状态：睡眠 ${Math.round(preSleepTotalS)}s`
-      : `😌 ① 挠前状态（前 ${shownPreS}s）`;
-  const stage1Sub = preSleepEnd !== null && firstScStart > preSleepEnd
-    ? `含睡末 ${Math.max(1, Math.round(preSleepEnd - winStartTs))}s + 抬头唤醒 ${Math.round(firstScStart - preSleepEnd)}s`
-    : `展示挠前 ${shownPreS}s 画面与呼吸波形`;
+  let stage1Title: string;
+  let stage1Sub: string;
+  if (isTrueSleepAwakening && preSleepEnd !== null) {
+    const shownSleepS = Math.max(1, Math.round(preSleepEnd - winStartTs));
+    stage1Title = `🛌 ① 睡前状态：连续熟睡 ${(preSleepTotalS / 60).toFixed(1)}min`;
+    stage1Sub = wakeGapS > 1
+      ? `含睡末 ${shownSleepS}s + 唤醒过渡 ${Math.round(wakeGapS)}s`
+      : `含睡末 ${shownSleepS}s（睡中直接抓挠）`;
+  } else if (preAwakeActRunS >= 20) {
+    stage1Title = `🏃 ① 挠前状态：已清醒活动（非睡中痒醒）`;
+    stage1Sub = `挠前已连续活动 ${Math.round(preAwakeActRunS)}s，并非从睡眠中被痒醒`;
+  } else {
+    stage1Title = `😌 ① 挠前状态：清醒静息（前 ${shownPreS}s）`;
+    stage1Sub = `挠前未处于连续熟睡状态（展示前 ${shownPreS}s）`;
+  }
 
   const stage2Title = clusterScCnt > 1
-    ? `🐾 ② 抓挠打断：连挠 ${clusterScCnt} 段（共 ${Math.round(clusterScDur)}s）`
-    : `🐾 ② 抓挠打断：#${ev.seq}（${Math.round(ev.duration_s)}s）`;
+    ? `🐾 ② ${isTrueSleepAwakening ? "抓挠打断" : "连续抓挠"}：连挠 ${clusterScCnt} 段（共 ${Math.round(clusterScDur)}s）`
+    : `🐾 ② ${isTrueSleepAwakening ? "抓挠打断" : "抓挠本段"}：#${ev.seq}（${Math.round(ev.duration_s)}s）`;
   const stage2Sub = clusterScCnt > 1
     ? `包含 ${clusterSeqs.map((s) => `#${s}`).join(" + ")}`
     : `置信度 ${ev.confidence}% · 核对是否真爪挠`;
 
-  let stage3Title = "🏃 ③ 挠后去向：彻底醒来活动";
-  let stage3Sub = `挠后活动 ${Math.round(postActS)}s，未立即复睡`;
+  let stage3Title = "🏃 ③ 挠后去向：清醒活动";
+  let stage3Sub = `挠后活动 ${Math.round(postActS)}s，未立即入睡`;
   let stage3Color = "#faad14";
-  if (firstResumeSleepGap !== null || postSleepS >= 15) {
+  if (firstResumeSleepGap !== null) {
     stage3Title = "🛌 ③ 挠后去向：重新入睡";
-    stage3Sub = firstResumeSleepGap && firstResumeSleepGap > 2
-      ? `动了 ${firstResumeSleepGap}s 后趴回继续睡觉`
+    stage3Sub = firstResumeSleepGap > 3
+      ? `过渡 ${firstResumeSleepGap}s 后趴回继续睡觉`
       : "挠完直接趴回继续睡觉";
     stage3Color = "#95de64";
-  } else if (postRestS > postActS && postRestS >= 10) {
+  } else if (postRestS > postActS && postRestS >= 12) {
     stage3Title = "😌 ③ 挠后去向：清醒趴卧休息";
-    stage3Sub = `安静休息 ${Math.round(postRestS)}s（未达深睡静息）`;
+    stage3Sub = `安静休息 ${Math.round(postRestS)}s（未进入熟睡）`;
     stage3Color = "#5cdbd3";
   }
 
