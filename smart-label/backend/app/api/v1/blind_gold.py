@@ -860,32 +860,59 @@ async def sample_new_slots(body: SampleSlotsIn, db: AsyncSession = Depends(get_d
     def _pick():
         slots = _load_slots_sync()
         existing = {s["id"] for s in slots}
-        cands = []
-        for p in sorted(_CACHE_DIR.glob("2026-12-*_srv:edge_m2m_16s_3ax_ssl_best@viterbi_strict_bridge_short*.json")):
+        files = sorted(_CACHE_DIR.glob("2026-12-*_srv:edge_m2m_16s_3ax_ssl_best@viterbi_strict_bridge_short*.json"))
+        sig = f"{len(files)}:{max((int(f.stat().st_mtime_ns) for f in files), default=0)}"
+        pool_cache = _META_DIR / "sample_pool_cache.json"
+        raw_pool: list[dict[str, Any]] | None = None
+        if pool_cache.is_file():
             try:
-                d = json.loads(p.read_text(encoding="utf-8"))
+                cached = json.loads(pool_cache.read_text(encoding="utf-8"))
+                if isinstance(cached, dict) and cached.get("sig") == sig and isinstance(cached.get("items"), list):
+                    raw_pool = cached["items"]
             except Exception:
+                raw_pool = None
+
+        if raw_pool is None:
+            raw_pool = []
+            for fp in files:
+                try:
+                    d = json.loads(fp.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                dt, site = d.get("date"), d.get("site")
+                for dog in (d.get("dogs") or []):
+                    name = dog.get("dog_name")
+                    by_hr: dict[int, float] = {}
+                    for e in (dog.get("events") or []):
+                        ts = e.get("start_ts")
+                        if not ts:
+                            continue
+                        hr = datetime.fromtimestamp(ts, _TZ_CN).hour
+                        if 8 <= hr <= 21 and e.get("class_id") in (2, 3):
+                            by_hr[hr] = by_hr.get(hr, 0.0) + float(e.get("duration_s") or 0)
+                    for hr, act_s in by_hr.items():
+                        if act_s >= 900:
+                            raw_pool.append({
+                                "id": f"{dt}_{site}_{name}_{hr:02d}",
+                                "date": dt, "site": site, "dog_name": name, "hour": hr,
+                            })
+            try:
+                _META_DIR.mkdir(parents=True, exist_ok=True)
+                tmp = pool_cache.with_suffix(".tmp")
+                tmp.write_text(json.dumps({"sig": sig, "items": raw_pool}, ensure_ascii=False), encoding="utf-8")
+                tmp.replace(pool_cache)
+            except Exception:
+                pass
+
+        cands = []
+        for it in raw_pool:
+            sid = it["id"]
+            if sid in existing or (it["date"], it["site"], it["hour"]) not in ok_hours:
                 continue
-            dt, site = d.get("date"), d.get("site")
-            for dog in (d.get("dogs") or []):
-                name = dog.get("dog_name")
-                by_hr: dict[int, float] = {}
-                for e in (dog.get("events") or []):
-                    ts = e.get("start_ts")
-                    if not ts:
-                        continue
-                    hr = datetime.fromtimestamp(ts, _TZ_CN).hour
-                    if 8 <= hr <= 21 and e.get("class_id") in (2, 3):
-                        by_hr[hr] = by_hr.get(hr, 0.0) + float(e.get("duration_s") or 0)
-                for hr, act_s in by_hr.items():
-                    sid = f"{dt}_{site}_{name}_{hr:02d}"
-                    if sid in existing or (dt, site, hr) not in ok_hours:
-                        continue
-                    if act_s >= 900:
-                        cands.append({
-                            "id": sid, "date": dt, "site": site,
-                            "dog_name": name, "size": dog_size.get(name, "?"), "hour": hr,
-                        })
+            cands.append({
+                "id": sid, "date": it["date"], "site": it["site"],
+                "dog_name": it["dog_name"], "size": dog_size.get(it["dog_name"], "?"), "hour": it["hour"],
+            })
         random.shuffle(cands)
         chosen = cands[:body.count]
         now = datetime.now(_TZ_CN).isoformat(timespec="seconds")
