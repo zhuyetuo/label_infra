@@ -1755,10 +1755,29 @@ async def run_auto_daily_now(body: AutoDailyRunIn | None = None):
     return ok(_auto_daily_payload())
 
 
-# ---------------------------------------------------------------- 瘙痒数据分析（每日/每犬指标 + 个体与群体基线）
+# ---------------------------------------------------------------- 瘙痒数据分析（逐日动态个体基线 + Whistle 4档 / C0·C1·C2 映射 + 24h节律）
 _ITCH_ANALYTICS_CACHE: dict[tuple[str, str, bool], tuple[float, dict]] = {}
 _ITCH_ANALYTICS_REFRESHING: set[tuple[str, str, bool]] = set()
-_POP_HEALTHY_RATE_PER_H = 0.65  # 对齐 algo_service skin_pop_healthy_rate
+_POP_HEALTHY_RATE_PER_H = 0.65  # Whistle 健康两档上界 (<=113s/24h ≈ 0.65次/h ≈ 15.6次/24h)
+
+# Whistle 百万犬统计 4 档与我方 C0 / C1 / C2 跨单位映射表
+_WHISTLE_C_REFERENCE = {
+    "pop_healthy_rate_per_h": 0.65,
+    "pop_healthy_count_24h": 15.6,
+    "pop_healthy_sec_24h": 113.0,
+    "tiers": [
+        {"whistle": "① 极少 Infrequent", "c_level": "C0", "label": "C0 正常(极少)", "sec_range": [0, 52], "rate_range": [0.0, 0.30], "count_24h_range": [0, 7]},
+        {"whistle": "② 偶尔 Occasional", "c_level": "C0", "label": "C0 正常(偶尔)", "sec_range": [52, 113], "rate_range": [0.30, 0.65], "count_24h_range": [7, 16]},
+        {"whistle": "③ 偏高 Elevated", "c_level": "C1", "label": "C1 轻度异常", "sec_range": [114, 315], "rate_range": [0.65, 1.80], "count_24h_range": [16, 43]},
+        {"whistle": "④ 重度 Severe", "c_level": "C2", "label": "C2 明显异常", "sec_range": [315, 9999], "rate_range": [1.80, 99.0], "count_24h_range": [43, 999]},
+    ],
+    "thresholds": {
+        "rate_per_hour": {"pop": 0.65, "c1": 1.0, "c2": 1.8},
+        "scratch_count": {"pop": 15.6, "c1": 24.0, "c2": 43.2},
+        "scratch_duration_s": {"w1": 52.0, "pop": 113.0, "c1": 114.0, "c2": 315.0},
+        "max_scratch_duration_s": {"c1": 18.0, "c2": 60.0},
+    },
+}
 
 
 def _quantile(vals: list[float], q: float) -> float:
@@ -1772,12 +1791,46 @@ def _quantile(vals: list[float], q: float) -> float:
     return round(s[lo] * (1.0 - frac) + s[hi] * frac, 3)
 
 
+def _median_f(vals: list[float]) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    n = len(s)
+    mid = n // 2
+    return float(s[mid]) if n % 2 == 1 else 0.5 * (s[mid - 1] + s[mid])
+
+
+def _classify_whistle_c(rate_h: float | None, dur_s: float, wear_h: float, max_dur_s: float, rel_self: float | None) -> tuple[str, str]:
+    """返回 (whistle_tier_short, c_ref_level: C0/C1/C2)，综合 Whistle 折算 24h 秒数、频次与个体基线偏离。"""
+    if wear_h < 4.0 or rate_h is None:
+        return ("佩戴不足(<4h)", "—")
+    norm_sec = dur_s * (24.0 / max(wear_h, 4.0))
+    if norm_sec < 52.0:
+        w_short = "Whistle①极少"
+    elif norm_sec <= 113.0:
+        w_short = "Whistle②偶尔"
+    elif norm_sec <= 315.0:
+        w_short = "Whistle③偏高"
+    else:
+        w_short = "Whistle④重度"
+
+    # 参考 C 档位（与 algo_service 群体+个体双尺子护栏一致）
+    rs = rel_self or 1.0
+    if max_dur_s >= 60.0 or rate_h >= 1.80 or norm_sec > 315.0 or (rate_h >= 1.2 and rs >= 3.0):
+        c_lvl = "C2"
+    elif rate_h >= 1.00 or norm_sec >= 114.0 or (rate_h >= 0.65 and rs >= 1.45):
+        c_lvl = "C1"
+    else:
+        c_lvl = "C0"
+    return (w_short, c_lvl)
+
+
 def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", slice_checkpoints: bool = True) -> dict:
     import os
-    from datetime import datetime as _dt
+    from datetime import date as _date_cls, datetime as _dt
     cfg_suffix = f"{model}_{gap_mode}_{'ckpt' if slice_checkpoints else 'raw'}_{svc.POST_VER}"
     suf = f"_{cfg_suffix}.json"
-    rows: list[dict] = []
+    raw_rows: list[dict] = []
     try:
         fnames = sorted(fn for fn in os.listdir(svc.CACHE_DIR) if fn.endswith(suf))
     except OSError:
@@ -1787,8 +1840,7 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
         ds = fn[:10]
         if not _DATE_STR_RE.match(ds):
             continue
-        rest = fn[11:-len(suf)]
-        site = rest
+        site = fn[11:-len(suf)]
         fp = svc.CACHE_DIR / fn
         try:
             dp = svc._load_json_cached(fp)
@@ -1801,28 +1853,46 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
             d_site = str(dog.get("site") or site)
             summ = dog.get("summary") or {}
             cov = dog.get("coverage") or {}
-            sc_events = [e for e in (dog.get("events") or []) if int(e.get("class_id", -1)) == 3]
+            sc_events = sorted(
+                [e for e in (dog.get("events") or []) if int(e.get("class_id", -1)) == 3],
+                key=lambda x: float(x.get("start_ts") or 0.0),
+            )
             sc_cnt = len(sc_events)
-            sc_dur = round(sum(float(e.get("duration_s") or 0.0) for e in sc_events), 1)
-            max_dur = round(max((float(e.get("duration_s") or 0.0) for e in sc_events), default=0.0), 1)
+            durs = [float(e.get("duration_s") or 0.0) for e in sc_events]
+            sc_dur = round(sum(durs), 1)
+            max_dur = round(max(durs, default=0.0), 1)
+            b_short = sum(1 for d in durs if d < 5.0)
+            b_mid = sum(1 for d in durs if 5.0 <= d < 15.0)
+            b_long = sum(1 for d in durs if d >= 15.0)
+
+            hourly = [0] * 24
             night_cnt = 0
+            cluster_cnt = 0
+            prev_end: float | None = None
             for e in sc_events:
                 ts = e.get("start_ts")
-                if ts:
+                dur_e = float(e.get("duration_s") or 0.0)
+                if ts is not None:
+                    ts_f = float(ts)
+                    if prev_end is not None and (ts_f - prev_end) <= 600.0:
+                        cluster_cnt += 1
+                    prev_end = ts_f + dur_e
                     try:
-                        hr = _dt.fromtimestamp(float(ts), _TZ_CN).hour
+                        hr = _dt.fromtimestamp(ts_f, _TZ_CN).hour
+                        hourly[hr] += 1
                         if hr >= 22 or hr < 6:
                             night_cnt += 1
                     except Exception:
                         pass
-            notworn_s = float(summ.get("notworn_s") or 0.0)
+
+            notworn_s = float(summ.get("notworn_s") or summ.get("unworn_s") or 0.0)
             covered_s = float(cov.get("raw_covered_s") or 0.0)
             if covered_s <= 0:
                 covered_s = sum(float(e.get("duration_s") or 0.0) for e in (dog.get("events") or []))
             wear_s = max(0.0, covered_s - notworn_s)
-            wear_h = round(wear_s / 3600.0, 2)
+            wear_h = round(min(24.0, wear_s / 3600.0), 2)
             rate_h = round(sc_cnt / wear_h, 3) if wear_h >= 1.0 else None
-            rows.append({
+            raw_rows.append({
                 "date": ds,
                 "site": d_site,
                 "dog_name": dn,
@@ -1831,56 +1901,168 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
                 "scratch_duration_s": sc_dur,
                 "max_scratch_duration_s": max_dur,
                 "night_count": night_cnt,
+                "cluster_count": cluster_cnt,
+                "hourly_counts": hourly,
+                "dur_buckets": [b_short, b_mid, b_long],
                 "wear_hours": wear_h,
                 "rate_per_hour": rate_h,
             })
 
-    # 群体基线（基于有效佩戴 >= 4h 的狗天）
-    valid_rates = [r["rate_per_hour"] for r in rows if r["rate_per_hour"] is not None and r["wear_hours"] >= 4.0]
-    group_baseline = {
-        "healthy_ref_rate_per_hour": _POP_HEALTHY_RATE_PER_H,
-        "cohort_median_rate_per_hour": _quantile(valid_rates, 0.5),
-        "cohort_mean_rate_per_hour": round(sum(valid_rates) / len(valid_rates), 3) if valid_rates else 0.0,
-        "cohort_p75_rate_per_hour": _quantile(valid_rates, 0.75),
-        "valid_dog_days": len(valid_rates),
-    }
-
-    # 每只狗个体基线
+    # 按狗按时间顺序逐日实时演进动态个体基线（严格对齐 algo_service compute_personal_baseline_rate）
     by_dog: dict[str, list[dict]] = {}
-    for r in rows:
+    for r in raw_rows:
         by_dog.setdefault(r["dog_key"], []).append(r)
 
+    rows: list[dict] = []
     dog_baselines: list[dict] = []
+    phase_names = {
+        0: "学习期(<3绿灯天)",
+        1: "初评期(3~6绿灯天)",
+        2: "进阶期(7~29绿灯天)",
+        3: "稳态期(>=30绿灯天)",
+    }
+
     for dkey, dlist in sorted(by_dog.items()):
         dlist.sort(key=lambda x: x["date"])
-        drates = [x["rate_per_hour"] for x in dlist if x["rate_per_hour"] is not None and x["wear_hours"] >= 4.0]
-        med_r = _quantile(drates, 0.5)
-        mean_r = round(sum(drates) / len(drates), 3) if drates else 0.0
+        green_hist: list[tuple[int, float]] = []  # (ordinal_day, rate_per_h)
+        green_dur_per_h_hist: list[tuple[int, float]] = []
+        prev_ema: float | None = None
+        agg_hourly = [0] * 24
+        agg_buckets = [0, 0, 0]
+        tot_clusters = 0
+        tot_sc = 0
+        tot_night = 0
+
+        for r in dlist:
+            for h_i in range(24):
+                agg_hourly[h_i] += r["hourly_counts"][h_i]
+            for b_i in range(3):
+                agg_buckets[b_i] += r["dur_buckets"][b_i]
+            tot_clusters += r["cluster_count"]
+            tot_sc += r["scratch_count"]
+            tot_night += r["night_count"]
+
+            ord_day = _date_cls.fromisoformat(r["date"]).toordinal()
+            wh = r["wear_hours"]
+            rate = r["rate_per_hour"] if r["rate_per_hour"] is not None else 0.0
+            dur_rate = (r["scratch_duration_s"] / wh) if wh >= 1.0 else 4.7
+
+            is_green = wh >= 12.0
+            if is_green:
+                green_hist.append((ord_day, rate))
+                green_dur_per_h_hist.append((ord_day, dur_rate))
+
+            total_green = len(green_hist)
+            rates_30d = [rv for od, rv in green_hist if (ord_day - od) <= 30]
+            durs_30d = [dv for od, dv in green_dur_per_h_hist if (ord_day - od) <= 30]
+
+            # 新戴前 2 天异物适应期高值自动去噪（满 5 个绿灯天后启用）
+            if len(rates_30d) >= 5:
+                later_med = _median_f(rates_30d[2:])
+                keep_idx = [i for i, rv in enumerate(rates_30d) if not (i < 2 and rv > max(later_med * 1.5, 0.8))]
+                if keep_idx:
+                    rates_30d = [rates_30d[i] for i in keep_idx]
+                    durs_30d = [durs_30d[i] for i in keep_idx]
+
+            n_g30 = len(rates_30d)
+            if n_g30 == 0:
+                base_rate = _POP_HEALTHY_RATE_PER_H
+                base_dur_h = 113.0 / 24.0
+            elif n_g30 < 7:
+                med_self = _median_f(rates_30d)
+                med_dur = _median_f(durs_30d)
+                base_rate = (n_g30 * med_self + 2.0 * _POP_HEALTHY_RATE_PER_H) / (n_g30 + 2.0)
+                base_dur_h = (n_g30 * med_dur + 2.0 * (113.0 / 24.0)) / (n_g30 + 2.0)
+            else:
+                base_rate = _median_f(rates_30d)
+                base_dur_h = _median_f(durs_30d)
+
+            base_rate = round(max(base_rate, 0.08), 3)
+            base_dur_h = max(base_dur_h, 0.5)
+            phase = 0 if total_green < 3 else (1 if total_green < 7 else (2 if total_green < 30 else 3))
+
+            if prev_ema is None:
+                ema3 = rate if wh >= 4.0 else base_rate
+            else:
+                ema3 = prev_ema if wh < 4.0 else (0.5 * rate + 0.5 * prev_ema)
+            prev_ema = ema3
+            ema3_r = round(ema3, 3)
+
+            eff_wh = wh if wh >= 4.0 else 24.0
+            dyn_base_count = round(base_rate * eff_wh, 1)
+            dyn_base_dur_s = round(base_dur_h * eff_wh, 1)
+            rel_self = round((rate + 0.15) / (base_rate + 0.15), 2) if wh >= 4.0 else None
+            rel_pop = round(rate / _POP_HEALTHY_RATE_PER_H, 2) if wh >= 4.0 else None
+            norm_24h_sec = round(r["scratch_duration_s"] * (24.0 / max(wh, 4.0)), 1) if wh >= 4.0 else 0.0
+            w_tier, c_lvl = _classify_whistle_c(r["rate_per_hour"], r["scratch_duration_s"], wh, r["max_scratch_duration_s"], rel_self)
+
+            r["dynamic_baseline_rate"] = base_rate
+            r["dynamic_baseline_count"] = dyn_base_count
+            r["dynamic_baseline_duration_s"] = dyn_base_dur_s
+            r["ema3_rate_per_hour"] = ema3_r
+            r["green_days_30d"] = n_g30
+            r["total_green_days"] = total_green
+            r["baseline_phase"] = phase
+            r["baseline_phase_label"] = phase_names[phase]
+            r["quality_tier"] = "green" if wh >= 12.0 else ("yellow" if wh >= 4.0 else "red")
+            r["ratio_vs_self"] = rel_self
+            r["ratio_vs_group"] = rel_pop
+            r["norm_24h_duration_s"] = norm_24h_sec
+            r["whistle_tier"] = w_tier
+            r["c_ref_level"] = c_lvl
+            rows.append(r)
+
         valid_days = [x for x in dlist if x["wear_hours"] >= 4.0] or dlist
+        first_valid = valid_days[0]
+        latest = valid_days[-1]
+        lat_rate = latest["rate_per_hour"] if latest["rate_per_hour"] is not None else 0.0
+        cur_base = latest["dynamic_baseline_rate"]
         avg_cnt = round(sum(x["scratch_count"] for x in valid_days) / len(valid_days), 1)
         avg_dur = round(sum(x["scratch_duration_s"] for x in valid_days) / len(valid_days), 1)
         max_single = round(max((x["max_scratch_duration_s"] for x in dlist), default=0.0), 1)
-        latest = valid_days[-1]
-        lat_rate = latest["rate_per_hour"] if latest["rate_per_hour"] is not None else 0.0
         dog_baselines.append({
             "dog_key": dkey,
             "site": dlist[0]["site"],
             "dog_name": dlist[0]["dog_name"],
             "days": len(dlist),
-            "valid_days": len(drates),
-            "median_rate_per_hour": med_r,
-            "mean_rate_per_hour": mean_r,
+            "valid_days": len(valid_days),
+            "green_days": latest["total_green_days"],
+            "baseline_phase": latest["baseline_phase"],
+            "baseline_phase_label": latest["baseline_phase_label"],
+            "initial_baseline_rate": first_valid["dynamic_baseline_rate"],
+            "median_rate_per_hour": cur_base,  # 当前最新动态个体基线 (次/h)
+            "current_baseline_count_24h": round(cur_base * 24.0, 1),
+            "mean_rate_per_hour": round(sum((x["rate_per_hour"] or 0.0) for x in valid_days) / len(valid_days), 3),
             "avg_daily_count": avg_cnt,
             "avg_daily_duration_s": avg_dur,
             "max_single_duration_s": max_single,
             "latest_date": latest["date"],
             "latest_count": latest["scratch_count"],
             "latest_duration_s": latest["scratch_duration_s"],
+            "latest_norm_24h_duration_s": latest["norm_24h_duration_s"],
             "latest_rate_per_hour": lat_rate,
-            "ratio_vs_self": round(lat_rate / med_r, 2) if med_r > 0.05 else None,
-            "ratio_vs_group": round(lat_rate / _POP_HEALTHY_RATE_PER_H, 2),
+            "latest_whistle_tier": latest["whistle_tier"],
+            "latest_c_level": latest["c_ref_level"],
+            "ratio_vs_self": latest["ratio_vs_self"],
+            "ratio_vs_group": latest["ratio_vs_group"] if latest["ratio_vs_group"] is not None else 0.0,
+            "hourly_counts": agg_hourly,
+            "dur_buckets": agg_buckets,
+            "burst_pct": round((tot_clusters / tot_sc) * 100.0, 1) if tot_sc > 0 else 0.0,
+            "night_pct": round((tot_night / tot_sc) * 100.0, 1) if tot_sc > 0 else 0.0,
         })
-    dog_baselines.sort(key=lambda x: x["median_rate_per_hour"], reverse=True)
+
+    valid_rates = [r["rate_per_hour"] for r in rows if r["rate_per_hour"] is not None and r["wear_hours"] >= 4.0]
+    group_baseline = {
+        "healthy_ref_rate_per_hour": _POP_HEALTHY_RATE_PER_H,
+        "healthy_ref_count_24h": 15.6,
+        "healthy_ref_duration_s_24h": 113.0,
+        "cohort_median_rate_per_hour": _quantile(valid_rates, 0.5),
+        "cohort_mean_rate_per_hour": round(sum(valid_rates) / len(valid_rates), 3) if valid_rates else 0.0,
+        "cohort_p75_rate_per_hour": _quantile(valid_rates, 0.75),
+        "valid_dog_days": len(valid_rates),
+        "whistle_c_reference": _WHISTLE_C_REFERENCE,
+    }
+    dog_baselines.sort(key=lambda x: (x["latest_rate_per_hour"], x["median_rate_per_hour"]), reverse=True)
     return {
         "model": model,
         "group_baseline": group_baseline,

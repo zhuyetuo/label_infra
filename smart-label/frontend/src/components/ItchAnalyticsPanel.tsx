@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { Empty, Segmented, Space, Spin, Table, Tag, Tooltip, Typography } from "antd";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Checkbox, Empty, Segmented, Space, Spin, Table, Tag, Tooltip, Typography } from "antd";
 import request from "@/utils/request";
 
 const { Text } = Typography;
@@ -13,8 +13,25 @@ export interface ItchDailyRow {
   scratch_duration_s: number;
   max_scratch_duration_s: number;
   night_count: number;
+  cluster_count?: number;
+  hourly_counts?: number[];
+  dur_buckets?: [number, number, number];
   wear_hours: number;
   rate_per_hour: number | null;
+  dynamic_baseline_rate?: number;
+  dynamic_baseline_count?: number;
+  dynamic_baseline_duration_s?: number;
+  ema3_rate_per_hour?: number;
+  green_days_30d?: number;
+  total_green_days?: number;
+  baseline_phase?: number;
+  baseline_phase_label?: string;
+  quality_tier?: "green" | "yellow" | "red";
+  ratio_vs_self?: number | null;
+  ratio_vs_group?: number | null;
+  norm_24h_duration_s?: number;
+  whistle_tier?: string;
+  c_ref_level?: string;
 }
 
 export interface ItchDogBaseline {
@@ -23,7 +40,12 @@ export interface ItchDogBaseline {
   dog_name: string;
   days: number;
   valid_days: number;
+  green_days?: number;
+  baseline_phase?: number;
+  baseline_phase_label?: string;
+  initial_baseline_rate?: number;
   median_rate_per_hour: number;
+  current_baseline_count_24h?: number;
   mean_rate_per_hour: number;
   avg_daily_count: number;
   avg_daily_duration_s: number;
@@ -31,15 +53,24 @@ export interface ItchDogBaseline {
   latest_date: string;
   latest_count: number;
   latest_duration_s: number;
+  latest_norm_24h_duration_s?: number;
   latest_rate_per_hour: number;
+  latest_whistle_tier?: string;
+  latest_c_level?: string;
   ratio_vs_self: number | null;
   ratio_vs_group: number;
+  hourly_counts?: number[];
+  dur_buckets?: [number, number, number];
+  burst_pct?: number;
+  night_pct?: number;
 }
 
 export interface ItchAnalyticsResp {
   model: string;
   group_baseline: {
     healthy_ref_rate_per_hour: number;
+    healthy_ref_count_24h?: number;
+    healthy_ref_duration_s_24h?: number;
     cohort_median_rate_per_hour: number;
     cohort_mean_rate_per_hour: number;
     cohort_p75_rate_per_hour: number;
@@ -56,11 +87,76 @@ const SITE_SHORT: Record<string, string> = {
   yingpeng: "影棚",
 };
 
-const METRIC_META: Record<MetricKey, { label: string; unit: string; color: string }> = {
-  rate_per_hour: { label: "每小时抓挠", unit: "次/h", color: "#52c41a" },
-  scratch_count: { label: "抓挠次数", unit: "次", color: "#ff7875" },
-  scratch_duration_s: { label: "抓挠总时长", unit: "s", color: "#faad14" },
-  max_scratch_duration_s: { label: "最长单次", unit: "s", color: "#b37feb" },
+const C_COLOR: Record<string, { fg: string; bg: string; bd: string }> = {
+  C0: { fg: "#73d13d", bg: "rgba(82,196,26,0.16)", bd: "rgba(115,209,61,0.5)" },
+  C1: { fg: "#ffc53d", bg: "rgba(250,173,20,0.18)", bd: "rgba(255,197,61,0.55)" },
+  C2: { fg: "#ff7875", bg: "rgba(255,77,79,0.20)", bd: "rgba(255,120,117,0.6)" },
+};
+
+// Whistle 百万犬 4 档 ↔ 我方 C0/C1/C2 全单位阈值体系
+const METRIC_THRESHOLDS: Record<
+  MetricKey,
+  {
+    label: string;
+    unit: string;
+    lineColor: string;
+    popLine: number;
+    popLabel: string;
+    c1Line: number;
+    c2Line: number;
+    c0Text: string;
+    c1Text: string;
+    c2Text: string;
+  }
+> = {
+  rate_per_hour: {
+    label: "抓挠频率",
+    unit: "次/h",
+    lineColor: "#4096ff",
+    popLine: 0.65,
+    popLabel: "Whistle健康基线 0.65次/h (≈16次/天)",
+    c1Line: 1.0,
+    c2Line: 1.8,
+    c0Text: "C0 正常 (<1.0/h)",
+    c1Text: "C1 轻度 (1.0~1.8/h)",
+    c2Text: "C2 异常 (≥1.8/h)",
+  },
+  scratch_count: {
+    label: "每日次数",
+    unit: "次",
+    lineColor: "#36cfc9",
+    popLine: 15.6,
+    popLabel: "Whistle健康折算 16次/24h (0.65/h)",
+    c1Line: 24,
+    c2Line: 43,
+    c0Text: "C0 正常 (<24次)",
+    c1Text: "C1 轻度 (24~43次)",
+    c2Text: "C2 异常 (≥43次)",
+  },
+  scratch_duration_s: {
+    label: "抓挠总时长",
+    unit: "s",
+    lineColor: "#faad14",
+    popLine: 113,
+    popLabel: "Whistle健康两档上界 113s/天",
+    c1Line: 114,
+    c2Line: 315,
+    c0Text: "C0 正常 (Whistle①② ≤113s)",
+    c1Text: "C1 轻度 (Whistle③ 114~315s)",
+    c2Text: "C2 异常 (Whistle④ >315s)",
+  },
+  max_scratch_duration_s: {
+    label: "最长单次",
+    unit: "s",
+    lineColor: "#b37feb",
+    popLine: 12,
+    popLabel: "常规短挠参考 12s",
+    c1Line: 18,
+    c2Line: 60,
+    c0Text: "C0 常规 (<18s)",
+    c1Text: "C1 偏长 (18~60s)",
+    c2Text: "C2 红旗狂挠 (≥60s)",
+  },
 };
 
 export default function ItchAnalyticsPanel({
@@ -77,6 +173,27 @@ export default function ItchAnalyticsPanel({
   const [selectedDog, setSelectedDog] = useState<string>("");
   const [metric, setMetric] = useState<MetricKey>("rate_per_hour");
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [showSelfBase, setShowSelfBase] = useState(true);
+  const [showPopBase, setShowPopBase] = useState(true);
+  const [showEma3, setShowEma3] = useState(true);
+
+  const chartBoxRef = useRef<HTMLDivElement | null>(null);
+  const [chartSize, setChartSize] = useState<{ w: number; h: number }>({ w: 860, h: 280 });
+
+  useEffect(() => {
+    const el = chartBoxRef.current;
+    if (!el) return;
+    const update = () => {
+      const r = el.getBoundingClientRect();
+      if (r.width > 120 && r.height > 120) {
+        setChartSize({ w: Math.round(r.width), h: Math.round(r.height) });
+      }
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [data, selectedDog]);
 
   useEffect(() => {
     let alive = true;
@@ -121,212 +238,650 @@ export default function ItchAnalyticsPanel({
       .sort((a, b) => a.date.localeCompare(b.date));
   }, [data, activeDogKey]);
 
-  const filteredRows = useMemo(() => {
-    const list = data?.daily_rows ?? [];
-    return siteFilter === "__all" ? list : list.filter((r) => r.site === siteFilter);
-  }, [data, siteFilter]);
-
-  const maxDayRow = useMemo(() => {
-    let best: ItchDailyRow | null = null;
-    for (const r of filteredRows) {
-      if (!best || r.scratch_count > best.scratch_count) best = r;
+  const levelCounts = useMemo(() => {
+    let c0 = 0, c1 = 0, c2 = 0;
+    for (const d of filteredDogs) {
+      if (d.latest_c_level === "C2") c2++;
+      else if (d.latest_c_level === "C1") c1++;
+      else c0++;
     }
-    return best;
-  }, [filteredRows]);
-
-  const alertDogsCount = useMemo(
-    () => filteredDogs.filter((d) => d.ratio_vs_self != null && d.ratio_vs_self >= 2.0 && d.latest_count >= 5).length,
-    [filteredDogs],
-  );
+    return { c0, c1, c2 };
+  }, [filteredDogs]);
 
   if (loading && !data) {
     return (
-      <div style={{ textAlign: "center", padding: "48px 0" }}>
-        <Spin tip="正在汇总全部已缓存日期的瘙痒数据..." />
+      <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <Spin tip="正在计算逐日动态个体基线与 Whistle / C0-C2 分布..." />
       </div>
     );
   }
   if (!data || filteredDogs.length === 0) {
-    return <Empty description="当前模型与场地筛选下暂无已缓存的瘙痒数据" style={{ padding: "36px 0" }} />;
+    return <Empty description="当前模型与场地筛选下暂无已缓存的瘙痒数据" style={{ margin: "auto" }} />;
   }
 
   const gb = data.group_baseline;
-  const meta = METRIC_META[metric];
+  const th = METRIC_THRESHOLDS[metric];
+  const focusRow: ItchDailyRow | null =
+    hoverIdx !== null && dogRows[hoverIdx]
+      ? dogRows[hoverIdx]
+      : dogRows.length > 0
+        ? dogRows[dogRows.length - 1]
+        : null;
 
-  const W = 900;
-  const H = 190;
-  const PL = 40;
-  const PR = 16;
-  const PT = 14;
-  const PB = 26;
+  // ── SVG 主趋势图坐标与动态基线序列 ──
+  const W = Math.max(420, chartSize.w);
+  const H = Math.max(210, chartSize.h);
+  const PL = 46;
+  const PR = 18;
+  const PT = 24;
+  const PB = 28;
   const cw = W - PL - PR;
   const ch = H - PT - PB;
+
   const vals = dogRows.map((r) => {
     const v = r[metric];
     return typeof v === "number" && Number.isFinite(v) ? v : 0;
   });
-  const selfRef = metric === "rate_per_hour" ? (activeBaseline?.median_rate_per_hour ?? 0) : 0;
-  const groupRef = metric === "rate_per_hour" ? gb.healthy_ref_rate_per_hour : 0;
-  const yMax = Math.max(1, ...vals, selfRef, groupRef) * 1.15;
-  const xAt = (i: number) => (dogRows.length <= 1 ? PL + cw / 2 : PL + (i / (dogRows.length - 1)) * cw);
-  const yAt = (v: number) => PT + ch - (Math.max(0, v) / yMax) * ch;
-  const linePath = dogRows.map((r, i) => `${i === 0 ? "M" : "L"}${xAt(i).toFixed(1)},${yAt(vals[i]).toFixed(1)}`).join(" ");
-  const hoverRow = hoverIdx !== null ? dogRows[hoverIdx] : null;
-  const rateColor = (v: number | null) =>
-    v == null ? undefined : v >= gb.healthy_ref_rate_per_hour * 2 ? "#ff7875" : v >= gb.healthy_ref_rate_per_hour ? "#faad14" : "#95de64";
+  const dynSelfVals = dogRows.map((r) => {
+    if (metric === "rate_per_hour") return r.dynamic_baseline_rate ?? gb.healthy_ref_rate_per_hour;
+    if (metric === "scratch_count") return r.dynamic_baseline_count ?? (r.dynamic_baseline_rate ?? 0.65) * Math.max(r.wear_hours, 12);
+    if (metric === "scratch_duration_s") return r.dynamic_baseline_duration_s ?? 113;
+    return 0;
+  });
+  const emaVals = dogRows.map((r) => r.ema3_rate_per_hour ?? r.rate_per_hour ?? 0);
 
-  const summaryTip = (
-    <div style={{ fontSize: 12, lineHeight: 1.7 }}>
-      <div>群体健康参考：{gb.healthy_ref_rate_per_hour} 次/h</div>
-      <div>本群中位 {gb.cohort_median_rate_per_hour} · 均值 {gb.cohort_mean_rate_per_hour} · P75 {gb.cohort_p75_rate_per_hour} 次/h</div>
-      <div>有效狗天 {gb.valid_dog_days}（佩戴 ≥4h 才计入基线）</div>
-      {maxDayRow && <div>单日最高：{maxDayRow.dog_name} {maxDayRow.date} {maxDayRow.scratch_count} 次</div>}
-    </div>
-  );
+  const yMax = Math.max(
+    th.c2Line * 1.15,
+    ...vals,
+    ...(showSelfBase && metric !== "max_scratch_duration_s" ? dynSelfVals : [0]),
+    showPopBase ? th.popLine * 1.2 : 0,
+  ) * 1.14;
+
+  const xAt = (i: number) => (dogRows.length <= 1 ? PL + cw / 2 : PL + (i / (dogRows.length - 1)) * cw);
+  const yAt = (v: number) => PT + ch - (Math.max(0, Math.min(v, yMax)) / yMax) * ch;
+
+  const mainPath = dogRows.map((_, i) => `${i === 0 ? "M" : "L"}${xAt(i).toFixed(1)},${yAt(vals[i]).toFixed(1)}`).join(" ");
+  const areaPath =
+    dogRows.length > 1
+      ? `${mainPath} L${xAt(dogRows.length - 1).toFixed(1)},${(PT + ch).toFixed(1)} L${xAt(0).toFixed(1)},${(PT + ch).toFixed(1)} Z`
+      : "";
+  const selfPath = dogRows.map((_, i) => `${i === 0 ? "M" : "L"}${xAt(i).toFixed(1)},${yAt(dynSelfVals[i]).toFixed(1)}`).join(" ");
+  const emaPath = dogRows.map((_, i) => `${i === 0 ? "M" : "L"}${xAt(i).toFixed(1)},${yAt(emaVals[i]).toFixed(1)}`).join(" ");
+
+  const pointColor = (r: ItchDailyRow) => {
+    const c = r.c_ref_level || "C0";
+    return C_COLOR[c]?.fg || "#73d13d";
+  };
+
+  // Whistle 4 档标尺定位（按 0 ~ 420 秒/24h 折算线性/分段映射）
+  const focusNormSec = focusRow
+    ? (focusRow.norm_24h_duration_s ?? Math.round((focusRow.rate_per_hour ?? 0) * 24 * 7.2))
+    : 0;
+  const whistlePtrPct = (() => {
+    const s = Math.max(0, focusNormSec);
+    if (s <= 52) return (s / 52) * 22;
+    if (s <= 113) return 22 + ((s - 52) / (113 - 52)) * 24;
+    if (s <= 315) return 46 + ((s - 113) / (315 - 113)) * 30;
+    return Math.min(98, 76 + ((Math.min(s, 900) - 315) / (900 - 315)) * 22);
+  })();
+
+  // 24h 柱状图数据（悬停某天看该天，否则看该犬全周期累计）
+  const hourlyArr =
+    (hoverIdx !== null && dogRows[hoverIdx]?.hourly_counts) ||
+    activeBaseline?.hourly_counts ||
+    new Array<number>(24).fill(0);
+  const maxHrCnt = Math.max(1, ...hourlyArr);
+
+  const buckets: [number, number, number] =
+    (hoverIdx !== null && dogRows[hoverIdx]?.dur_buckets) ||
+    activeBaseline?.dur_buckets ||
+    [0, 0, 0];
+  const bucketTot = Math.max(1, buckets[0] + buckets[1] + buckets[2]);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 8, height: "100%", minHeight: 0, flex: 1 }}>
-      {/* 一行概览：悬停看详细 */}
-      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 12 }}>
-        <Tooltip title={summaryTip}>
-          <Tag color="green" style={{ margin: 0, cursor: "help" }}>群体基线 {gb.healthy_ref_rate_per_hour} 次/h</Tag>
-        </Tooltip>
-        <Tag style={{ margin: 0 }}>{filteredDogs.length} 只 · {gb.valid_dog_days} 狗天</Tag>
-        {alertDogsCount > 0 ? (
-          <Tag color="warning" style={{ margin: 0 }}>{alertDogsCount} 只最新日 ≥2× 自身基线</Tag>
-        ) : (
-          <Tag color="success" style={{ margin: 0 }}>各犬均在基线内</Tag>
-        )}
+      {/* 顶部一行：Whistle 百万犬 4 档 ↔ C0/C1/C2 换算总览 */}
+      <div
+        style={{
+          flex: "none",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          flexWrap: "wrap",
+          padding: "4px 10px",
+          borderRadius: 6,
+          background: "rgba(255,255,255,0.025)",
+          border: "1px solid rgba(255,255,255,0.07)",
+          fontSize: 11.5,
+        }}
+      >
+        <Space size={8} wrap align="center">
+          <Text strong style={{ fontSize: 12, color: "#e6f4ff" }}>📏 Whistle 群体基准 ↔ C0/C1/C2 换算：</Text>
+          <Tag color="success" style={{ margin: 0 }}>
+            C0 正常：≤0.65 次/h · ≤16 次/天 · ≤113s/天（Whistle ①极少+②偶尔）
+          </Tag>
+          <Tag color="warning" style={{ margin: 0 }}>
+            C1 轻度：0.65~1.8 次/h · 16~43 次/天 · 114~315s/天（Whistle ③偏高）
+          </Tag>
+          <Tag color="error" style={{ margin: 0 }}>
+            C2 明显异常：&gt;1.8 次/h · &gt;43 次/天 · &gt;315s/天（Whistle ④重度）
+          </Tag>
+        </Space>
+        <Space size={6} wrap>
+          <Tooltip title={`本群实测 ${gb.valid_dog_days} 有效狗天：中位 ${gb.cohort_median_rate_per_hour} 次/h · 均值 ${gb.cohort_mean_rate_per_hour} 次/h · P75 ${gb.cohort_p75_rate_per_hour} 次/h`}>
+            <Tag style={{ margin: 0, cursor: "help" }}>
+              本群中位 {gb.cohort_median_rate_per_hour}/h（{gb.valid_dog_days}狗天）
+            </Tag>
+          </Tooltip>
+          {levelCounts.c2 > 0 && <Tag color="error" style={{ margin: 0, fontWeight: 600 }}>C2 异常 {levelCounts.c2} 只</Tag>}
+          {levelCounts.c1 > 0 && <Tag color="warning" style={{ margin: 0, fontWeight: 600 }}>C1 轻度 {levelCounts.c1} 只</Tag>}
+          <Tag color="success" style={{ margin: 0 }}>C0 正常 {levelCounts.c0} 只</Tag>
+        </Space>
       </div>
 
-      <div style={{ flex: 1, minHeight: 0, display: "grid", gridTemplateColumns: "240px 1fr", gap: 10 }}>
-        {/* 左：狗狗列表（按个体基线降序） */}
+      {/* 主体左右双栏 */}
+      <div style={{ flex: 1, minHeight: 0, display: "grid", gridTemplateColumns: "242px 1fr", gap: 10 }}>
+        {/* 左栏：各犬实时状态与动态基线排行（同时展示 次/h + 次数 + C等级） */}
         <div style={{ overflowY: "auto", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 6 }}>
           {filteredDogs.map((d) => {
             const isSel = d.dog_key === activeDogKey;
-            const warn = d.ratio_vs_self != null && d.ratio_vs_self >= 2.0 && d.latest_count >= 5;
+            const cl = d.latest_c_level || "C0";
+            const cc = C_COLOR[cl] || C_COLOR.C0;
             return (
-              <Tooltip
+              <div
                 key={d.dog_key}
-                placement="right"
-                title={
-                  <div style={{ fontSize: 12, lineHeight: 1.7 }}>
-                    <div>日均 {d.avg_daily_count} 次 / {Math.round(d.avg_daily_duration_s)}s · 最长单次 {d.max_single_duration_s}s</div>
-                    <div>最新 {d.latest_date}：{d.latest_count} 次（自身 {d.ratio_vs_self ?? "-"}× · 群体 {d.ratio_vs_group}×）</div>
-                    <div>有效天数 {d.valid_days}/{d.days}</div>
-                  </div>
-                }
+                onClick={() => { setSelectedDog(d.dog_key); setHoverIdx(null); }}
+                style={{
+                  cursor: "pointer",
+                  padding: "6px 8px",
+                  marginBottom: 4,
+                  borderRadius: 6,
+                  background: isSel ? "rgba(22,119,255,0.20)" : "rgba(255,255,255,0.015)",
+                  border: isSel ? "1px solid #1677ff" : "1px solid rgba(255,255,255,0.05)",
+                  borderLeft: `3px solid ${isSel ? "#1677ff" : cc.fg}`,
+                }}
               >
-                <div
-                  onClick={() => { setSelectedDog(d.dog_key); setHoverIdx(null); }}
-                  style={{
-                    cursor: "pointer",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    padding: "6px 8px",
-                    marginBottom: 2,
-                    borderRadius: 6,
-                    background: isSel ? "rgba(22,119,255,0.18)" : "transparent",
-                    borderLeft: `3px solid ${isSel ? "#1677ff" : warn ? "#faad14" : "transparent"}`,
-                  }}
-                >
-                  <Space size={6}>
-                    <span style={{ fontSize: 10, color: d.site === "bolangwang" ? "#69b1ff" : "#b37feb" }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                  <Space size={5}>
+                    <span style={{ fontSize: 10.5, color: d.site === "bolangwang" ? "#69b1ff" : "#b37feb" }}>
                       {SITE_SHORT[d.site] ?? d.site}
                     </span>
-                    <Text strong={isSel} style={{ fontSize: 13 }}>{d.dog_name}</Text>
+                    <Text strong style={{ fontSize: 13 }}>{d.dog_name}</Text>
                   </Space>
-                  <span style={{ fontSize: 12, fontWeight: 600, color: rateColor(d.median_rate_per_hour) }}>
-                    {d.median_rate_per_hour}
+                  <span
+                    style={{
+                      fontSize: 10.5,
+                      fontWeight: 700,
+                      padding: "0 5px",
+                      borderRadius: 4,
+                      color: cc.fg,
+                      background: cc.bg,
+                      border: `1px solid ${cc.bd}`,
+                    }}
+                  >
+                    {cl}
                   </span>
                 </div>
-              </Tooltip>
+                <div style={{ marginTop: 3, display: "flex", justifyContent: "space-between", fontSize: 11.5 }}>
+                  <span style={{ color: cc.fg, fontWeight: 600 }}>
+                    最新 {d.latest_rate_per_hour}/h · {d.latest_count}次
+                  </span>
+                  <span style={{ color: "rgba(255,255,255,0.55)", fontSize: 11 }}>
+                    基线 {d.median_rate_per_hour}/h
+                  </span>
+                </div>
+              </div>
             );
           })}
         </div>
 
-        {/* 右：选中狗的趋势 + 明细 */}
+        {/* 右栏：数据可视化主舞台（占 ~78% 高度） + 底部紧凑明细表（占 ~22% 高度） */}
         {activeBaseline ? (
-          <div style={{ display: "flex", flexDirection: "column", gap: 6, minHeight: 0 }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-              <Space size={10} wrap>
-                <Text strong style={{ fontSize: 15 }}>{activeBaseline.dog_name}</Text>
-                <span style={{ fontSize: 12 }}>
-                  个体基线 <b style={{ color: "#69b1ff" }}>{activeBaseline.median_rate_per_hour}</b> 次/h
-                </span>
-                <span style={{ fontSize: 12, opacity: 0.75 }}>
-                  日均 {activeBaseline.avg_daily_count} 次 · {Math.round(activeBaseline.avg_daily_duration_s)}s · 最长 {activeBaseline.max_single_duration_s}s
-                </span>
-              </Space>
-              <Segmented
-                size="small"
-                value={metric}
-                onChange={(v) => setMetric(v as MetricKey)}
-                options={[
-                  { label: "次/h", value: "rate_per_hour" },
-                  { label: "次数", value: "scratch_count" },
-                  { label: "总时长", value: "scratch_duration_s" },
-                  { label: "最长单次", value: "max_scratch_duration_s" },
-                ]}
-              />
+          <div style={{ display: "flex", flexDirection: "column", gap: 8, minHeight: 0, overflow: "hidden" }}>
+            {/* 可视化第一层：双标尺定位仪表（左：Whistle 4档×C0/C1/C2 游标尺；右：逐日动态个体基线演进卡） */}
+            <div style={{ flex: "none", display: "grid", gridTemplateColumns: "1.25fr 1fr", gap: 8 }}>
+              {/* 尺子① Whistle 4 档彩色定位尺 */}
+              <div
+                style={{
+                  padding: "7px 12px",
+                  borderRadius: 8,
+                  border: "1px solid rgba(255,255,255,0.09)",
+                  background: "rgba(255,255,255,0.02)",
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5, marginBottom: 6 }}>
+                  <span>
+                    <b>尺子① 群体 Whistle 定位</b>
+                    {focusRow && (
+                      <span style={{ marginLeft: 8, opacity: 0.85 }}>
+                        （{focusRow.date.slice(5)}：<b>{focusRow.rate_per_hour ?? 0} 次/h</b> · <b>{focusRow.scratch_count} 次</b> · 24h折算 <b>{Math.round(focusNormSec)}s</b>）
+                      </span>
+                    )}
+                  </span>
+                  {focusRow && (
+                    <span style={{ fontWeight: 700, color: pointColor(focusRow) }}>
+                      {focusRow.whistle_tier} → {focusRow.c_ref_level}
+                    </span>
+                  )}
+                </div>
+                <div style={{ position: "relative", paddingTop: 7 }}>
+                  {/* 游标指针 */}
+                  <div
+                    style={{
+                      position: "absolute",
+                      left: `${whistlePtrPct}%`,
+                      top: 0,
+                      transform: "translateX(-50%)",
+                      transition: "left 0.18s ease",
+                      color: focusRow ? pointColor(focusRow) : "#fff",
+                      fontSize: 11,
+                      lineHeight: 1,
+                      fontWeight: 900,
+                    }}
+                  >
+                    ▼
+                  </div>
+                  <div style={{ display: "flex", height: 22, borderRadius: 5, overflow: "hidden", fontSize: 10.5, fontWeight: 600 }}>
+                    <div style={{ width: "22%", background: "rgba(82,196,26,0.22)", borderRight: "1px solid rgba(255,255,255,0.15)", display: "flex", alignItems: "center", justifyContent: "center", color: "#95de64" }}>
+                      C0 ①极少 &lt;52s
+                    </div>
+                    <div style={{ width: "24%", background: "rgba(82,196,26,0.34)", borderRight: "2px dashed #36cfc9", display: "flex", alignItems: "center", justifyContent: "center", color: "#b7eb8f" }}>
+                      C0 ②偶尔 ≤0.65/h(16次)
+                    </div>
+                    <div style={{ width: "30%", background: "rgba(250,173,20,0.25)", borderRight: "1px solid rgba(255,255,255,0.15)", display: "flex", alignItems: "center", justifyContent: "center", color: "#ffd666" }}>
+                      C1 ③偏高 0.65~1.8/h(16~43次)
+                    </div>
+                    <div style={{ width: "24%", background: "rgba(255,77,79,0.26)", display: "flex", alignItems: "center", justifyContent: "center", color: "#ff9c6e" }}>
+                      C2 ④重度 &gt;1.8/h(&gt;43次)
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* 尺子② 动态个体基线实时演进 */}
+              <div
+                style={{
+                  padding: "7px 12px",
+                  borderRadius: 8,
+                  border: "1px solid rgba(255,255,255,0.09)",
+                  background: "rgba(255,255,255,0.02)",
+                  display: "flex",
+                  flexDirection: "column",
+                  justifyContent: "space-between",
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5 }}>
+                  <span><b>尺子② 动态个体基线</b>（随每日绿灯≥12h贝叶斯/30天滑动更新）</span>
+                  <Tag color="blue" style={{ margin: 0, fontSize: 10.5 }}>
+                    {focusRow?.baseline_phase_label || activeBaseline.baseline_phase_label}
+                  </Tag>
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginTop: 4, fontSize: 12 }}>
+                  <span>
+                    演进：<span style={{ opacity: 0.7 }}>首日 {activeBaseline.initial_baseline_rate ?? 0.65}/h</span>
+                    {" → "}
+                    <b style={{ color: "#69b1ff", fontSize: 14 }}>
+                      {focusRow?.dynamic_baseline_rate ?? activeBaseline.median_rate_per_hour} 次/h
+                    </b>
+                    <span style={{ opacity: 0.75, fontSize: 11 }}>
+                      （约 {focusRow?.dynamic_baseline_count ?? activeBaseline.current_baseline_count_24h ?? "-"} 次/天）
+                    </span>
+                  </span>
+                  {focusRow && (
+                    <span style={{ fontSize: 11.5 }}>
+                      相对自身 <b style={{ color: (focusRow.ratio_vs_self ?? 1) >= 1.8 ? "#ff7875" : "#95de64" }}>{focusRow.ratio_vs_self ?? "-"}×</b>
+                      {" · "}
+                      群体 <b style={{ color: (focusRow.ratio_vs_group ?? 1) >= 2.0 ? "#faad14" : "#95de64" }}>{focusRow.ratio_vs_group ?? "-"}×</b>
+                    </span>
+                  )}
+                </div>
+              </div>
             </div>
 
-            <div style={{ position: "relative", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8 }}>
-              <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: 190, display: "block" }}>
-                {[0, 0.5, 1].map((frac) => {
-                  const y = PT + ch - frac * ch;
-                  return (
-                    <g key={frac}>
-                      <line x1={PL} y1={y} x2={W - PR} y2={y} stroke="rgba(255,255,255,0.07)" />
-                      <text x={PL - 6} y={y + 4} textAnchor="end" fontSize={10} fill="rgba(255,255,255,0.4)">
-                        {(yMax * frac).toFixed(metric === "rate_per_hour" ? 1 : 0)}
+            {/* 可视化第二层（主视觉核心，flex:1 占满主空间）：左侧全宽动态趋势大图 + 右侧 24h 节律与时长结构副图 */}
+            <div style={{ flex: 1, minHeight: 245, display: "grid", gridTemplateColumns: "1fr 255px", gap: 8 }}>
+              {/* 主趋势大图 */}
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  borderRadius: 8,
+                  border: "1px solid rgba(255,255,255,0.09)",
+                  background: "rgba(255,255,255,0.015)",
+                  padding: "6px 10px",
+                  minWidth: 0,
+                  minHeight: 0,
+                }}
+              >
+                <div style={{ flex: "none", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 4 }}>
+                  <Space size={8} wrap align="center">
+                    <Text strong style={{ fontSize: 14 }}>{activeBaseline.dog_name}</Text>
+                    <span style={{ fontSize: 11.5, color: th.lineColor, fontWeight: 600 }}>● 当日{th.label}</span>
+                    {metric !== "max_scratch_duration_s" && (
+                      <Checkbox checked={showSelfBase} onChange={(e) => setShowSelfBase(e.target.checked)} style={{ fontSize: 11.5 }}>
+                        <span style={{ color: "#91caff" }}>━ 动态个体基线</span>
+                      </Checkbox>
+                    )}
+                    {metric === "rate_per_hour" && (
+                      <Checkbox checked={showEma3} onChange={(e) => setShowEma3(e.target.checked)} style={{ fontSize: 11.5 }}>
+                        <span style={{ color: "#ffc069" }}>┄ 3日平滑</span>
+                      </Checkbox>
+                    )}
+                    <Checkbox checked={showPopBase} onChange={(e) => setShowPopBase(e.target.checked)} style={{ fontSize: 11.5 }}>
+                      <span style={{ color: "#5cdbd3" }}>┈ Whistle群体线</span>
+                    </Checkbox>
+                  </Space>
+                  <Segmented
+                    size="small"
+                    value={metric}
+                    onChange={(v) => setMetric(v as MetricKey)}
+                    options={[
+                      { label: "频率 (次/h)", value: "rate_per_hour" },
+                      { label: "次数 (次/天)", value: "scratch_count" },
+                      { label: "总时长 (秒/Whistle)", value: "scratch_duration_s" },
+                      { label: "最长单次 (秒)", value: "max_scratch_duration_s" },
+                    ]}
+                  />
+                </div>
+
+                <div ref={chartBoxRef} style={{ flex: 1, minHeight: 0, position: "relative", width: "100%" }}>
+                  <svg width={W} height={H} viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "100%", display: "block" }}>
+                    <defs>
+                      <linearGradient id="itchAreaGrad" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stopColor={th.lineColor} stopOpacity={0.30} />
+                        <stop offset="100%" stopColor={th.lineColor} stopOpacity={0.02} />
+                      </linearGradient>
+                    </defs>
+
+                    {/* C2 / C1 / C0 背景分区色带 */}
+                    {yMax > th.c2Line && (
+                      <rect x={PL} y={PT} width={cw} height={Math.max(0, yAt(th.c2Line) - PT)} fill="rgba(255,77,79,0.07)" />
+                    )}
+                    {yMax > th.c1Line && (
+                      <rect
+                        x={PL}
+                        y={yAt(Math.min(yMax, th.c2Line))}
+                        width={cw}
+                        height={Math.max(0, yAt(th.c1Line) - yAt(Math.min(yMax, th.c2Line)))}
+                        fill="rgba(250,173,20,0.07)"
+                      />
+                    )}
+                    <rect
+                      x={PL}
+                      y={yAt(Math.min(yMax, th.c1Line))}
+                      width={cw}
+                      height={Math.max(0, PT + ch - yAt(Math.min(yMax, th.c1Line)))}
+                      fill="rgba(82,196,26,0.055)"
+                    />
+
+                    {/* 右侧 C0 / C1 / C2 分区角标 */}
+                    <text x={W - PR - 4} y={PT + ch - 5} textAnchor="end" fontSize={10.5} fill="rgba(149,222,100,0.65)">
+                      {th.c0Text}
+                    </text>
+                    {yMax > th.c1Line && (
+                      <text x={W - PR - 4} y={yAt(th.c1Line) - 4} textAnchor="end" fontSize={10.5} fill="rgba(255,214,102,0.75)">
+                        {th.c1Text}
                       </text>
-                    </g>
-                  );
-                })}
-                {groupRef > 0 && (
-                  <line x1={PL} y1={yAt(groupRef)} x2={W - PR} y2={yAt(groupRef)} stroke="#52c41a" strokeDasharray="5,4" />
-                )}
-                {selfRef > 0 && (
-                  <line x1={PL} y1={yAt(selfRef)} x2={W - PR} y2={yAt(selfRef)} stroke="#4096ff" strokeDasharray="4,3" />
-                )}
-                {dogRows.length > 1 && <path d={linePath} fill="none" stroke={meta.color} strokeWidth={2} />}
-                {dogRows.map((r, i) => {
-                  const x = xAt(i);
-                  const showTick = dogRows.length <= 16 || i % Math.ceil(dogRows.length / 12) === 0 || i === dogRows.length - 1;
-                  return (
-                    <g
-                      key={r.date}
-                      style={{ cursor: "pointer" }}
-                      onMouseEnter={() => setHoverIdx(i)}
-                      onMouseLeave={() => setHoverIdx(null)}
-                      onClick={() => onJumpDayDog?.(r.date, r.dog_key)}
-                    >
-                      <rect x={x - 12} y={PT} width={24} height={ch} fill="transparent" />
-                      <circle cx={x} cy={yAt(vals[i])} r={hoverIdx === i ? 5 : 3} fill={meta.color} stroke="#141414" strokeWidth={1} />
-                      {showTick && (
-                        <text x={x} y={H - 8} textAnchor="middle" fontSize={10} fill="rgba(255,255,255,0.45)">{r.date.slice(5)}</text>
-                      )}
-                    </g>
-                  );
-                })}
-              </svg>
-              {metric === "rate_per_hour" && (
-                <div style={{ position: "absolute", left: 46, top: 4, fontSize: 10.5, opacity: 0.7 }}>
-                  <span style={{ color: "#69b1ff" }}>— 个体</span>　<span style={{ color: "#73d13d" }}>— 群体</span>
+                    )}
+                    {yMax > th.c2Line && (
+                      <text x={W - PR - 4} y={yAt(th.c2Line) - 4} textAnchor="end" fontSize={10.5} fill="rgba(255,156,110,0.8)">
+                        {th.c2Text}
+                      </text>
+                    )}
+
+                    {/* Y 轴网格线 */}
+                    {[0, 0.25, 0.5, 0.75, 1].map((frac) => {
+                      const y = PT + ch - frac * ch;
+                      const val = yMax * frac;
+                      return (
+                        <g key={frac}>
+                          <line x1={PL} y1={y} x2={W - PR} y2={y} stroke="rgba(255,255,255,0.07)" />
+                          <text x={PL - 6} y={y + 4} textAnchor="end" fontSize={11} fill="rgba(255,255,255,0.55)">
+                            {metric === "rate_per_hour" ? val.toFixed(1) : Math.round(val)}
+                          </text>
+                        </g>
+                      );
+                    })}
+
+                    {/* Whistle 群体健康基线 */}
+                    {showPopBase && th.popLine <= yMax && (
+                      <g>
+                        <line x1={PL} y1={yAt(th.popLine)} x2={W - PR} y2={yAt(th.popLine)} stroke="#36cfc9" strokeWidth={1.4} strokeDasharray="5,4" />
+                        <text x={PL + 6} y={yAt(th.popLine) - 4} fontSize={10.5} fill="#5cdbd3" fontWeight={600}>
+                          {th.popLabel}
+                        </text>
+                      </g>
+                    )}
+
+                    {/* 逐日实时演进的动态个体基线曲线 */}
+                    {showSelfBase && metric !== "max_scratch_duration_s" && dogRows.length > 0 && (
+                      <g>
+                        {dogRows.length > 1 && (
+                          <path d={selfPath} fill="none" stroke="#69b1ff" strokeWidth={1.8} strokeDasharray="6,3" />
+                        )}
+                        {dogRows.map((r, i) => (
+                          <circle
+                            key={`sb-${r.date}`}
+                            cx={xAt(i)}
+                            cy={yAt(dynSelfVals[i])}
+                            r={2.5}
+                            fill="#141414"
+                            stroke="#69b1ff"
+                            strokeWidth={1.5}
+                          />
+                        ))}
+                      </g>
+                    )}
+
+                    {/* 3 日指数平滑线 */}
+                    {showEma3 && metric === "rate_per_hour" && dogRows.length > 1 && (
+                      <path d={emaPath} fill="none" stroke="#ffc069" strokeWidth={1.5} strokeDasharray="3,3" />
+                    )}
+
+                    {/* 当日实测主面积 + 主折线 */}
+                    {areaPath && <path d={areaPath} fill="url(#itchAreaGrad)" />}
+                    {dogRows.length > 1 && <path d={mainPath} fill="none" stroke={th.lineColor} strokeWidth={2.5} />}
+
+                    {/* 实测数据点 + 双单位数值直标（同时看清 次/h 与 次数！） */}
+                    {dogRows.map((r, i) => {
+                      const x = xAt(i);
+                      const y = yAt(vals[i]);
+                      const pCol = pointColor(r);
+                      const isHov = hoverIdx === i;
+                      const showDate = dogRows.length <= 18 || i % Math.ceil(dogRows.length / 14) === 0 || i === dogRows.length - 1;
+                      const showValLabel = dogRows.length <= 16 || isHov || i === dogRows.length - 1 || i % Math.ceil(dogRows.length / 10) === 0;
+                      const primaryTxt =
+                        metric === "rate_per_hour"
+                          ? `${(r.rate_per_hour ?? 0).toFixed(2)}/h`
+                          : metric === "scratch_count"
+                            ? `${r.scratch_count}次`
+                            : `${Math.round(vals[i])}s`;
+                      const subTxt =
+                        metric === "rate_per_hour"
+                          ? `${r.scratch_count}次`
+                          : metric === "scratch_count"
+                            ? `${(r.rate_per_hour ?? 0).toFixed(1)}/h`
+                            : `${r.scratch_count}次`;
+
+                      return (
+                        <g
+                          key={r.date}
+                          style={{ cursor: "pointer" }}
+                          onMouseEnter={() => setHoverIdx(i)}
+                          onMouseLeave={() => setHoverIdx(null)}
+                          onClick={() => onJumpDayDog?.(r.date, r.dog_key)}
+                        >
+                          {isHov && <line x1={x} y1={PT} x2={x} y2={PT + ch} stroke="rgba(255,255,255,0.22)" strokeDasharray="2,2" />}
+                          <rect x={x - 16} y={PT} width={32} height={ch} fill="transparent" />
+                          <circle cx={x} cy={y} r={isHov ? 6 : 4.2} fill={pCol} stroke="#141414" strokeWidth={1.5} />
+                          {showValLabel && (
+                            <g pointerEvents="none">
+                              <text
+                                x={x}
+                                y={Math.max(PT + 11, y - (dogRows.length <= 14 ? 15 : 8))}
+                                textAnchor="middle"
+                                fontSize={11}
+                                fontWeight={700}
+                                fill={pCol}
+                              >
+                                {primaryTxt}
+                              </text>
+                              {dogRows.length <= 14 && (
+                                <text
+                                  x={x}
+                                  y={Math.max(PT + 21, y - 5)}
+                                  textAnchor="middle"
+                                  fontSize={9.5}
+                                  fill="rgba(255,255,255,0.68)"
+                                >
+                                  ({subTxt})
+                                </text>
+                              )}
+                            </g>
+                          )}
+                          {showDate && (
+                            <text x={x} y={H - 8} textAnchor="middle" fontSize={10.5} fill={isHov ? "#fff" : "rgba(255,255,255,0.55)"}>
+                              {r.date.slice(5)}
+                            </text>
+                          )}
+                        </g>
+                      );
+                    })}
+                  </svg>
+
+                  {/* 悬停浮窗详情 */}
+                  {hoverIdx !== null && dogRows[hoverIdx] && (() => {
+                    const hr = dogRows[hoverIdx];
+                    return (
+                      <div
+                        style={{
+                          position: "absolute",
+                          top: 6,
+                          left: 54,
+                          background: "rgba(18,18,18,0.93)",
+                          border: "1px solid rgba(255,255,255,0.22)",
+                          borderRadius: 6,
+                          padding: "6px 10px",
+                          fontSize: 11.5,
+                          lineHeight: 1.65,
+                          pointerEvents: "none",
+                        }}
+                      >
+                        <div style={{ fontWeight: 700, color: pointColor(hr) }}>
+                          {hr.date} · {hr.whistle_tier} → {hr.c_ref_level}（点击圆点看视频）
+                        </div>
+                        <div>
+                          实测：<b>{hr.rate_per_hour ?? "-"} 次/h</b> ｜ <b>{hr.scratch_count} 次</b> ｜ 总时长 <b>{Math.round(hr.scratch_duration_s)}s</b>（最长 {hr.max_scratch_duration_s}s）
+                        </div>
+                        <div style={{ color: "#91caff" }}>
+                          当日动态个体基线：<b>{hr.dynamic_baseline_rate} 次/h</b>（约 {hr.dynamic_baseline_count} 次/天 · 自身 {hr.ratio_vs_self ?? "-"}× · 群体 {hr.ratio_vs_group ?? "-"}×）
+                        </div>
+                        <div style={{ opacity: 0.72 }}>
+                          有效佩戴 {hr.wear_hours}h（累计 {hr.total_green_days} 绿灯天）· 夜间 {hr.night_count} 次 · 10min簇发 {hr.cluster_count ?? 0} 次
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
-              )}
-              {hoverRow && (
-                <div style={{ position: "absolute", top: 6, right: 10, background: "rgba(20,20,20,0.92)", border: "1px solid rgba(255,255,255,0.18)", borderRadius: 6, padding: "4px 8px", fontSize: 11.5, lineHeight: 1.6, pointerEvents: "none" }}>
-                  <div style={{ fontWeight: 700 }}>{hoverRow.date}</div>
-                  <div>{hoverRow.scratch_count} 次 · {Math.round(hoverRow.scratch_duration_s)}s · {hoverRow.rate_per_hour ?? "-"} 次/h</div>
-                  <div style={{ opacity: 0.7 }}>最长 {hoverRow.max_scratch_duration_s}s · 夜间 {hoverRow.night_count} 次 · 佩戴 {hoverRow.wear_hours}h</div>
+              </div>
+
+              {/* 右侧行为结构副图（24h昼夜分布 + 单次时长与簇发结构） */}
+              <div style={{ display: "flex", flexDirection: "column", gap: 8, minHeight: 0 }}>
+                {/* 副图 1：24 小时昼夜瘙痒节律 */}
+                <div
+                  style={{
+                    flex: 1,
+                    minHeight: 0,
+                    padding: "7px 10px",
+                    borderRadius: 8,
+                    border: "1px solid rgba(255,255,255,0.09)",
+                    background: "rgba(255,255,255,0.015)",
+                    display: "flex",
+                    flexDirection: "column",
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, marginBottom: 4 }}>
+                    <Text strong style={{ fontSize: 12 }}>
+                      🌙 24h 昼夜抓挠分布
+                    </Text>
+                    <span style={{ opacity: 0.65, fontSize: 10.5 }}>
+                      {hoverIdx !== null && dogRows[hoverIdx] ? dogRows[hoverIdx].date.slice(5) : `累计 ${activeBaseline.days} 天`}
+                    </span>
+                  </div>
+                  <div style={{ flex: 1, display: "flex", alignItems: "flex-end", gap: 2, paddingTop: 8, minHeight: 75 }}>
+                    {hourlyArr.map((cnt, h) => {
+                      const isNight = h >= 22 || h < 6;
+                      const pct = cnt > 0 ? Math.max(10, Math.round((cnt / maxHrCnt) * 100)) : 3;
+                      return (
+                        <Tooltip key={h} title={`${String(h).padStart(2, "0")}:00–${String(h + 1).padStart(2, "0")}:00：${cnt} 次${isNight ? "（夜间睡眠时段）" : ""}`}>
+                          <div style={{ flex: 1, height: "100%", display: "flex", flexDirection: "column", justifyContent: "flex-end", alignItems: "center" }}>
+                            <div
+                              style={{
+                                width: "100%",
+                                height: `${pct}%`,
+                                borderRadius: "2px 2px 0 0",
+                                background: cnt === 0 ? "rgba(255,255,255,0.06)" : isNight ? "#b37feb" : "#4096ff",
+                                transition: "height 0.15s ease",
+                              }}
+                            />
+                          </div>
+                        </Tooltip>
+                      );
+                    })}
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 9.5, opacity: 0.5, marginTop: 3 }}>
+                    <span>00h</span>
+                    <span>06h</span>
+                    <span>12h</span>
+                    <span>18h</span>
+                    <span>23h</span>
+                  </div>
+                  <div style={{ fontSize: 10.5, opacity: 0.72, marginTop: 2 }}>
+                    <span style={{ color: "#b37feb" }}>■ 夜间(22-06) {activeBaseline.night_pct ?? 0}%</span>
+                    {" · "}
+                    <span style={{ color: "#4096ff" }}>■ 白天 {(100 - (activeBaseline.night_pct ?? 0)).toFixed(1)}%</span>
+                  </div>
                 </div>
-              )}
+
+                {/* 副图 2：单次时长分布 & 簇发占比 */}
+                <div
+                  style={{
+                    flex: "none",
+                    padding: "7px 10px",
+                    borderRadius: 8,
+                    border: "1px solid rgba(255,255,255,0.09)",
+                    background: "rgba(255,255,255,0.015)",
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, marginBottom: 5 }}>
+                    <Text strong style={{ fontSize: 12 }}>⚡ 抓挠强度与簇发结构</Text>
+                    <span style={{ fontSize: 11, color: (activeBaseline.burst_pct ?? 0) >= 35 ? "#faad14" : "rgba(255,255,255,0.65)" }}>
+                      连续簇发 {activeBaseline.burst_pct ?? 0}%
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", height: 14, borderRadius: 4, overflow: "hidden", marginBottom: 5 }}>
+                    <Tooltip title={`轻短抓挠 (<5s)：${buckets[0]} 次`}>
+                      <div style={{ width: `${(buckets[0] / bucketTot) * 100}%`, background: "#52c41a" }} />
+                    </Tooltip>
+                    <Tooltip title={`中度抓挠 (5~15s)：${buckets[1]} 次`}>
+                      <div style={{ width: `${(buckets[1] / bucketTot) * 100}%`, background: "#faad14" }} />
+                    </Tooltip>
+                    <Tooltip title={`长段狂挠 (≥15s)：${buckets[2]} 次`}>
+                      <div style={{ width: `${(buckets[2] / bucketTot) * 100}%`, background: "#ff4d4f" }} />
+                    </Tooltip>
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10.5, opacity: 0.78 }}>
+                    <span style={{ color: "#95de64" }}>&lt;5s {buckets[0]}次</span>
+                    <span style={{ color: "#ffd666" }}>5~15s {buckets[1]}次</span>
+                    <span style={{ color: "#ff7875" }}>≥15s {buckets[2]}次</span>
+                  </div>
+                </div>
+              </div>
             </div>
 
-            <div style={{ flex: 1, minHeight: 0, overflow: "auto", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8 }}>
+            {/* 底部紧凑每日数据表（缩小至 ~145px 高度，退居辅助查阅角色） */}
+            <div style={{ flex: "none", height: 145, overflow: "auto", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8 }}>
               <Table
                 size="small"
                 sticky
@@ -335,22 +890,62 @@ export default function ItchAnalyticsPanel({
                 pagination={false}
                 onRow={(r) => ({ onDoubleClick: () => onJumpDayDog?.(r.date, r.dog_key), style: { cursor: "pointer" } })}
                 columns={[
-                  { title: "日期", dataIndex: "date", width: 100, render: (v: string) => v.slice(5) },
-                  { title: "次数", dataIndex: "scratch_count", width: 70, sorter: (a, b) => a.scratch_count - b.scratch_count },
-                  { title: "总时长", dataIndex: "scratch_duration_s", width: 80, sorter: (a, b) => a.scratch_duration_s - b.scratch_duration_s, render: (v: number) => `${Math.round(v)}s` },
+                  { title: "日期", dataIndex: "date", width: 72, render: (v: string) => v.slice(5) },
                   {
-                    title: "次/h",
-                    dataIndex: "rate_per_hour",
-                    width: 80,
-                    sorter: (a, b) => (a.rate_per_hour ?? -1) - (b.rate_per_hour ?? -1),
-                    render: (v: number | null) => <span style={{ color: rateColor(v), fontWeight: 600 }}>{v ?? "-"}</span>,
+                    title: "Whistle / C档",
+                    key: "wc",
+                    width: 128,
+                    render: (_: unknown, r: ItchDailyRow) => {
+                      const cl = r.c_ref_level || "C0";
+                      const cc = C_COLOR[cl];
+                      return cc ? (
+                        <span style={{ color: cc.fg, fontWeight: 600, fontSize: 11.5 }}>
+                          {cl} · {r.whistle_tier?.replace("Whistle", "W")}
+                        </span>
+                      ) : (
+                        <Text type="secondary" style={{ fontSize: 11 }}>{r.whistle_tier}</Text>
+                      );
+                    },
                   },
-                  { title: "最长单次", dataIndex: "max_scratch_duration_s", width: 85, render: (v: number) => `${v}s` },
-                  { title: "夜间", dataIndex: "night_count", width: 65 },
-                  { title: "佩戴", dataIndex: "wear_hours", width: 70, render: (v: number) => `${v}h` },
+                  {
+                    title: "频率 (次/h)",
+                    dataIndex: "rate_per_hour",
+                    width: 92,
+                    sorter: (a, b) => (a.rate_per_hour ?? -1) - (b.rate_per_hour ?? -1),
+                    render: (v: number | null, r: ItchDailyRow) => (
+                      <span style={{ color: pointColor(r), fontWeight: 700 }}>{v ?? "-"}</span>
+                    ),
+                  },
+                  {
+                    title: "次数",
+                    dataIndex: "scratch_count",
+                    width: 68,
+                    sorter: (a, b) => a.scratch_count - b.scratch_count,
+                    render: (v: number) => <b>{v}次</b>,
+                  },
+                  {
+                    title: "动态个体基线",
+                    dataIndex: "dynamic_baseline_rate",
+                    width: 118,
+                    render: (v: number | undefined, r: ItchDailyRow) => (
+                      <span style={{ color: "#91caff", fontSize: 11.5 }}>
+                        {v ?? "-"}/h <span style={{ opacity: 0.65 }}>({r.ratio_vs_self ?? "-"}×)</span>
+                      </span>
+                    ),
+                  },
+                  {
+                    title: "总时长",
+                    dataIndex: "scratch_duration_s",
+                    width: 78,
+                    sorter: (a, b) => a.scratch_duration_s - b.scratch_duration_s,
+                    render: (v: number) => `${Math.round(v)}s`,
+                  },
+                  { title: "最长单次", dataIndex: "max_scratch_duration_s", width: 78, render: (v: number) => `${v}s` },
+                  { title: "夜间", dataIndex: "night_count", width: 60 },
+                  { title: "佩戴", dataIndex: "wear_hours", width: 68, render: (v: number) => `${v}h` },
                   {
                     title: "",
-                    width: 60,
+                    width: 54,
                     render: (_: unknown, r: ItchDailyRow) => <a onClick={() => onJumpDayDog?.(r.date, r.dog_key)}>查看</a>,
                   },
                 ]}
@@ -364,3 +959,4 @@ export default function ItchAnalyticsPanel({
     </div>
   );
 }
+
