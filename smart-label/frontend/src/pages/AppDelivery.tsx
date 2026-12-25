@@ -1437,6 +1437,7 @@ export default function AppDelivery() {
       message.success(`已全局保存机位校准（${camCal.sessionKey}），正在刷新画面...`);
       locCacheRef.current.clear();
       blobUrlRef.current.clear();
+      setHealthReloadTick((n) => n + 1);
       setCamCal((o) => ({ ...o, open: false, saving: false }));
       if (vidModal.dog && vidModal.ev) {
         void openVideoFor(vidModal.dog, vidModal.ev, vidModal.list);
@@ -1448,37 +1449,64 @@ export default function AppDelivery() {
   };
   const [hiddenClips, setHiddenClips] = useState<{ key: string; date: string; site: string; dog_name: string; start_ts: number; start_time?: string; duration_s: number; reason?: string; hidden_at?: string; hidden_by?: string }[]>([]);
   const [hiddenModalOpen, setHiddenModalOpen] = useState<boolean>(false);
-  type DayHealthIssue = { site: string; filename: string; verdict: string; dark_frames?: number; sampled?: number; start_ts?: number; end_ts?: number; raw_cam?: string; real_cam?: string; error?: string | null };
-  type DayHealthCov = { site: string; real_cam: string; start_ts: number; end_ts: number; verdict: string };
-  const [dayHealth, setDayHealth] = useState<{ counts: { blank: number; partial: number; broken: number; ok: number }; issues: DayHealthIssue[]; coverage?: DayHealthCov[] } | null>(null);
+  type DayHealthIssue = { site: string; filename: string; verdict: string; dark_frames?: number; sampled?: number; start_ts?: number; end_ts?: number; raw_cam?: string; real_cam?: string; imu?: string; error?: string | null };
+  type DayHealthCov = { site: string; real_cam: string; imu?: string; start_ts: number; end_ts: number; verdict: string };
+  const [healthReloadTick, setHealthReloadTick] = useState<number>(0);
+  const [dayHealth, setDayHealth] = useState<{ date?: string; counts: { blank: number; partial: number; broken: number; ok: number }; issues: DayHealthIssue[]; coverage?: DayHealthCov[] } | null>(null);
+  const activeHealthDate = data?.date || selectedDate;
   useEffect(() => {
-    if (!selectedDate) { setDayHealth(null); return; }
+    if (!activeHealthDate) { setDayHealth(null); return; }
     let dead = false;
-    request.get<never, { counts: { blank: number; partial: number; broken: number; ok: number }; issues: DayHealthIssue[]; coverage?: DayHealthCov[] }>(
-      `/app-delivery/day-video-health?date=${encodeURIComponent(selectedDate)}&site=${encodeURIComponent(siteFilter || "__all")}`
-    ).then((r) => { if (!dead) setDayHealth(r); }).catch(() => { if (!dead) setDayHealth(null); });
+    request.get<never, { date?: string; counts: { blank: number; partial: number; broken: number; ok: number }; issues: DayHealthIssue[]; coverage?: DayHealthCov[] }>(
+      `/app-delivery/day-video-health?date=${encodeURIComponent(activeHealthDate)}&site=${encodeURIComponent(siteFilter || "__all")}`
+    ).then((r) => {
+      if (!dead) setDayHealth(r ? { ...r, date: r.date || activeHealthDate } : null);
+    }).catch(() => {
+      if (!dead) setDayHealth(null);
+    });
     return () => { dead = true; };
-  }, [selectedDate, siteFilter]);
-  const videoIssueOf = (site: string, imuStr: string | undefined, startTs: number): DayHealthIssue | undefined => {
-    if (!dayHealth) return undefined;
-    const room = currentRoomOfDog(imuStr);
-    if (room == null) return undefined;
-    const targetCam = `cam${room}`;
+  }, [activeHealthDate, siteFilter, healthReloadTick]);
+  const videoIssueOf = (site: string, imuStr: string | undefined, startTs: number, fallbackImus?: string[]): DayHealthIssue | undefined => {
+    // 严格校验 dayHealth 与当前展示的 data.date 完全同日，杜绝切日或从瘙痒分析返回时跨日期误标「未录制」
+    if (!dayHealth || !data?.date || dayHealth.date !== data.date) return undefined;
+    const room = currentRoomOfDog(imuStr) ?? currentRoomOfDog(fallbackImus?.[0]);
+    const targetCam = room != null ? `cam${room}` : null;
+    const dogImus = new Set<string>();
+    if (imuStr) dogImus.add(imuStr.toUpperCase());
+    for (const fi of fallbackImus ?? []) {
+      if (fi) dogImus.add(fi.toUpperCase());
+    }
+    if (!targetCam && dogImus.size === 0) return undefined;
+
+    const matchTarget = (realCam?: string, imuTag?: string) => {
+      if (targetCam && realCam === targetCam) return true;
+      if (!targetCam && imuTag && dogImus.has(imuTag.toUpperCase())) return true;
+      return false;
+    };
+
+    const siteCov = (dayHealth.coverage ?? []).filter((c) => c.site === site);
+    const hasHealthyCover = siteCov.some((c) =>
+      matchTarget(c.real_cam, c.imu) &&
+      (c.verdict === "ok" || c.verdict === "unscanned") &&
+      startTs >= c.start_ts - 5 && startTs <= c.end_ts + 15
+    );
+    if (hasHealthyCover) return undefined;
+
     const hit = dayHealth.issues?.find((it) =>
       it.site === site &&
-      it.real_cam === targetCam &&
+      matchTarget(it.real_cam, it.imu) &&
       it.start_ts != null && it.end_ts != null &&
-      startTs >= it.start_ts - 2 && startTs <= it.end_ts + 2
+      startTs >= it.start_ts - 5 && startTs <= it.end_ts + 15
     );
     if (hit) return hit;
-    if (dayHealth.coverage && dayHealth.coverage.length > 0) {
-      const covered = dayHealth.coverage.some((c) =>
-        c.site === site &&
-        c.real_cam === targetCam &&
-        startTs >= c.start_ts - 2 && startTs <= c.end_ts + 2
+
+    if (siteCov.length > 0) {
+      const anyCovered = siteCov.some((c) =>
+        matchTarget(c.real_cam, c.imu) &&
+        startTs >= c.start_ts - 5 && startTs <= c.end_ts + 15
       );
-      if (!covered) {
-        return { site, filename: "", verdict: "missing", real_cam: targetCam, start_ts: startTs, end_ts: startTs };
+      if (!anyCovered) {
+        return { site, filename: "", verdict: "missing", real_cam: targetCam || Array.from(dogImus)[0] || "", start_ts: startTs, end_ts: startTs };
       }
     }
     return undefined;
@@ -2970,9 +2998,16 @@ export default function AppDelivery() {
               const nv = v as "month" | "accuracy" | "itch";
               calModeRef.current = nv;
               setCalMode(nv);
-              if (nv !== "itch" && !selectedDate && visibleDays.length > 0) {
-                const fallback = visibleDays.find((x) => x.cached_dogs > 0) ?? visibleDays[visibleDays.length - 1];
-                if (fallback) pickDay(fallback);
+              if (nv !== "itch" && visibleDays.length > 0) {
+                if (selectedDate) {
+                  if (!data || data.date !== selectedDate) {
+                    const target = visibleDays.find((x) => x.date === selectedDate);
+                    if (target) pickDay(target);
+                  }
+                } else {
+                  const fallback = visibleDays.find((x) => x.cached_dogs > 0) ?? visibleDays[visibleDays.length - 1];
+                  if (fallback) pickDay(fallback);
+                }
               }
             }}
             options={[
@@ -3585,7 +3620,7 @@ export default function AppDelivery() {
                 barScopeProp={itchBarScope}
                 linesProp={itchLines}
                 onSelectDog={(dk) => setActiveDog(dk)}
-                onSelectDate={(dt) => setSelectedDate(dt)}
+                onSelectDate={(dt) => { setSelectedDate(dt); if (dt) setActiveMonth(dt.slice(0, 7)); }}
                 onChangeMetric={(m) => setItchMetric(m)}
                 onChangeBarScope={(sc) => setItchBarScope(sc)}
                 onChangeLines={(ln) => setItchLines(ln)}
@@ -4778,7 +4813,7 @@ export default function AppDelivery() {
                         title: "视频复核", key: "vid", width: 120,
                         render: (_: unknown, r) => {
                           if (r.class_id === NODATA_CLS) return null;
-                          const iss = videoIssueOf(dog.site || data.site || "", r.source_imu, r.start_ts);
+                          const iss = videoIssueOf(dog.site || data.site || "", r.source_imu, r.start_ts, dog.source_imus);
                           return (
                             <Space size={4}>
                               <Button size="small" type="link" icon={<VideoCameraOutlined />} style={{ padding: 0 }}

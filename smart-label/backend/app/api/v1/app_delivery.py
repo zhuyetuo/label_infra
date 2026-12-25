@@ -1525,10 +1525,13 @@ async def day_video_health(
     site: str = Query(...),
     db: AsyncSession = Depends(get_db),
 ):
-    """查询某天某场地在 video_checks 中已检测出的黑屏/部分黑屏/损坏小时录像列表（带起止时间戳与真实机位映射）。"""
+    """查询某天某场地录像健康状态与时间覆盖区间（机位映射规则与 /video-locate 完全一致）。"""
     import json as _j
+    import os as _os
     from sqlalchemy import text as _text, select as _select
     from app.models.session_cam_map import SessionCamMap
+    from app.services import cam_map_service as _cms
+
     sites = [s for s in ("bolangwang", "yingpeng") if site == "__all" or site == s]
     if not sites:
         sites = [site]
@@ -1536,20 +1539,84 @@ async def day_video_health(
     coverage: list[dict] = []
     counts: dict[str, int] = {"blank": 0, "partial": 0, "broken": 0, "ok": 0}
 
+    def _to_int_map(raw) -> dict[str, int]:
+        if isinstance(raw, str):
+            try:
+                raw = _j.loads(raw)
+            except Exception:
+                raw = {}
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, int] = {}
+        for k, v in raw.items():
+            ks = str(k).replace("cam", "").strip()
+            if ks.isdigit() and str(v).isdigit():
+                out[ks] = int(v)
+        return out
+
+    def _build_merged_map(def_map_raw, sess_map_raw) -> dict[str, int]:
+        d_base = _to_int_map(def_map_raw)
+        d_sess = _to_int_map(sess_map_raw)
+        merged = {**d_base, **d_sess}
+        for grp in (("1", "2", "3"), ("4", "5", "6")):
+            explicit_srcs = {k for k in grp if k in d_sess}
+            if explicit_srcs and len(explicit_srcs) < len(grp):
+                used_rooms = {d_sess[k] for k in explicit_srcs if str(d_sess[k]) in grp}
+                free_rooms = [int(r) for r in grp if int(r) not in used_rooms]
+                conflict_srcs = [k for k in grp if k not in explicit_srcs and merged.get(k, int(k)) in used_rooms]
+                for k, r in zip(conflict_srcs, free_rooms):
+                    merged[k] = r
+        return merged
+
     for st in sites:
         dpath = svc._day_dir_for(date, st)
         if not dpath:
             continue
+
+        def_map: dict = {}
+        if st == "bolangwang":
+            try:
+                dcfg = await _cms.get_default_mapping(db, site="bolangwang")
+                eff = dcfg.get("effective_from")
+                if eff and date >= eff:
+                    def_map = dcfg.get("mapping") or {}
+            except Exception:
+                def_map = {}
+
+        # 1) 扫描磁盘上真实存在的所有匹配 _VID_TS_RE 的 .mp4 文件（与 locate_video 完全同源）
+        disk_files: dict[str, tuple[str, float, str, str]] = {}
+        try:
+            with _os.scandir(dpath) as it:
+                for entry in it:
+                    if not entry.name.lower().endswith(".mp4") or not entry.is_file():
+                        continue
+                    mv = _VID_TS_RE.search(entry.name)
+                    if not mv or not (mv.group(4) or mv.group(5)):
+                        continue
+                    skey = f"multicam_{mv.group(1)}_{mv.group(2)}{mv.group(3)}"
+                    dt = datetime.strptime(mv.group(1) + mv.group(2), "%Y%m%d%H%M%S").replace(tzinfo=_TZ_CN)
+                    vs = dt.timestamp() + int(mv.group(3)) / 1000.0
+                    raw_cam = (mv.group(4) or "cam").lower()
+                    imu_tag = f"IMU{mv.group(5)}" if mv.group(5) else ""
+                    disk_files[entry.name] = (skey, vs, raw_cam, imu_tag)
+        except OSError:
+            pass
+
+        # 2) 读取 video_checks 已扫描记录
         pat = f"data_raw/{dpath.name}/%"
         rows = (await db.execute(
             _text("SELECT path, verdict, dark_frames, sampled, duration_sec, error FROM video_checks WHERE path LIKE :p ORDER BY path"),
             {"p": pat},
         )).all()
-        skeys = set()
+
+        skeys = {v[0] for v in disk_files.values()}
         parsed = []
         for r in rows:
             m = r._mapping
             fname = m["path"].rsplit("/", 1)[-1]
+            # 若磁盘文件已被清理则忽略陈旧记录；若存在则优先用解析时间戳
+            if disk_files and fname not in disk_files:
+                continue
             mv = _VID_TS_RE.search(fname)
             if not mv or not (mv.group(4) or mv.group(5)):
                 continue
@@ -1558,8 +1625,11 @@ async def day_video_health(
             dt = datetime.strptime(mv.group(1) + mv.group(2), "%Y%m%d%H%M%S").replace(tzinfo=_TZ_CN)
             v_start = dt.timestamp() + int(mv.group(3)) / 1000.0
             dur = float(m["duration_sec"] or 3600.0)
-            raw_cam = (mv.group(4) or "").lower()
-            parsed.append((m, fname, skey, v_start, v_start + dur, raw_cam))
+            if dur <= 0:
+                dur = 3600.0
+            raw_cam = (mv.group(4) or "cam").lower()
+            imu_tag = f"IMU{mv.group(5)}" if mv.group(5) else ""
+            parsed.append((m, fname, skey, v_start, v_start + dur, raw_cam, imu_tag))
 
         cam_maps: dict[str, dict] = {}
         if skeys:
@@ -1568,44 +1638,30 @@ async def day_video_health(
                 .where(SessionCamMap.session_key.in_(skeys))
             )).all()
             for sk, mp in mrows:
-                if isinstance(mp, str):
-                    try:
-                        mp = _j.loads(mp)
-                    except Exception:
-                        mp = {}
-                cam_maps[sk] = mp if isinstance(mp, dict) else {}
+                cam_maps[sk] = _to_int_map(mp)
 
-        def _resolve_mapped_cam(raw_cam_s: str, mp_d: dict) -> str:
-            rc_num = raw_cam_s[3:] if raw_cam_s.startswith("cam") else ""
-            if not rc_num.isdigit():
+        merged_cache: dict[str, dict[str, int]] = {}
+
+        def _real_cam_for(raw_cam_s: str, skey_s: str) -> str:
+            num = raw_cam_s[3:] if raw_cam_s.startswith("cam") else ""
+            if not num.isdigit():
                 return raw_cam_s
-            rc_i = int(rc_num)
-            # 1) 显式正向映射（如 {"1": 2} 表示原始 cam1 → 真实 cam2）
-            mapped = mp_d.get(rc_num, mp_d.get(rc_i))
-            if mapped is not None:
-                return f"cam{mapped}"
-            # 2) 若校准只写了单边映射 {"1": 2} 未写反向 {"2": 1}，自动按互换推导
-            if str(rc_i) not in mp_d and rc_i not in mp_d:
-                for k, v in mp_d.items():
-                    try:
-                        ki, vi = int(k), int(v)
-                    except Exception:
-                        continue
-                    if vi == rc_i:
-                        return f"cam{ki}"
-            return raw_cam_s
+            if skey_s not in merged_cache:
+                merged_cache[skey_s] = _build_merged_map(def_map, cam_maps.get(skey_s))
+            mp = merged_cache[skey_s]
+            return f"cam{mp.get(num, int(num))}"
 
         seen_fnames: set[str] = set()
-        for m, fname, skey, vs, ve, raw_cam in parsed:
+        for m, fname, skey, vs, ve, raw_cam, imu_tag in parsed:
             seen_fnames.add(fname)
             v = str(m["verdict"] or "")
             if v in counts:
                 counts[v] += 1
-            mp = cam_maps.get(skey) or {}
-            real_cam = _resolve_mapped_cam(raw_cam, mp)
+            real_cam = _real_cam_for(raw_cam, skey)
             coverage.append({
                 "site": st,
                 "real_cam": real_cam,
+                "imu": imu_tag,
                 "start_ts": round(vs, 1),
                 "end_ts": round(ve, 1),
                 "verdict": v or "unknown",
@@ -1623,46 +1679,23 @@ async def day_video_health(
                     "end_ts": round(ve, 1),
                     "raw_cam": raw_cam,
                     "real_cam": real_cam,
+                    "imu": imu_tag,
                 })
-        # 补充磁盘上存在但尚未入库 video_checks 的 raw.mp4，避免误标为「未录制」
-        try:
-            extra_files = []
-            for fp in sorted(dpath.glob("*_raw.mp4")):
-                if fp.name in seen_fnames:
-                    continue
-                mv = _VID_TS_RE.search(fp.name)
-                if not mv or not (mv.group(4) or mv.group(5)):
-                    continue
-                skey = f"multicam_{mv.group(1)}_{mv.group(2)}{mv.group(3)}"
-                dt = datetime.strptime(mv.group(1) + mv.group(2), "%Y%m%d%H%M%S").replace(tzinfo=_TZ_CN)
-                vs = dt.timestamp() + int(mv.group(3)) / 1000.0
-                raw_cam = (mv.group(4) or "").lower()
-                extra_files.append((skey, vs, raw_cam))
-            miss_keys = {sk for sk, _, _ in extra_files if sk not in cam_maps}
-            if miss_keys:
-                mrows = (await db.execute(
-                    _select(SessionCamMap.session_key, SessionCamMap.mapping)
-                    .where(SessionCamMap.session_key.in_(miss_keys))
-                )).all()
-                for sk, mp in mrows:
-                    if isinstance(mp, str):
-                        try:
-                            mp = _j.loads(mp)
-                        except Exception:
-                            mp = {}
-                    cam_maps[sk] = mp if isinstance(mp, dict) else {}
-            for skey, vs, raw_cam in extra_files:
-                mp = cam_maps.get(skey) or {}
-                real_cam = _resolve_mapped_cam(raw_cam, mp)
-                coverage.append({
-                    "site": st,
-                    "real_cam": real_cam,
-                    "start_ts": round(vs, 1),
-                    "end_ts": round(vs + 3600.0, 1),
-                    "verdict": "unscanned",
-                })
-        except Exception:
-            pass
+
+        # 3) 补充磁盘上存在但尚未入库 video_checks 的全部 .mp4，按相同机位映射计入覆盖
+        for fname, (skey, vs, raw_cam, imu_tag) in sorted(disk_files.items()):
+            if fname in seen_fnames:
+                continue
+            real_cam = _real_cam_for(raw_cam, skey)
+            coverage.append({
+                "site": st,
+                "real_cam": real_cam,
+                "imu": imu_tag,
+                "start_ts": round(vs, 1),
+                "end_ts": round(vs + 3610.0, 1),
+                "verdict": "unscanned",
+            })
+
     return ok({"date": date, "site": site, "counts": counts, "issues": items, "coverage": coverage})
 
 
