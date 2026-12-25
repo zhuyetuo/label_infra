@@ -414,88 +414,210 @@ export default function ItchAnalyticsPanel({
     return C_COLOR[c]?.fg || "#73d13d";
   };
 
-  // 智能图内贴边微徽标：零额外右侧黑边浪费，自动检测折线在左右两端高度并挑最空旷的一侧贴边半透明停靠
-  const smartBandBadges = (() => {
-    const raw: Array<{ key: string; y: number; text: string; fg: string; bg: string; bd: string }> = [];
-    const yC2 = yAt(Math.min(yMax, th.c2Line));
-    const yC1 = yAt(Math.min(yMax, th.c1Line));
-    if (yMax > th.c2Line && yC2 - PT >= 14) {
-      raw.push({
-        key: "c2",
-        y: Math.max(PT + 10, Math.min(yC2 - 8, PT + 12)),
-        text: th.c2Text,
-        fg: "#ff9c6e",
-        bg: "rgba(24,14,14,0.78)",
-        bd: "rgba(255,120,117,0.35)",
-      });
-    }
-    if (yMax > th.c1Line && yC1 - yC2 >= 15) {
-      raw.push({
-        key: "c1",
-        y: (yC2 + yC1) / 2,
-        text: th.c1Text,
-        fg: "#ffd666",
-        bg: "rgba(24,20,12,0.78)",
-        bd: "rgba(255,197,61,0.35)",
-      });
-    }
-    if (showPopBase && th.popLine <= yMax) {
-      raw.push({
-        key: "pop",
-        y: yAt(th.popLine),
-        text: th.popShort,
-        fg: "#5cdbd3",
-        bg: "rgba(12,26,28,0.86)",
-        bd: "rgba(92,219,211,0.48)",
-      });
-    }
-    if (PT + ch - yC1 >= 14) {
-      raw.push({
-        key: "c0",
-        y: Math.min(PT + ch - 8, Math.max(yC1 + 10, PT + ch - 10)),
-        text: th.c0Text,
-        fg: "#95de64",
-        bg: "rgba(14,24,14,0.78)",
-        bd: "rgba(149,222,100,0.32)",
-      });
-    }
-    // 对每个徽标在候选横坐标槽位（右端、左端、72%、28%）中挑选离实测折线和基线最远的位置！
-    const pts = dogRows.map((_, i) => ({
-      x: xAt(i),
-      y1: yAt(vals[i]),
-      y2: showSelfBase && hasSelfCurve ? yAt(dynSelfVals[i]) : -999,
-    }));
-    const placed: Array<{ key: string; cx: number; y: number; w: number; text: string; fg: string; bg: string; bd: string }> = [];
-    for (const it of raw) {
-      const bw = Math.round(it.text.length * 7.2 + 12);
-      const cands = [
-        PL + cw - bw / 2 - 5,
-        PL + bw / 2 + 5,
-        PL + cw * 0.72,
-        PL + cw * 0.28,
-      ];
-      let bestCx = cands[0];
-      let bestScore = -1e9;
-      for (const cx of cands) {
-        let minDist = 9999;
-        for (const pt of pts) {
-          if (Math.abs(pt.x - cx) <= bw / 2 + 18) {
-            minDist = Math.min(minDist, Math.abs(pt.y1 - it.y), Math.abs(pt.y2 - it.y));
-          }
-        }
-        for (const prev of placed) {
-          if (Math.abs(prev.cx - cx) < (prev.w + bw) / 2 + 8 && Math.abs(prev.y - it.y) < 17) {
-            minDist -= 400;
-          }
-        }
-        // 轻微偏好靠右端对齐，视觉更整齐
-        const alignBonus = cx === cands[0] ? 6 : 0;
-        if (minDist + alignBonus > bestScore) {
-          bestScore = minDist + alignBonus;
-          bestCx = cx;
+  // ── 全局几何避障引擎：对所有可见折线（主线 / 动态个体基线 / 3日平滑线）按 4px 步长密集采样整条线段，
+  //    再为数据点数值（上/下方向）与分区徽标（全宽 36 个横坐标 × 多高度空档）自动搜索真正零穿线的最大空白区！ ──
+  const sampledObstacles = (() => {
+    const samples: Array<{ x: number; y: number }> = [];
+    const addPolyline = (ys: number[]) => {
+      if (ys.length === 0) return;
+      if (ys.length === 1) {
+        samples.push({ x: xAt(0), y: ys[0] });
+        return;
+      }
+      for (let i = 0; i < ys.length - 1; i++) {
+        const x0 = xAt(i), y0 = ys[i];
+        const x1 = xAt(i + 1), y1 = ys[i + 1];
+        const steps = Math.max(2, Math.ceil(Math.abs(x1 - x0) / 4));
+        for (let s = 0; s <= steps; s++) {
+          const t = s / steps;
+          samples.push({ x: x0 + (x1 - x0) * t, y: y0 + (y1 - y0) * t });
         }
       }
-      placed.push({ ...it, cx: bestCx, w: bw });
+    };
+    addPolyline(dogRows.map((_, i) => yAt(vals[i])));
+    if (showSelfBase && hasSelfCurve) {
+      addPolyline(dogRows.map((_, i) => yAt(dynSelfVals[i])));
+    }
+    if (showEma3 && metric === "rate_per_hour") {
+      addPolyline(dogRows.map((_, i) => yAt(emaVals[i])));
+    }
+    return samples;
+  })();
+
+  // 为每个数据点智能选择标签放在圆点上方还是下方（检测端点斜率、相邻折线段、基线、平滑线与群体线）
+  const pointLabelLayouts = (() => {
+    const layouts: Array<{ show: boolean; placeBelow: boolean; yPrimary: number; ySub: number; boxW: number; boxTop: number; boxBot: number }> = [];
+    const yPop = showPopBase && th.popLine <= yMax ? yAt(th.popLine) : -999;
+    for (let i = 0; i < dogRows.length; i++) {
+      const isHov = hoverIdx === i;
+      const show = dogRows.length <= 16 || isHov || i === dogRows.length - 1 || i % Math.ceil(dogRows.length / 10) === 0;
+      const x = xAt(i);
+      const y = yAt(vals[i]);
+      const hasTwoLines = dogRows.length <= 14;
+      const aboveCenterY = hasTwoLines ? Math.max(PT + 14, y - 12) : Math.max(PT + 9, y - 10);
+      const belowCenterY = hasTwoLines ? Math.min(PT + ch - 10, y + 18) : Math.min(PT + ch - 5, y + 13);
+
+      const scoreCandidate = (cy: number, isBelow: boolean) => {
+        if (!isBelow && y - 11 < PT + 2) return -999;
+        if (isBelow && y + (hasTwoLines ? 26 : 16) > PT + ch - 1) return -999;
+        let minClear = 999;
+        for (const sp of sampledObstacles) {
+          const dx = Math.abs(sp.x - x);
+          // 排除紧挨当前圆点自身半径 4px 内的折线起点
+          if (dx < 4 && Math.abs(sp.y - y) < 4) continue;
+          if (dx <= 22) {
+            minClear = Math.min(minClear, Math.abs(sp.y - cy));
+          }
+        }
+        if (yPop > 0) {
+          minClear = Math.min(minClear, Math.abs(yPop - cy) + 2);
+        }
+        // 轻微偏好放圆点上方（波峰常规习惯），但一旦上方有线穿过立刻切到下方空档
+        return minClear + (isBelow ? 0 : 2.5);
+      };
+
+      const scAbove = scoreCandidate(aboveCenterY, false);
+      const scBelow = scoreCandidate(belowCenterY, true);
+      const placeBelow = scBelow > scAbove;
+      const yPrimary = placeBelow
+        ? Math.min(PT + ch - 4, y + 15)
+        : Math.max(PT + 11, y - (hasTwoLines ? 15 : 9));
+      const ySub = placeBelow
+        ? Math.min(PT + ch - 2, y + 26)
+        : Math.max(PT + 21, y - 5);
+      layouts.push({
+        show,
+        placeBelow,
+        yPrimary,
+        ySub,
+        boxW: 46,
+        boxTop: (placeBelow ? yPrimary - 10 : yPrimary - 10),
+        boxBot: (hasTwoLines ? ySub + 3 : yPrimary + 3),
+      });
+    }
+    return layouts;
+  })();
+
+  // 智能 2D 寻空档微徽标：在全图 36 个横坐标 × 分区内部多高度候选位中，避开所有折线段与数值标签，找最空旷位置停靠！
+  const smartBandBadges = (() => {
+    const specs: Array<{ key: string; yCands: number[]; text: string; fg: string; bg: string; bd: string }> = [];
+    const yC2 = yAt(Math.min(yMax, th.c2Line));
+    const yC1 = yAt(Math.min(yMax, th.c1Line));
+    // 先放 Whistle 基线徽标（紧贴基线上下空档，优先级最高）
+    if (showPopBase && th.popLine <= yMax) {
+      const yp = yAt(th.popLine);
+      const cands = [yp - 9, yp + 10, yp].filter((v) => v >= PT + 9 && v <= PT + ch - 7);
+      specs.push({
+        key: "pop",
+        yCands: cands.length ? cands : [yp],
+        text: th.popShort,
+        fg: "#5cdbd3",
+        bg: "rgba(12,24,27,0.92)",
+        bd: "rgba(92,219,211,0.55)",
+      });
+    }
+    if (yMax > th.c2Line && yC2 - PT >= 16) {
+      const topY = PT + 11;
+      const midY = (PT + yC2) / 2;
+      const botY = Math.max(topY, yC2 - 10);
+      specs.push({
+        key: "c2",
+        yCands: [topY, midY, botY],
+        text: th.c2Text,
+        fg: "#ff9c6e",
+        bg: "rgba(24,14,15,0.90)",
+        bd: "rgba(255,120,117,0.40)",
+      });
+    }
+    if (yMax > th.c1Line && yC1 - yC2 >= 16) {
+      const topY = yC2 + 11;
+      const midY = (yC2 + yC1) / 2;
+      const botY = Math.max(topY, yC1 - 10);
+      specs.push({
+        key: "c1",
+        yCands: [midY, topY, botY],
+        text: th.c1Text,
+        fg: "#ffd666",
+        bg: "rgba(24,20,12,0.90)",
+        bd: "rgba(255,197,61,0.40)",
+      });
+    }
+    if (PT + ch - yC1 >= 16) {
+      const botY = PT + ch - 10;
+      const midY = (yC1 + PT + ch) / 2;
+      const topY = Math.min(botY, yC1 + 11);
+      specs.push({
+        key: "c0",
+        yCands: [botY, midY, topY],
+        text: th.c0Text,
+        fg: "#95de64",
+        bg: "rgba(14,23,14,0.90)",
+        bd: "rgba(149,222,100,0.38)",
+      });
+    }
+
+    const placed: Array<{ key: string; cx: number; y: number; w: number; text: string; fg: string; bg: string; bd: string }> = [];
+    for (const sp of specs) {
+      const bw = Math.round(sp.text.length * 6.8 + 14);
+      const halfW = bw / 2;
+      const minX = PL + halfW + 6;
+      const maxX = PL + cw - halfW - 6;
+      const nSteps = 32;
+      let bestCx = maxX;
+      let bestCy = sp.yCands[0];
+      let bestScore = -1e9;
+
+      for (let xi = 0; xi <= nSteps; xi++) {
+        const cx = maxX <= minX ? (minX + maxX) / 2 : minX + (xi / nSteps) * (maxX - minX);
+        for (let yi = 0; yi < sp.yCands.length; yi++) {
+          const cy = sp.yCands[yi];
+          // 计算该候选矩形盒 [cx-halfW-8, cx+halfW+8] × [cy-10, cy+10] 到所有采样折线点与数值文字盒的净空距离！
+          let minClear = 120;
+          for (const obs of sampledObstacles) {
+            const dx = Math.max(0, Math.abs(obs.x - cx) - (halfW + 6));
+            const dy = Math.max(0, Math.abs(obs.y - cy) - 9);
+            const dist = Math.hypot(dx, dy);
+            if (dist < minClear) minClear = dist;
+          }
+          // 避开每个数据点的圆点本身与已排好的点数值文字盒
+          for (let pi = 0; pi < dogRows.length; pi++) {
+            const px = xAt(pi);
+            const py = yAt(vals[pi]);
+            const dDot = Math.hypot(Math.max(0, Math.abs(px - cx) - (halfW + 5)), Math.max(0, Math.abs(py - cy) - 9));
+            if (dDot < minClear) minClear = dDot;
+            const pl = pointLabelLayouts[pi];
+            if (pl && pl.show) {
+              const lCy = (pl.boxTop + pl.boxBot) / 2;
+              const lHalfH = (pl.boxBot - pl.boxTop) / 2;
+              const dxL = Math.max(0, Math.abs(px - cx) - (halfW + pl.boxW / 2 + 4));
+              const dyL = Math.max(0, Math.abs(lCy - cy) - (9 + lHalfH));
+              const dLbl = Math.hypot(dxL, dyL);
+              if (dLbl < minClear) minClear = dLbl;
+            }
+          }
+          // 绝对禁止与已放置的其他徽标重叠
+          let collidePrev = false;
+          for (const prev of placed) {
+            if (Math.abs(prev.cx - cx) < (prev.w / 2 + halfW + 8) && Math.abs(prev.y - cy) < 18) {
+              collidePrev = true;
+              break;
+            }
+          }
+          if (collidePrev) continue;
+
+          // 在同样彻底空旷（minClear >= 28px）的前提下，轻微优先选第一个候选高度与靠右/靠左整齐位
+          const cappedClear = Math.min(minClear, 38);
+          const edgeBonus = (xi === nSteps || xi === 0) ? 1.5 : 0;
+          const yOrderBonus = -yi * 0.6;
+          const score = cappedClear * 10 + minClear * 0.2 + edgeBonus + yOrderBonus;
+          if (score > bestScore) {
+            bestScore = score;
+            bestCx = cx;
+            bestCy = cy;
+          }
+        }
+      }
+      placed.push({ key: sp.key, cx: bestCx, y: bestCy, w: bw, text: sp.text, fg: sp.fg, bg: sp.bg, bd: sp.bd });
     }
     return placed;
   })();
@@ -950,31 +1072,7 @@ export default function ItchAnalyticsPanel({
                       />
                     )}
 
-                    {/* 图内自适应空白槽位微徽标（零右侧空白浪费、自动避开曲线波峰） */}
-                    {smartBandBadges.map((lb) => (
-                      <g key={lb.key} pointerEvents="none">
-                        <rect
-                          x={lb.cx - lb.w / 2}
-                          y={lb.y - 8}
-                          width={lb.w}
-                          height={15}
-                          rx={4}
-                          fill={lb.bg}
-                          stroke={lb.bd}
-                          strokeWidth={0.8}
-                        />
-                        <text
-                          x={lb.cx}
-                          y={lb.y + 3}
-                          textAnchor="middle"
-                          fontSize={10}
-                          fontWeight={600}
-                          fill={lb.fg}
-                        >
-                          {lb.text}
-                        </text>
-                      </g>
-                    ))}
+
 
                     {/* 逐日实时演进的动态个体基线曲线 */}
                     {showSelfBase && hasSelfCurve && dogRows.length > 0 && (
@@ -1077,24 +1175,43 @@ export default function ItchAnalyticsPanel({
                       );
                     })}
 
-                    {/* 最顶层数值标签层（带深色描边光晕 + 波谷自动下置，彻底消除折线穿字） */}
+                    {/* 顶层分区与基线微徽标（2D 全线段寻空档停靠 + 位于折线上层，绝不被任何线穿过） */}
+                    <g pointerEvents="none">
+                      {smartBandBadges.map((lb) => (
+                        <g key={lb.key}>
+                          <rect
+                            x={lb.cx - lb.w / 2}
+                            y={lb.y - 8}
+                            width={lb.w}
+                            height={15.5}
+                            rx={4}
+                            fill={lb.bg}
+                            stroke={lb.bd}
+                            strokeWidth={0.9}
+                          />
+                          <text
+                            x={lb.cx}
+                            y={lb.y + 3.5}
+                            textAnchor="middle"
+                            fontSize={10.5}
+                            fontWeight={600}
+                            fill={lb.fg}
+                          >
+                            {lb.text}
+                          </text>
+                        </g>
+                      ))}
+                    </g>
+
+                    {/* 最顶层数值标签层（全线段采样上下自动寻空 + 深色描边光晕，连首尾端点与平滑线都自动避开） */}
                     <g pointerEvents="none">
                       {dogRows.map((r, i) => {
-                        const isHov = hoverIdx === i;
-                        const showValLabel =
-                          dogRows.length <= 16 || isHov || i === dogRows.length - 1 || i % Math.ceil(dogRows.length / 10) === 0;
-                        if (!showValLabel) return null;
+                        const pl = pointLabelLayouts[i];
+                        if (!pl || !pl.show) return null;
                         const x = xAt(i);
                         const y = yAt(vals[i]);
                         const pCol = pointColor(r);
-                        const prevY = i > 0 ? yAt(vals[i - 1]) : y;
-                        const nextY = i < dogRows.length - 1 ? yAt(vals[i + 1]) : y;
-                        const selfY = yAt(dynSelfVals[i]);
-                        // 波谷（两侧折线都往上方走）或紧贴在蓝色基线正下方时，文字放到圆点下方，避免被两侧V字折线或基线穿过
-                        const isValley =
-                          (y > prevY + 6 && y > nextY + 6) ||
-                          (showSelfBase && hasSelfCurve && y >= selfY && y - selfY < 16);
-                        const placeBelow = isValley && y + 16 <= PT + ch - 3;
+                        const { placeBelow, yPrimary, ySub } = pl;
                         const primaryTxt =
                           metric === "rate_per_hour"
                             ? `${(r.rate_per_hour ?? 0).toFixed(2)}/h`
@@ -1115,16 +1232,10 @@ export default function ItchAnalyticsPanel({
                                 : `${r.scratch_count}次`;
                         const haloStyle = {
                           paintOrder: "stroke" as const,
-                          stroke: "rgba(18,19,22,0.95)",
-                          strokeWidth: 4,
+                          stroke: "rgba(18,19,22,0.96)",
+                          strokeWidth: 4.5,
                           strokeLinejoin: "round" as const,
                         };
-                        const yPrimary = placeBelow
-                          ? Math.min(PT + ch - 4, y + 15)
-                          : Math.max(PT + 11, y - (dogRows.length <= 14 ? 15 : 8));
-                        const ySub = placeBelow
-                          ? Math.min(PT + ch - 2, y + 26)
-                          : Math.max(PT + 21, y - 5);
                         return (
                           <g key={`lbl-${r.date}`}>
                             <text
