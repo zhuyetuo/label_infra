@@ -2833,20 +2833,32 @@ export default function AppDelivery() {
         })()}
       </Card>
 
-      {/* 1.5 多日批量推理 & 批量导出（供后端多天联调） */}
-      <Card
-        size="small"
-        style={{ marginTop: 12 }}
-        title={
-          <Space size={8} wrap>
-            <ThunderboltOutlined style={{ color: "#faad14" }} />
-            <Text strong>多日批量推理 & 批量导出（后端联调）</Text>
-            <Tag color={siteFilter === "__all" ? "geekblue" : "blue"}>
-              当前范围：{SITE_LABEL[siteFilter] ?? siteFilter}
-            </Tag>
-          </Space>
-        }
-      >
+      {/* 1.5 多日批量推理 & 批量导出（默认折叠，节省空间） */}
+      <Card size="small" style={{ marginTop: 8 }} styles={{ body: { padding: "4px 8px" } }}>
+        <Collapse
+          size="small"
+          ghost
+          items={[{
+            key: "batch",
+            label: (
+              <Space size={8} wrap>
+                <ThunderboltOutlined style={{ color: "#faad14" }} />
+                <Text strong style={{ fontSize: 12.5 }}>多日批量推理 & 批量导出（后端联调）</Text>
+                <Tag color={siteFilter === "__all" ? "geekblue" : "blue"} style={{ marginInlineEnd: 0 }}>
+                  {SITE_LABEL[siteFilter] ?? siteFilter}
+                </Tag>
+                {batchStatus?.running && (
+                  <Tag color="processing" style={{ marginInlineEnd: 0 }}>
+                    运行中 {batchStatus.done}/{batchStatus.total}
+                  </Tag>
+                )}
+                {!batchStatus?.running && batchStatus && batchStatus.status !== "idle" && (
+                  <Text type="secondary" style={{ fontSize: 12 }}>{batchStatus.current}</Text>
+                )}
+              </Space>
+            ),
+            children: (
+              <div>
         <Space size={10} wrap align="center">
           <Space size={6}>
             <Text style={{ fontSize: 12 }}>日期区间：</Text>
@@ -2923,12 +2935,42 @@ export default function AppDelivery() {
             )}
           </div>
         )}
+              </div>
+            ),
+          }]}
+        />
       </Card>
 
-      {/* 2. 单日精确选狗 & 参数控制 */}
+      {/* 2. 单日精确选狗 & 参数控制（默认折叠，节省空间） */}
       {curDay && (
-        <Card size="small" style={{ marginTop: 12 }}>
-          <Space direction="vertical" size={10} style={{ width: "100%" }}>
+        <Card size="small" style={{ marginTop: 8 }} styles={{ body: { padding: "4px 8px" } }}>
+          <Collapse
+            size="small"
+            ghost
+            items={[{
+              key: "day-cfg",
+              label: (
+                <Space size={8} wrap>
+                  <Text strong style={{ fontSize: 12.5 }}>已选日期：</Text>
+                  <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                    {curDay.date} · {SITE_LABEL[curDay.site] ?? curDay.site}（已选 {selectedDogs.length}/{curDay.dogs.length} 只狗）
+                  </Tag>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    展开可勾选狗狗、调整断档/切段参数、强制重算或导出当日 JSON/CSV
+                  </Text>
+                </Space>
+              ),
+              extra: isSuper ? (
+                <Button
+                  size="small"
+                  danger={hiddenClips.length > 0}
+                  onClick={(e) => { e.stopPropagation(); setHiddenModalOpen(true); }}
+                >
+                  🚫 已屏蔽 ({hiddenClips.length})
+                </Button>
+              ) : undefined,
+              children: (
+                <Space direction="vertical" size={10} style={{ width: "100%" }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
               <Space size={8} wrap>
                 <Text strong>已选日期：</Text>
@@ -3070,6 +3112,9 @@ export default function AppDelivery() {
               )}
             </Space>
           </Space>
+              ),
+            }]}
+          />
         </Card>
       )}
 
