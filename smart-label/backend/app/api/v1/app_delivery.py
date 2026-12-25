@@ -1026,11 +1026,18 @@ def _compute_reviews_summary_sync(model: str, gap_mode: str, slice_checkpoints: 
         return {"by_date": {}}
 
     cfg_suffix = f"{model}_{gap_mode}_{'ckpt' if slice_checkpoints else 'raw'}_{svc.POST_VER}"
+    import time as _t_scan
     dog_cache_dir = svc.CACHE_DIR / "dogs"
-    try:
-        dog_files = {e.name for e in os.scandir(dog_cache_dir) if e.is_file()} if dog_cache_dir.is_dir() else set()
-    except OSError:
-        dog_files = set()
+    _now_s = _t_scan.monotonic()
+    if _DOG_DIR_FILES_CACHE[0] > 0 and (_now_s - _DOG_DIR_FILES_CACHE[0]) < 60.0:
+        dog_files = _DOG_DIR_FILES_CACHE[1]
+    else:
+        try:
+            dog_files = {e.name for e in os.scandir(dog_cache_dir) if e.is_file()} if dog_cache_dir.is_dir() else set()
+        except OSError:
+            dog_files = _DOG_DIR_FILES_CACHE[1] or set()
+        _DOG_DIR_FILES_CACHE[0] = _now_s
+        _DOG_DIR_FILES_CACHE[1] = dog_files
 
     by_date: dict[str, dict] = {}
     for entry in sorted(REVIEWS_DIR.glob("*.json")):
@@ -1138,8 +1145,43 @@ def _compute_reviews_summary_sync(model: str, gap_mode: str, slice_checkpoints: 
     return {"by_date": by_date}
 
 
+_DOG_DIR_FILES_CACHE: list = [0.0, set()]
 _REVIEWS_SUMMARY_CACHE: dict[tuple[str, str, bool], tuple[float, dict]] = {}
-_REVIEWS_SUMMARY_TTL_S = 15.0
+_REVIEWS_SUMMARY_TTL_S = 120.0
+_REVIEWS_SUMMARY_STALE_TTL_S = 600.0
+_REVIEWS_SUMMARY_LOCKS: dict[tuple[str, str, bool], object] = {}
+_REVIEWS_SUMMARY_REFRESHING: set[tuple[str, str, bool]] = set()
+
+
+async def _refresh_reviews_summary(ck: tuple[str, str, bool]) -> dict:
+    import asyncio, time as _t
+    from sqlalchemy import text as _text
+    from app.db.session import SessionLocal
+    model, gap_mode, slice_checkpoints = ck
+    res = await asyncio.to_thread(_compute_reviews_summary_sync, model, gap_mode, slice_checkpoints)
+    dog_sizes: dict[str, str] = {}
+    try:
+        async with SessionLocal() as _db:
+            rows = (await _db.execute(_text("SELECT name, size FROM dogs WHERE name IS NOT NULL AND size IS NOT NULL"))).all()
+        for nm, sz in rows:
+            if nm and sz:
+                dog_sizes[str(nm).strip()] = str(sz).strip()
+    except Exception:
+        pass
+    out = {**res, "dog_sizes": dog_sizes}
+    if len(_REVIEWS_SUMMARY_CACHE) > 64:
+        _REVIEWS_SUMMARY_CACHE.clear()
+    _REVIEWS_SUMMARY_CACHE[ck] = (_t.monotonic(), out)
+    return out
+
+
+async def _refresh_reviews_summary_bg(ck: tuple[str, str, bool]) -> None:
+    try:
+        await _refresh_reviews_summary(ck)
+    except Exception:
+        pass
+    finally:
+        _REVIEWS_SUMMARY_REFRESHING.discard(ck)
 
 
 @router.get("/reviews/summary")
@@ -1147,30 +1189,32 @@ async def get_reviews_summary(
     model: str = Query("v11_micro_kd61_b045"),
     gap_mode: str = Query("bridge_short"),
     slice_checkpoints: bool = Query(True),
-    db: AsyncSession = Depends(get_db),
 ):
     import asyncio, time as _t
-    from sqlalchemy import text as _text
     ck = (model, gap_mode, bool(slice_checkpoints))
     now_m = _t.monotonic()
     hit = _REVIEWS_SUMMARY_CACHE.get(ck)
-    if hit and (now_m - hit[0]) < _REVIEWS_SUMMARY_TTL_S:
-        return ok(hit[1])
-    res = await asyncio.to_thread(_compute_reviews_summary_sync, model, gap_mode, slice_checkpoints)
-    # 附带 dogs 表的体型（小/中/大），用于准确率总览按体型分组
-    dog_sizes: dict[str, str] = {}
-    try:
-        rows = (await db.execute(_text("SELECT name, size FROM dogs WHERE name IS NOT NULL AND size IS NOT NULL"))).all()
-        for nm, sz in rows:
-            if nm and sz:
-                dog_sizes[str(nm).strip()] = str(sz).strip()
-    except Exception:
-        pass
-    res = {**res, "dog_sizes": dog_sizes}
-    if len(_REVIEWS_SUMMARY_CACHE) > 64:
-        _REVIEWS_SUMMARY_CACHE.clear()
-    _REVIEWS_SUMMARY_CACHE[ck] = (now_m, res)
-    return ok(res)
+    if hit:
+        age = now_m - hit[0]
+        if age < _REVIEWS_SUMMARY_TTL_S:
+            return ok(hit[1])
+        # stale-while-revalidate：有旧缓存直接秒回，后台单飞刷新
+        if age < _REVIEWS_SUMMARY_STALE_TTL_S:
+            if ck not in _REVIEWS_SUMMARY_REFRESHING:
+                _REVIEWS_SUMMARY_REFRESHING.add(ck)
+                asyncio.create_task(_refresh_reviews_summary_bg(ck))
+            return ok(hit[1])
+    # 无缓存（或过于陈旧）：按 key 加单飞锁，杜绝并发重复扫 NAS
+    lock = _REVIEWS_SUMMARY_LOCKS.get(ck)
+    if lock is None:
+        lock = asyncio.Lock()
+        _REVIEWS_SUMMARY_LOCKS[ck] = lock
+    async with lock:
+        hit2 = _REVIEWS_SUMMARY_CACHE.get(ck)
+        if hit2 and (_t.monotonic() - hit2[0]) < _REVIEWS_SUMMARY_TTL_S:
+            return ok(hit2[1])
+        out = await _refresh_reviews_summary(ck)
+        return ok(out)
 
 
 # 自定义快捷标签（持久化到 NAS 共享目录，跨浏览器/刷新永久保留）
