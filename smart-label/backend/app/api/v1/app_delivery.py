@@ -1903,11 +1903,14 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
             hourly_sleep_intr = [0] * 24
             night_cnt = 0
             cluster_cnt = 0
-            sleep_intr_cnt = 0
+            sleep_intr_cnt = 0          # 真实睡眠被痒醒次数（同一段睡眠醒来连挠多段记为 1 次痒醒，与图上红针 1:1 对应）
+            sleep_intr_bouts = 0        # 痒醒后紧邻爆发的抓挠总段数（例如富贵 12-08 痒醒 6 次、连挠 26 段）
             deep_night_intr_cnt = 0
-            sleep_intr_seqs: list[int] = []
-            sleep_intr_marks: list[list[float | int]] = []
+            sleep_intr_seqs: list[int] = []   # 每次痒醒的首段代表 seq（供弹窗按次上一条/下一条切换）
+            sleep_intr_marks: list[list[float | int]] = []  # [m_at, tot_dur_s, first_seq, pre_min, resumed_sl, bout_cnt, last_seq]
             prev_end: float | None = None
+            # 按同一次睡眠打断聚合簇：记录 (hit_sl, first_ts, last_end_ts, tot_dur, first_seq, last_seq, bout_cnt, hr)
+            intr_clusters: list[dict] = []
             for e in sc_events:
                 ts = e.get("start_ts")
                 dur_e = float(e.get("duration_s") or 0.0)
@@ -1934,30 +1937,76 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
                         elif sl_s <= ts_f <= sl_e and (ts_f - sl_s) >= 300.0:
                             hit_sl = (sl_s, sl_e)
                             break
+                    # 若前一个痒醒簇刚发生且间隔 ≤90s（中间未重新入睡），将醒后连挠并入同一次痒醒事件
+                    if intr_clusters and (ts_f - intr_clusters[-1]["last_end_ts"]) <= 90.0:
+                        has_sleep_between = any(
+                            ev_b.get("sleep") and float(ev_b.get("duration_s") or 0.0) >= 20.0
+                            and float(ev_b.get("start_ts") or 0.0) >= intr_clusters[-1]["last_end_ts"]
+                            and float(ev_b.get("start_ts") or 0.0) < ts_f
+                            for ev_b in all_evs
+                        )
+                        if not has_sleep_between:
+                            c_last = intr_clusters[-1]
+                            c_last["last_end_ts"] = ts_f + dur_e
+                            c_last["tot_dur"] += dur_e
+                            c_last["bout_cnt"] += 1
+                            c_last["last_seq"] = seq_i
+                            sleep_intr_bouts += 1
+                            continue
                     if hit_sl is not None:
-                        sleep_intr_cnt += 1
-                        sleep_intr_seqs.append(seq_i)
-                        if 0 <= hr < 24:
-                            hourly_sleep_intr[hr] += 1
-                            if 0 <= hr < 5:
-                                deep_night_intr_cnt += 1
-                        # 检查抓挠结束后 90s 内是恢复真睡眠(1)还是彻底醒来活动(0)
-                        sc_end_ts = ts_f + dur_e
-                        resumed_sl = 0
-                        for af_ev in all_evs:
-                            af_s = float(af_ev.get("start_ts") or 0.0)
-                            af_d = float(af_ev.get("duration_s") or 0.0)
-                            if af_s + af_d <= sc_end_ts:
-                                continue
-                            if af_s - sc_end_ts > 90.0:
-                                break
-                            if af_ev.get("sleep") and af_d >= 20.0:
-                                resumed_sl = 1
-                                break
-                        if day_start_ts > 0:
-                            m_at = round(max(0.0, min(1440.0, (ts_f - day_start_ts) / 60.0)), 1)
-                            pre_min = round(max(5.0, (min(ts_f, hit_sl[1]) - hit_sl[0]) / 60.0), 1)
-                            sleep_intr_marks.append([m_at, round(dur_e, 1), seq_i, pre_min, resumed_sl])
+                        if intr_clusters and intr_clusters[-1]["hit_sl"] == hit_sl:
+                            c_last = intr_clusters[-1]
+                            c_last["last_end_ts"] = ts_f + dur_e
+                            c_last["tot_dur"] += dur_e
+                            c_last["bout_cnt"] += 1
+                            c_last["last_seq"] = seq_i
+                            sleep_intr_bouts += 1
+                        else:
+                            intr_clusters.append({
+                                "hit_sl": hit_sl,
+                                "first_ts": ts_f,
+                                "last_end_ts": ts_f + dur_e,
+                                "tot_dur": dur_e,
+                                "first_seq": seq_i,
+                                "last_seq": seq_i,
+                                "bout_cnt": 1,
+                                "hr": hr,
+                            })
+                            sleep_intr_bouts += 1
+
+            for ic in intr_clusters:
+                sleep_intr_cnt += 1
+                sleep_intr_seqs.append(ic["first_seq"])
+                hr_c = ic["hr"]
+                if 0 <= hr_c < 24:
+                    hourly_sleep_intr[hr_c] += 1
+                    if 0 <= hr_c < 5:
+                        deep_night_intr_cnt += 1
+                sc_end_ts = ic["last_end_ts"]
+                resumed_sl = 0
+                for af_ev in all_evs:
+                    af_s = float(af_ev.get("start_ts") or 0.0)
+                    af_d = float(af_ev.get("duration_s") or 0.0)
+                    if af_s + af_d <= sc_end_ts:
+                        continue
+                    if af_s - sc_end_ts > 90.0:
+                        break
+                    if af_ev.get("sleep") and af_d >= 20.0:
+                        resumed_sl = 1
+                        break
+                if day_start_ts > 0:
+                    sl_s0, sl_e0 = ic["hit_sl"]
+                    m_at = round(max(0.0, min(1440.0, (ic["first_ts"] - day_start_ts) / 60.0)), 1)
+                    pre_min = round(max(5.0, (min(ic["first_ts"], sl_e0) - sl_s0) / 60.0), 1)
+                    sleep_intr_marks.append([
+                        m_at,
+                        round(ic["tot_dur"], 1),
+                        ic["first_seq"],
+                        pre_min,
+                        resumed_sl,
+                        ic["bout_cnt"],
+                        ic["last_seq"],
+                    ])
 
             sleep_s_val = float(summ.get("sleep_s") or 0.0)
             if sleep_s_val <= 0 and valid_sleep:
@@ -1982,6 +2031,7 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
                 "cluster_count": cluster_cnt,
                 "sleep_hours": sleep_h,
                 "sleep_interrupt_count": sleep_intr_cnt,
+                "sleep_interrupt_bouts": sleep_intr_bouts,
                 "deep_night_interrupt_count": deep_night_intr_cnt,
                 "hourly_sleep_interrupt_counts": hourly_sleep_intr,
                 "sleep_spans": sleep_spans,
@@ -2019,6 +2069,7 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
         tot_sc = 0
         tot_night = 0
         tot_sleep_intr = 0
+        tot_sleep_bouts = 0
         tot_deep_intr = 0
 
         for r in dlist:
@@ -2031,6 +2082,7 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
             tot_sc += r["scratch_count"]
             tot_night += r["night_count"]
             tot_sleep_intr += r["sleep_interrupt_count"]
+            tot_sleep_bouts += r["sleep_interrupt_bouts"]
             tot_deep_intr += r["deep_night_interrupt_count"]
 
             ord_day = _date_cls.fromisoformat(r["date"]).toordinal()
@@ -2142,10 +2194,11 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
             "burst_pct": round((tot_clusters / tot_sc) * 100.0, 1) if tot_sc > 0 else 0.0,
             "night_pct": round((tot_night / tot_sc) * 100.0, 1) if tot_sc > 0 else 0.0,
             "total_sleep_interrupts": tot_sleep_intr,
+            "total_sleep_interrupt_bouts": tot_sleep_bouts,
             "deep_night_interrupts": tot_deep_intr,
             "avg_daily_sleep_interrupts": round(tot_sleep_intr / len(valid_days), 2),
             "avg_daily_sleep_hours": round(sum(x["sleep_hours"] for x in valid_days) / len(valid_days), 1),
-            "sleep_interrupt_pct": round((tot_sleep_intr / tot_sc) * 100.0, 1) if tot_sc > 0 else 0.0,
+            "sleep_interrupt_pct": round((tot_sleep_bouts / tot_sc) * 100.0, 1) if tot_sc > 0 else 0.0,
             "latest_sleep_interrupt_count": latest["sleep_interrupt_count"],
             "latest_sleep_hours": latest["sleep_hours"],
         })

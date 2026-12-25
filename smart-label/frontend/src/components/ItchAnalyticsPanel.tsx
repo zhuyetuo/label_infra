@@ -16,10 +16,11 @@ export interface ItchDailyRow {
   cluster_count?: number;
   sleep_hours?: number;
   sleep_interrupt_count?: number;
+  sleep_interrupt_bouts?: number;
   deep_night_interrupt_count?: number;
   hourly_sleep_interrupt_counts?: number[];
   sleep_spans?: [number, number][];
-  sleep_interrupt_marks?: [number, number, number, number, number?][];
+  sleep_interrupt_marks?: [number, number, number, number, number?, number?, number?][];
   sleep_interrupt_seqs?: number[];
   hourly_counts?: number[];
   dur_buckets?: [number, number, number];
@@ -72,6 +73,7 @@ export interface ItchDogBaseline {
   burst_pct?: number;
   night_pct?: number;
   total_sleep_interrupts?: number;
+  total_sleep_interrupt_bouts?: number;
   deep_night_interrupts?: number;
   avg_daily_sleep_interrupts?: number;
   avg_daily_sleep_hours?: number;
@@ -363,17 +365,17 @@ export default function ItchAnalyticsPanel({
   const focusRow: ItchDailyRow | null = activeIdx >= 0 && dogRows[activeIdx] ? dogRows[activeIdx] : null;
   const pinnedRow: ItchDailyRow | null = pinnedIdx >= 0 ? dogRows[pinnedIdx] : null;
 
-  // ── SVG 主趋势图坐标与动态基线序列（右侧独立标注栏 PR=108，曲线内缩 PAD_X=18 彻底杜绝文字与折线互相遮挡） ──
-  const W = Math.max(480, chartSize.w);
+  // ── SVG 主趋势图坐标与动态基线序列（去掉右侧空白栏 PR=12，100% 铺满画布，分区徽标自动寻找曲线空白槽位停靠） ──
+  const W = Math.max(460, chartSize.w);
   const H = Math.max(210, chartSize.h);
-  const PL = 46;
-  const PR = 108;
-  const PT = 24;
-  const PB = 28;
-  const cw = Math.max(200, W - PL - PR);
+  const PL = 44;
+  const PR = 12;
+  const PT = 22;
+  const PB = 26;
+  const cw = Math.max(240, W - PL - PR);
   const ch = H - PT - PB;
   const PAD_X = 18;
-  const plotW = Math.max(120, cw - PAD_X * 2);
+  const plotW = Math.max(160, cw - PAD_X * 2);
 
   const vals = dogRows.map((r) => {
     const v = r[metric];
@@ -412,44 +414,90 @@ export default function ItchAnalyticsPanel({
     return C_COLOR[c]?.fg || "#73d13d";
   };
 
-  // 右侧独立栏标签自动防重叠排布（C2 / C1 / Whistle基线 / C0 永不打架、永不压住折线）
-  const rightGutterLabels = (() => {
-    const items: Array<{ key: string; y: number; text: string; fg: string; bg?: string; bd?: string }> = [];
+  // 智能图内贴边微徽标：零额外右侧黑边浪费，自动检测折线在左右两端高度并挑最空旷的一侧贴边半透明停靠
+  const smartBandBadges = (() => {
+    const raw: Array<{ key: string; y: number; text: string; fg: string; bg: string; bd: string }> = [];
     const yC2 = yAt(Math.min(yMax, th.c2Line));
     const yC1 = yAt(Math.min(yMax, th.c1Line));
-    if (yMax > th.c2Line && yC2 - PT >= 12) {
-      items.push({ key: "c2", y: (PT + yC2) / 2, text: th.c2Text, fg: "#ff9c6e" });
+    if (yMax > th.c2Line && yC2 - PT >= 14) {
+      raw.push({
+        key: "c2",
+        y: Math.max(PT + 10, Math.min(yC2 - 8, PT + 12)),
+        text: th.c2Text,
+        fg: "#ff9c6e",
+        bg: "rgba(24,14,14,0.78)",
+        bd: "rgba(255,120,117,0.35)",
+      });
     }
-    if (yMax > th.c1Line && yC1 - yC2 >= 12) {
-      items.push({ key: "c1", y: (yC2 + yC1) / 2, text: th.c1Text, fg: "#ffd666" });
+    if (yMax > th.c1Line && yC1 - yC2 >= 15) {
+      raw.push({
+        key: "c1",
+        y: (yC2 + yC1) / 2,
+        text: th.c1Text,
+        fg: "#ffd666",
+        bg: "rgba(24,20,12,0.78)",
+        bd: "rgba(255,197,61,0.35)",
+      });
     }
     if (showPopBase && th.popLine <= yMax) {
-      items.push({
+      raw.push({
         key: "pop",
         y: yAt(th.popLine),
         text: th.popShort,
         fg: "#5cdbd3",
-        bg: "rgba(19,194,194,0.16)",
-        bd: "rgba(92,219,211,0.45)",
+        bg: "rgba(12,26,28,0.86)",
+        bd: "rgba(92,219,211,0.48)",
       });
     }
-    items.push({ key: "c0", y: (yC1 + (PT + ch)) / 2, text: th.c0Text, fg: "#95de64" });
-    items.sort((a, b) => a.y - b.y);
-    const minGap = 16;
-    for (let i = 1; i < items.length; i++) {
-      if (items[i].y - items[i - 1].y < minGap) {
-        items[i].y = items[i - 1].y + minGap;
-      }
+    if (PT + ch - yC1 >= 14) {
+      raw.push({
+        key: "c0",
+        y: Math.min(PT + ch - 8, Math.max(yC1 + 10, PT + ch - 10)),
+        text: th.c0Text,
+        fg: "#95de64",
+        bg: "rgba(14,24,14,0.78)",
+        bd: "rgba(149,222,100,0.32)",
+      });
     }
-    if (items.length > 0 && items[items.length - 1].y > PT + ch - 4) {
-      items[items.length - 1].y = PT + ch - 4;
-      for (let i = items.length - 2; i >= 0; i--) {
-        if (items[i + 1].y - items[i].y < minGap) {
-          items[i].y = Math.max(PT + 8, items[i + 1].y - minGap);
+    // 对每个徽标在候选横坐标槽位（右端、左端、72%、28%）中挑选离实测折线和基线最远的位置！
+    const pts = dogRows.map((_, i) => ({
+      x: xAt(i),
+      y1: yAt(vals[i]),
+      y2: showSelfBase && hasSelfCurve ? yAt(dynSelfVals[i]) : -999,
+    }));
+    const placed: Array<{ key: string; cx: number; y: number; w: number; text: string; fg: string; bg: string; bd: string }> = [];
+    for (const it of raw) {
+      const bw = Math.round(it.text.length * 7.2 + 12);
+      const cands = [
+        PL + cw - bw / 2 - 5,
+        PL + bw / 2 + 5,
+        PL + cw * 0.72,
+        PL + cw * 0.28,
+      ];
+      let bestCx = cands[0];
+      let bestScore = -1e9;
+      for (const cx of cands) {
+        let minDist = 9999;
+        for (const pt of pts) {
+          if (Math.abs(pt.x - cx) <= bw / 2 + 18) {
+            minDist = Math.min(minDist, Math.abs(pt.y1 - it.y), Math.abs(pt.y2 - it.y));
+          }
+        }
+        for (const prev of placed) {
+          if (Math.abs(prev.cx - cx) < (prev.w + bw) / 2 + 8 && Math.abs(prev.y - it.y) < 17) {
+            minDist -= 400;
+          }
+        }
+        // 轻微偏好靠右端对齐，视觉更整齐
+        const alignBonus = cx === cands[0] ? 6 : 0;
+        if (minDist + alignBonus > bestScore) {
+          bestScore = minDist + alignBonus;
+          bestCx = cx;
         }
       }
+      placed.push({ ...it, cx: bestCx, w: bw });
     }
-    return items;
+    return placed;
   })();
 
   // Whistle 4 档标尺定位（按 Whistle 原生 24h 累计纯抓挠秒数分段映射）
@@ -889,42 +937,38 @@ export default function ItchAnalyticsPanel({
                         </g>
                       );
                     })}
-                    <line x1={PL + cw} y1={PT} x2={PL + cw} y2={PT + ch} stroke="rgba(255,255,255,0.10)" />
-
-                    {/* Whistle 群体健康基线（仅画参考虚线，文字统一置于右侧独立栏，不遮挡左端折线） */}
+                    {/* Whistle 群体健康基线虚线 */}
                     {showPopBase && th.popLine <= yMax && (
                       <line
                         x1={PL}
                         y1={yAt(th.popLine)}
-                        x2={PL + cw + 5}
+                        x2={PL + cw}
                         y2={yAt(th.popLine)}
                         stroke="#36cfc9"
-                        strokeWidth={1.5}
+                        strokeWidth={1.4}
                         strokeDasharray="5,4"
                       />
                     )}
 
-                    {/* 右侧独立标注栏：C2 / C1 / Whistle基线 / C0 自动防重叠展示，完全脱离折线区 */}
-                    {rightGutterLabels.map((lb) => (
-                      <g key={lb.key}>
-                        {lb.bg && (
-                          <rect
-                            x={PL + cw + 5}
-                            y={lb.y - 9}
-                            width={PR - 9}
-                            height={15}
-                            rx={3}
-                            fill={lb.bg}
-                            stroke={lb.bd || "none"}
-                            strokeWidth={0.8}
-                          />
-                        )}
+                    {/* 图内自适应空白槽位微徽标（零右侧空白浪费、自动避开曲线波峰） */}
+                    {smartBandBadges.map((lb) => (
+                      <g key={lb.key} pointerEvents="none">
+                        <rect
+                          x={lb.cx - lb.w / 2}
+                          y={lb.y - 8}
+                          width={lb.w}
+                          height={15}
+                          rx={4}
+                          fill={lb.bg}
+                          stroke={lb.bd}
+                          strokeWidth={0.8}
+                        />
                         <text
-                          x={PL + cw + 9}
+                          x={lb.cx}
                           y={lb.y + 3}
-                          textAnchor="start"
-                          fontSize={10.5}
-                          fontWeight={lb.key === "pop" ? 700 : 600}
+                          textAnchor="middle"
+                          fontSize={10}
+                          fontWeight={600}
                           fill={lb.fg}
                         >
                           {lb.text}
@@ -1065,7 +1109,9 @@ export default function ItchAnalyticsPanel({
                             : metric === "scratch_count"
                               ? `${Math.round(r.scratch_duration_s)}s·${(r.rate_per_hour ?? 0).toFixed(1)}/h`
                               : metric === "sleep_interrupt_count"
-                                ? `睡${(r.sleep_hours ?? 0).toFixed(1)}h`
+                                ? (r.sleep_interrupt_bouts ?? 0) > (r.sleep_interrupt_count ?? 0)
+                                  ? `连挠${r.sleep_interrupt_bouts}段`
+                                  : `睡${(r.sleep_hours ?? 0).toFixed(1)}h`
                                 : `${r.scratch_count}次`;
                         const haloStyle = {
                           paintOrder: "stroke" as const,
@@ -1148,7 +1194,9 @@ export default function ItchAnalyticsPanel({
                           当日动态个体基线：<b>{hr.dynamic_baseline_rate} 次/h</b>（约 {hr.dynamic_baseline_count} 次/天 · 自身 {hr.ratio_vs_self ?? "-"}× · 群体 {hr.ratio_vs_group ?? "-"}×）
                         </div>
                         <div style={{ color: (hr.sleep_interrupt_count ?? 0) >= 2 ? "#ff85c0" : "rgba(255,255,255,0.82)" }}>
-                          🛌 睡眠 <b>{hr.sleep_hours ?? 0}h</b> · 被瘙痒打断 <b>{hr.sleep_interrupt_count ?? 0} 次</b>（凌晨深睡0-5h打断 {hr.deep_night_interrupt_count ?? 0} 次）
+                          🛌 睡眠 <b>{hr.sleep_hours ?? 0}h</b> · 被痒醒 <b>{hr.sleep_interrupt_count ?? 0} 次</b>
+                          {(hr.sleep_interrupt_bouts ?? 0) > (hr.sleep_interrupt_count ?? 0) ? `（醒后连挠 ${hr.sleep_interrupt_bouts} 段）` : ""}
+                          {" · "}深睡0-5h <b>{hr.deep_night_interrupt_count ?? 0} 次</b>
                         </div>
                         <div style={{ opacity: 0.72 }}>
                           有效佩戴 {hr.wear_hours}h（累计 {hr.total_green_days} 绿灯天）· 夜间 {hr.night_count} 次 · 10min簇发 {hr.cluster_count ?? 0} 次
@@ -1171,38 +1219,39 @@ export default function ItchAnalyticsPanel({
                     background: "rgba(255,133,192,0.035)",
                   }}
                 >
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5, marginBottom: 4 }}>
-                    <Tooltip title="基于三轴加速度呼吸静息态(波动≤0.01g且朝向变化≤1°)识别连续≥5min真睡眠；若熟睡中被抓挠直接打断（或醒后3min内抓挠），记为一次睡眠被瘙痒打断。点击下方红针可直接看痒醒视频！">
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5, marginBottom: 4, whiteSpace: "nowrap" }}>
+                    <Tooltip title="同一段≥5min真睡眠被抓挠痒醒记为 1 次痒醒（若醒后90s内连续狂挠多段，自动归入该次痒醒簇，红针数与痒醒次数 1:1 严格一致）。点击任一红针或下方时刻标签可直接看三段合并视频！">
                       <Text strong style={{ fontSize: 12, cursor: "help" }}>
-                        🛌 睡眠被痒醒剖面
+                        🛌 睡眠被痒醒
                       </Text>
                     </Tooltip>
                     {focusRow && (
                       <span style={{ fontSize: 10.5 }}>
-                        <span style={{ opacity: 0.7 }}>{focusRow.date.slice(5)} 睡{focusRow.sleep_hours ?? 0}h · </span>
+                        <span style={{ opacity: 0.7 }}>{focusRow.date.slice(5)} 睡{(focusRow.sleep_hours ?? 0).toFixed(1)}h · </span>
                         <b style={{ color: (focusRow.sleep_interrupt_count ?? 0) >= 5 ? "#ff7875" : (focusRow.sleep_interrupt_count ?? 0) >= 2 ? "#ffc53d" : "#95de64" }}>
                           痒醒 {focusRow.sleep_interrupt_count ?? 0}次
                         </b>
+                        {(focusRow.sleep_interrupt_bouts ?? 0) > (focusRow.sleep_interrupt_count ?? 0) && (
+                          <span style={{ opacity: 0.75 }}> ({focusRow.sleep_interrupt_bouts}段)</span>
+                        )}
                       </span>
                     )}
                   </div>
 
-                  {/* 24h 睡眠块 + 红色闪电痒醒针条带 */}
+                  {/* 24h 睡眠块 + 红色闪电痒醒针条带（红针数与痒醒次数 1:1 对应） */}
                   <div
                     style={{
                       position: "relative",
-                      height: 24,
+                      height: 22,
                       borderRadius: 4,
                       background: "rgba(255,255,255,0.04)",
                       border: "1px solid rgba(255,255,255,0.08)",
                       overflow: "visible",
                     }}
                   >
-                    {/* 深夜底色提示 (00-06h, 22-24h) */}
                     <div style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: "25%", background: "rgba(114,46,209,0.08)", borderRadius: "4px 0 0 4px" }} />
                     <div style={{ position: "absolute", right: 0, top: 0, bottom: 0, width: "8.33%", background: "rgba(114,46,209,0.08)", borderRadius: "0 4px 4px 0" }} />
 
-                    {/* 紫蓝色真睡眠区间块 */}
                     {(focusRow?.sleep_spans ?? []).map(([m0, m1], idx) => (
                       <Tooltip key={`sl-${idx}`} title={`睡眠时段 ${fmtMinClock(m0)}–${fmtMinClock(m1)}（连续睡 ${Math.round(m1 - m0)} 分钟）`}>
                         <div
@@ -1210,8 +1259,8 @@ export default function ItchAnalyticsPanel({
                             position: "absolute",
                             left: `${(m0 / 1440) * 100}%`,
                             width: `${Math.max(0.6, ((m1 - m0) / 1440) * 100)}%`,
-                            top: 4,
-                            bottom: 4,
+                            top: 3,
+                            bottom: 3,
                             borderRadius: 2,
                             background: "rgba(146,84,222,0.52)",
                             borderTop: "1.5px solid #b37feb",
@@ -1220,58 +1269,111 @@ export default function ItchAnalyticsPanel({
                       </Tooltip>
                     ))}
 
-                    {/* 红色高醒目瘙痒打断针（点击三段联看：前序睡眠 → 抓挠打断 → 挠后去向！） */}
-                    {(focusRow?.sleep_interrupt_marks ?? []).map(([mAt, durS, seq, preMin, postResumed], idx) => (
-                      <Tooltip
-                        key={`intr-${seq}-${idx}`}
-                        title={`${fmtMinClock(mAt)} 三段联看：①睡前连睡 ${preMin}min → ②抓挠 ${durS}s (#${seq}) → ③${postResumed ? "挠后恢复入睡" : "挠后醒来活动"}（点击看合并视频）`}
-                      >
-                        <div
-                          onClick={() =>
-                            focusRow &&
-                            onPreviewClip?.(focusRow.date, focusRow.dog_key, {
-                              seq,
-                              filterSeqs: focusRow.sleep_interrupt_seqs,
-                              triStage: true,
-                            })
-                          }
-                          style={{
-                            position: "absolute",
-                            left: `${(mAt / 1440) * 100}%`,
-                            top: -2,
-                            bottom: -2,
-                            width: 7,
-                            transform: "translateX(-50%)",
-                            cursor: "pointer",
-                            display: "flex",
-                            flexDirection: "column",
-                            alignItems: "center",
-                            zIndex: 4,
-                          }}
+                    {(focusRow?.sleep_interrupt_marks ?? []).map(([mAt, durS, seq, preMin, postResumed, boutCnt], idx) => {
+                      const bc = boutCnt ?? 1;
+                      return (
+                        <Tooltip
+                          key={`intr-${seq}-${idx}`}
+                          title={`${fmtMinClock(mAt)} 三段联看：①睡前连睡 ${preMin}min → ②${bc > 1 ? `连续狂挠 ${bc} 段共 ${durS}s` : `抓挠 ${durS}s`} (#${seq}) → ③${postResumed ? "挠后恢复入睡" : "挠后醒来活动"}（点击看合并视频）`}
                         >
-                          <div style={{ width: 5, height: 5, borderRadius: "50%", background: "#ff4d4f", boxShadow: "0 0 6px #ff4d4f" }} />
-                          <div style={{ width: 2.2, flex: 1, background: "#ff4d4f", boxShadow: "0 0 4px #ff7875" }} />
-                        </div>
-                      </Tooltip>
-                    ))}
+                          <div
+                            onClick={() =>
+                              focusRow &&
+                              onPreviewClip?.(focusRow.date, focusRow.dog_key, {
+                                seq,
+                                filterSeqs: focusRow.sleep_interrupt_seqs,
+                                triStage: true,
+                              })
+                            }
+                            style={{
+                              position: "absolute",
+                              left: `${(mAt / 1440) * 100}%`,
+                              top: -2,
+                              bottom: -2,
+                              width: 8,
+                              transform: "translateX(-50%)",
+                              cursor: "pointer",
+                              display: "flex",
+                              flexDirection: "column",
+                              alignItems: "center",
+                              zIndex: 4,
+                            }}
+                          >
+                            <div style={{ width: bc > 1 ? 6 : 4.5, height: bc > 1 ? 6 : 4.5, borderRadius: "50%", background: "#ff4d4f", boxShadow: "0 0 5px #ff4d4f" }} />
+                            <div style={{ width: bc > 1 ? 2.6 : 1.8, flex: 1, background: "#ff4d4f" }} />
+                          </div>
+                        </Tooltip>
+                      );
+                    })}
                   </div>
 
-                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 9.5, opacity: 0.48, marginTop: 2 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 9.5, opacity: 0.46, marginTop: 1 }}>
                     <span>00h</span>
                     <span>06h</span>
                     <span>12h</span>
                     <span>18h</span>
                     <span>24h</span>
                   </div>
-                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10.5, marginTop: 1 }}>
+
+                  {/* 当日每次痒醒的独立可点标签列表（即使时间靠得很近也能逐个看清、逐个点开三段视频！） */}
+                  {(focusRow?.sleep_interrupt_marks?.length ?? 0) > 0 && (
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        gap: 4,
+                        marginTop: 4,
+                        maxHeight: 46,
+                        overflowY: "auto",
+                      }}
+                    >
+                      {(focusRow?.sleep_interrupt_marks ?? []).map(([mAt, durS, seq, preMin, postResumed, boutCnt], idx) => {
+                        const bc = boutCnt ?? 1;
+                        return (
+                          <Tooltip
+                            key={`chip-${seq}-${idx}`}
+                            title={`睡 ${preMin}min 后痒醒 → ${bc > 1 ? `连挠${bc}段(${durS}s)` : `挠${durS}s`} → ${postResumed ? "复睡" : "醒来活动"}（点击看三段合并视频）`}
+                          >
+                            <span
+                              onClick={() =>
+                                focusRow &&
+                                onPreviewClip?.(focusRow.date, focusRow.dog_key, {
+                                  seq,
+                                  filterSeqs: focusRow.sleep_interrupt_seqs,
+                                  triStage: true,
+                                })
+                              }
+                              style={{
+                                cursor: "pointer",
+                                fontSize: 10,
+                                lineHeight: "17px",
+                                padding: "0 5px",
+                                borderRadius: 4,
+                                background: bc >= 3 ? "rgba(255,77,79,0.22)" : "rgba(255,133,192,0.14)",
+                                border: `1px solid ${bc >= 3 ? "rgba(255,120,117,0.5)" : "rgba(255,133,192,0.32)"}`,
+                                color: bc >= 3 ? "#ffccc7" : "#ffd6e7",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              ▶{fmtMinClock(mAt)}{bc > 1 ? ` ×${bc}` : ` ${Math.round(durS)}s`}
+                            </span>
+                          </Tooltip>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10, marginTop: 3, opacity: 0.82 }}>
                     <span>
-                      <span style={{ color: "#b37feb" }}>■ 睡眠</span>
-                      {"  "}
-                      <span style={{ color: "#ff7875", fontWeight: 600 }}>┃ 痒醒打断</span>
+                      <span style={{ color: "#b37feb" }}>■睡眠</span>{" "}
+                      <span style={{ color: "#ff7875", fontWeight: 600 }}>┃痒醒</span>
                     </span>
-                    <span style={{ opacity: 0.78 }}>
+                    <span>
                       累计 <b style={{ color: "#ff85c0" }}>{activeBaseline.total_sleep_interrupts ?? 0}次</b>
-                      （占{activeBaseline.sleep_interrupt_pct ?? 0}% · 深睡{activeBaseline.deep_night_interrupts ?? 0}次）
+                      {(activeBaseline.total_sleep_interrupt_bouts ?? 0) > (activeBaseline.total_sleep_interrupts ?? 0)
+                        ? `(${activeBaseline.total_sleep_interrupt_bouts}段)`
+                        : ""}
+                      {" · "}深睡{activeBaseline.deep_night_interrupts ?? 0}次
                     </span>
                   </div>
                 </div>
@@ -1526,7 +1628,7 @@ export default function ItchAnalyticsPanel({
                             style={{ color: col, fontWeight: 700 }}
                             onClick={(e) => { e.stopPropagation(); setPinnedDate(r.date); onSelectDate?.(r.date); onPreviewClip?.(r.date, r.dog_key, { filterSeqs: r.sleep_interrupt_seqs, triStage: true }); }}
                           >
-                            ▶ {ic}次 <span style={{ opacity: 0.68, fontWeight: 400, fontSize: 11 }}>({sh}h)</span>
+                            ▶ {ic}次{(r.sleep_interrupt_bouts ?? 0) > ic ? `(${r.sleep_interrupt_bouts}段)` : ""} <span style={{ opacity: 0.65, fontWeight: 400, fontSize: 10.5 }}>{sh}h</span>
                           </a>
                         </Tooltip>
                       ) : (

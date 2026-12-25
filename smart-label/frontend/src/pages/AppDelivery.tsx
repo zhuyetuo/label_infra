@@ -529,7 +529,7 @@ function buildTriStageContext(
       const pe = evs[j];
       const peEnd = pe.start_ts + pe.duration_s;
       if (firstScStart - peEnd > 180) break;
-      if (pe.class_id === 3 && firstScStart - peEnd <= 25 && preSleepEnd === null) {
+      if (pe.class_id === 3 && firstScStart - peEnd <= 90 && preSleepEnd === null) {
         firstScStart = pe.start_ts;
         continue;
       }
@@ -559,7 +559,7 @@ function buildTriStageContext(
     }
     for (let j = idx + 1; j < evs.length; j++) {
       const ne = evs[j];
-      if (ne.start_ts - lastScEnd > 25) break;
+      if (ne.start_ts - lastScEnd > 90) break;
       if (ne.sleep && ne.duration_s >= 20) break;
       if (ne.class_id === 3) {
         lastScEnd = ne.start_ts + ne.duration_s;
@@ -573,7 +573,7 @@ function buildTriStageContext(
   // 计算三段合并播放起止时间：确保一定覆盖「睡前静息段 + 唤醒抬头过渡 + 抓挠全段 + 挠后状态段」
   const anchorPre = preSleepEnd !== null ? Math.min(firstScStart, preSleepEnd) : firstScStart;
   const winStartTs = Math.max(ev.start_ts - 160, anchorPre - preSpan);
-  const winEndTs = Math.min(ev.start_ts + ev.duration_s + 160, lastScEnd + postSpan);
+  const winEndTs = Math.min(ev.start_ts + ev.duration_s + 260, lastScEnd + postSpan);
   const prePadS = Math.max(0, Math.ceil(ev.start_ts - winStartTs));
   const postPadS = Math.max(0, Math.ceil(winEndTs - (ev.start_ts + ev.duration_s)));
 
