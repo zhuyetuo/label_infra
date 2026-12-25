@@ -193,24 +193,25 @@ export default function DeliveryImuWave(p: DeliveryImuWaveProps) {
                 ctx.fillRect(curX1, u.bbox.top, bRight - curX1, u.bbox.height);
               }
 
-              // 醒目高亮当前段 [0, evDurS]：金色聚光底色 + 左右实线边界 + 上下金色横梁
+              // 当前段 [0, evDurS]：浅色底 + 淡虚线左右边界（不遮挡起止波形细节）+ 细上下边线
               const curW = Math.max(3, curX1 - curX0);
-              ctx.fillStyle = "rgba(250, 219, 20, 0.12)";
+              ctx.fillStyle = "rgba(250, 219, 20, 0.08)";
               ctx.fillRect(curX0, u.bbox.top, curW, u.bbox.height);
 
-              ctx.fillStyle = "#fadb14";
-              ctx.fillRect(curX0, u.bbox.top, curW, 2.5);
-              ctx.fillRect(curX0, u.bbox.top + u.bbox.height - 2.5, curW, 2.5);
+              ctx.fillStyle = "rgba(250, 219, 20, 0.45)";
+              ctx.fillRect(curX0, u.bbox.top, curW, 1.5);
+              ctx.fillRect(curX0, u.bbox.top + u.bbox.height - 1.5, curW, 1.5);
 
-              ctx.strokeStyle = "#fadb14";
-              ctx.lineWidth = 2;
-              ctx.setLineDash([]);
+              ctx.strokeStyle = "rgba(250, 219, 20, 0.52)";
+              ctx.lineWidth = 1;
+              ctx.setLineDash([4, 3]);
               ctx.beginPath();
               ctx.moveTo(curX0 + 0.5, u.bbox.top);
               ctx.lineTo(curX0 + 0.5, u.bbox.top + u.bbox.height);
               ctx.moveTo(Math.max(curX0 + 2, curX1 - 0.5), u.bbox.top);
               ctx.lineTo(Math.max(curX0 + 2, curX1 - 0.5), u.bbox.top + u.bbox.height);
               ctx.stroke();
+              ctx.setLineDash([]);
 
               // 顶部实心胶囊标签放在波形区上方专属留白带（完全不与红/绿/蓝波形线条重叠！）
               const badgeH = 17;
