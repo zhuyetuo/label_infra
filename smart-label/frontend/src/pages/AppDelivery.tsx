@@ -3370,7 +3370,28 @@ export default function AppDelivery() {
         <>
           {/* 单狗切换栏：想看哪只点哪只，一次只展示一只狗，每只狗带复核进度与完全确认标志 */}
           {(() => {
-            const perDogStats = data.dogs.map((d) => ({ dog: d, stat: getDogReviewStat(d, data.site) }));
+            const isScratchMode = clsFilter === 3;
+            const clsNameOf = (c: number) =>
+              c === -1 ? "全部" : c === 3 ? "抓挠" : c === 2 ? "活动" : c === 1 ? "静止" : c === SLEEP_FILTER ? "睡眠" : c === 0 ? "未佩戴" : "无数据";
+            const activeClsName = clsNameOf(clsFilter);
+            const perDogStats = data.dogs.map((d) => {
+              const stat = getDogReviewStat(d, data.site);
+              const clsEvs = clsFilter === NODATA_FILTER
+                ? []
+                : d.events.filter((ev) =>
+                    clsFilter === -1
+                      ? true
+                      : clsFilter === SLEEP_FILTER
+                        ? !!ev.sleep
+                        : ev.class_id === clsFilter,
+                  );
+              const dRevItems = dogReviewsMap.get(stat.dKey) ?? [];
+              let clsRev = 0;
+              for (const ev of clsEvs) {
+                if (matchEventReview(ev, dRevItems)) clsRev++;
+              }
+              return { dog: d, stat, clsTotal: clsEvs.length, clsRev, clsPending: Math.max(0, clsEvs.length - clsRev) };
+            });
             const totDogs = perDogStats.length;
             const doneDogs = perDogStats.filter((x) => x.stat.done || x.stat.totalScratches === 0).length;
             const totSc = perDogStats.reduce((s, x) => s + x.stat.totalScratches, 0);
@@ -3379,41 +3400,64 @@ export default function AppDelivery() {
             const falseSc = perDogStats.reduce((s, x) => s + x.stat.falseScratches, 0);
             const unsureSc = perDogStats.reduce((s, x) => s + x.stat.unsureScratches, 0);
             const allDayConfirmed = totDogs > 0 && doneDogs >= totDogs;
-            const renderDogBtn = ({ dog: d, stat }: typeof perDogStats[number]) => {
+            const totClsAll = perDogStats.reduce((s, x) => s + x.clsTotal, 0);
+            const totClsRev = perDogStats.reduce((s, x) => s + x.clsRev, 0);
+            const totClsPending = Math.max(0, totClsAll - totClsRev);
+            const renderDogBtn = ({ dog: d, stat, clsTotal, clsRev, clsPending }: typeof perDogStats[number]) => {
               const dKey = stat.dKey;
               const isAct = dKey === (activeDog || `${data.dogs[0]?.site || data.site}::${data.dogs[0]?.dog_name}`);
               const cage = bolangwangCageNum(d.site || data.site, d.source_imus);
+              const clsDone = isScratchMode ? stat.done : (clsTotal > 0 && clsPending === 0);
               return (
                 <Tooltip
                   key={dKey}
                   title={
-                    stat.done
-                      ? `✅ 已完全确认：抓挠 ${stat.reviewedScratches}/${stat.totalScratches}（真抓挠 ${stat.trueScratches} · 非抓挠 ${stat.falseScratches}${stat.unsureScratches > 0 ? ` · 不确定 ${stat.unsureScratches}` : ""}）`
-                      : `待确认 ${Math.max(0, stat.totalScratches - stat.reviewedScratches)} 条（已核 ${stat.reviewedScratches}/${stat.totalScratches}）`
+                    isScratchMode
+                      ? stat.done
+                        ? `✅ 已完全确认：抓挠 ${stat.reviewedScratches}/${stat.totalScratches}（真抓挠 ${stat.trueScratches} · 非抓挠 ${stat.falseScratches}${stat.unsureScratches > 0 ? ` · 不确定 ${stat.unsureScratches}` : ""}）`
+                        : `抓挠待确认 ${Math.max(0, stat.totalScratches - stat.reviewedScratches)} 条（已核 ${stat.reviewedScratches}/${stat.totalScratches}）`
+                      : `${activeClsName} 共 ${clsTotal} 条 · 已核 ${clsRev} · 待核 ${clsPending}`
                   }
                 >
                   <Button
                     size="small"
                     type={isAct ? "primary" : "default"}
-                    style={!isAct && stat.done ? { borderColor: "#52c41a", background: "rgba(82,196,26,0.10)" } : undefined}
+                    style={!isAct && clsDone ? { borderColor: "#52c41a", background: "rgba(82,196,26,0.10)" } : undefined}
                     onClick={() => setActiveDog(dKey)}
                   >
                     <Space size={4}>
                       <SitePill site={d.site || data.site} />
                       {cage !== null && <span style={{ fontSize: 11, opacity: 0.85 }}>cam{cage}</span>}
                       <span>{d.dog_name}</span>
-                      <span style={{ fontSize: 11, opacity: 0.85 }}>抓挠 {d.summary.scratch_count}次</span>
-                      {stat.done ? (
-                        <span style={{ fontSize: 10.5, fontWeight: 700, color: isAct ? "#d9f7be" : "#52c41a", marginLeft: 2 }}>
-                          ✓全确认
-                        </span>
-                      ) : stat.reviewedScratches > 0 ? (
-                        <span style={{ fontSize: 10.5, fontWeight: 600, color: "#ffd666", marginLeft: 2 }}>
-                          ({stat.reviewedScratches}/{stat.totalScratches})
-                        </span>
-                      ) : stat.totalScratches > 0 ? (
-                        <span style={{ fontSize: 10, opacity: 0.65, marginLeft: 1 }}>⏳</span>
-                      ) : null}
+                      {isScratchMode ? (
+                        <>
+                          <span style={{ fontSize: 11, opacity: 0.85 }}>抓挠 {d.summary.scratch_count}次</span>
+                          {stat.done ? (
+                            <span style={{ fontSize: 10.5, fontWeight: 700, color: isAct ? "#d9f7be" : "#52c41a", marginLeft: 2 }}>
+                              ✓全确认
+                            </span>
+                          ) : stat.reviewedScratches > 0 ? (
+                            <span style={{ fontSize: 10.5, fontWeight: 600, color: "#ffd666", marginLeft: 2 }}>
+                              ({stat.reviewedScratches}/{stat.totalScratches})
+                            </span>
+                          ) : stat.totalScratches > 0 ? (
+                            <span style={{ fontSize: 10, opacity: 0.65, marginLeft: 1 }}>⏳</span>
+                          ) : null}
+                        </>
+                      ) : (
+                        <>
+                          <span style={{ fontSize: 11, opacity: 0.85 }}>{activeClsName} {clsTotal}</span>
+                          {clsDone ? (
+                            <span style={{ fontSize: 10.5, fontWeight: 700, color: isAct ? "#d9f7be" : "#52c41a", marginLeft: 2 }}>
+                              ✓已核
+                            </span>
+                          ) : clsPending > 0 ? (
+                            <span style={{ fontSize: 10.5, fontWeight: 600, color: isAct ? "#fff1b8" : "#faad14", marginLeft: 1 }}>
+                              待{clsPending}
+                            </span>
+                          ) : null}
+                        </>
+                      )}
                     </Space>
                   </Button>
                 </Tooltip>
@@ -3425,13 +3469,25 @@ export default function AppDelivery() {
               const s = x.dog.site || data.site;
               return s !== "bolangwang" && s !== "yingpeng";
             });
-            const daySummaryBadge = allDayConfirmed ? (
+            const daySummaryBadge = isScratchMode ? (
+              allDayConfirmed ? (
+                <Tag color="success" style={{ margin: 0, fontWeight: 600, fontSize: 11.5 }}>
+                  🏅 {data.date.slice(5)} 已全确认（真 {trueSc} · 非 {falseSc}{unsureSc > 0 ? ` · ?${unsureSc}` : ""}）
+                </Tag>
+              ) : (
+                <Tag color="warning" style={{ margin: 0, fontSize: 11.5 }}>
+                  {data.date.slice(5)} 抓挠已核 {revSc}/{totSc} 条 · 确认 {doneDogs}/{totDogs} 犬
+                </Tag>
+              )
+            ) : clsFilter === NODATA_FILTER ? (
+              <Tag style={{ margin: 0, fontSize: 11.5 }}>{data.date.slice(5)} 无数据段无需复核</Tag>
+            ) : totClsPending === 0 && totClsAll > 0 ? (
               <Tag color="success" style={{ margin: 0, fontWeight: 600, fontSize: 11.5 }}>
-                🏅 {data.date.slice(5)} 已全确认（真 {trueSc} · 非 {falseSc}{unsureSc > 0 ? ` · ?${unsureSc}` : ""}）
+                ✓ {data.date.slice(5)} {activeClsName}已核完（{totClsRev}/{totClsAll}）
               </Tag>
             ) : (
-              <Tag color={revSc > 0 ? "gold" : "default"} style={{ margin: 0, fontSize: 11.5 }}>
-                {data.date.slice(5)} 进度：{doneDogs}/{totDogs} 犬 · 已核 {revSc}/{totSc}
+              <Tag color="warning" style={{ margin: 0, fontSize: 11.5 }}>
+                {data.date.slice(5)} {activeClsName}待核 {totClsPending} 条（已核 {totClsRev}/{totClsAll}）
               </Tag>
             );
             return (
@@ -3613,6 +3669,23 @@ export default function AppDelivery() {
                       };
                       return (
                         <>
+                          <Tooltip title="点击查看全部类别片段">
+                            <Tag
+                              color={cf === -1 ? "blue" : undefined}
+                              onClick={() => {
+                                updateClsFilter(-1);
+                                setRevFilter("all");
+                                setTablePageMap((o) => ({ ...o, [dKey]: 1 }));
+                              }}
+                              style={{
+                                margin: 0,
+                                cursor: "pointer",
+                                fontWeight: cf === -1 ? 700 : 500,
+                              }}
+                            >
+                              全部 {dog.events.length}
+                            </Tag>
+                          </Tooltip>
                           <Tooltip title="点击切换到「抓挠」片段列表（再次点击回到全部）">
                             <Tag
                               color="#c44e52"
@@ -3701,14 +3774,20 @@ export default function AppDelivery() {
                     )}
                   </Space>
                   <Space size={6} wrap align="center">
-                    {curDogStat.done || curDogStat.totalScratches === 0 ? (
+                    {cf !== 3 ? (
                       <Space size={6}>
-                        <Tag color="success" icon={<CheckCircleFilled />} style={{ margin: 0 }}>
-                          {curDogStat.totalScratches > 0
-                            ? `已核完 ${curDogStat.reviewedScratches}/${curDogStat.totalScratches}（真${curDogStat.trueScratches}/非${curDogStat.falseScratches}）`
-                            : "0 抓挠"}
-                        </Tag>
-                        {cf !== 3 && videoList.length > 0 && (
+                        {cf === NODATA_FILTER ? (
+                          <Tag style={{ margin: 0 }}>无数据 {gapsInRange.length} 段</Tag>
+                        ) : revCounts.pending === 0 && videoList.length > 0 ? (
+                          <Tag color="success" icon={<CheckCircleFilled />} style={{ margin: 0 }}>
+                            {cf === -1 ? "全部" : cf === 2 ? "活动" : cf === 1 ? "静止" : cf === SLEEP_FILTER ? "睡眠" : "未佩戴"}已核完 ({videoList.length - revCounts.pending}/{videoList.length})
+                          </Tag>
+                        ) : (
+                          <Tag color="warning" style={{ margin: 0 }}>
+                            {cf === -1 ? "全部" : cf === 2 ? "活动" : cf === 1 ? "静止" : cf === SLEEP_FILTER ? "睡眠" : "未佩戴"}待核 {revCounts.pending} 条
+                          </Tag>
+                        )}
+                        {videoList.length > 0 && (
                           <Button
                             size="small"
                             type="primary"
@@ -3719,14 +3798,20 @@ export default function AppDelivery() {
                               if (firstPending) void openVideoFor(dog, firstPending, videoList);
                             }}
                           >
-                            复核当前类 ({videoList.length})
+                            复核当前类 ({revCounts.pending > 0 ? `待${revCounts.pending}` : videoList.length})
                           </Button>
                         )}
                       </Space>
+                    ) : curDogStat.done || curDogStat.totalScratches === 0 ? (
+                      <Tag color="success" icon={<CheckCircleFilled />} style={{ margin: 0 }}>
+                        {curDogStat.totalScratches > 0
+                          ? `抓挠已核完 ${curDogStat.reviewedScratches}/${curDogStat.totalScratches}（真${curDogStat.trueScratches}/非${curDogStat.falseScratches}）`
+                          : "0 抓挠"}
+                      </Tag>
                     ) : (
                       <>
                         <Tag color="warning" style={{ margin: 0 }}>
-                          待核 {curDogStat.totalScratches - curDogStat.reviewedScratches} 条
+                          抓挠待核 {curDogStat.totalScratches - curDogStat.reviewedScratches} 条
                         </Tag>
                         <Button
                           size="small"
