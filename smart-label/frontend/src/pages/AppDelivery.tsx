@@ -3604,12 +3604,83 @@ export default function AppDelivery() {
                       return cage !== null ? <Tag color="geekblue" style={{ margin: 0 }}>{cage}号笼</Tag> : null;
                     })()}
                     <Text strong style={{ fontSize: 15 }}>{dog.dog_name}</Text>
-                    <Tag color="#c44e52" style={{ margin: 0, fontWeight: 600 }}>
-                      抓挠 {dog.summary.scratch_count} 次 · {dog.summary.scratch_s}s
-                    </Tag>
-                    <span style={{ fontSize: 12, color: "#73d13d" }}>活动 {fmtDur(dog.summary.active_s)}</span>
-                    <span style={{ fontSize: 12, color: "#69b1ff" }}>静止 {fmtDur(dog.summary.rest_s)}</span>
-                    {dog.summary.sleep_s != null && <SleepTag text={`睡眠 ${fmtDur(dog.summary.sleep_s)}`} />}
+                    {(() => {
+                      const jumpCls = (targetCls: number) => {
+                        const next = cf === targetCls ? -1 : targetCls;
+                        updateClsFilter(next);
+                        setRevFilter("all");
+                        setTablePageMap((o) => ({ ...o, [dKey]: 1 }));
+                      };
+                      return (
+                        <>
+                          <Tooltip title="点击切换到「抓挠」片段列表（再次点击回到全部）">
+                            <Tag
+                              color="#c44e52"
+                              onClick={() => jumpCls(3)}
+                              style={{
+                                margin: 0,
+                                fontWeight: 600,
+                                cursor: "pointer",
+                                outline: cf === 3 ? "2px solid #ff7875" : undefined,
+                                outlineOffset: 1,
+                              }}
+                            >
+                              抓挠 {dog.summary.scratch_count} 次 · {dog.summary.scratch_s}s
+                            </Tag>
+                          </Tooltip>
+                          <Tooltip title="点击切换到「活动」片段列表进行复核">
+                            <span
+                              onClick={() => jumpCls(2)}
+                              style={{
+                                fontSize: 12,
+                                color: "#73d13d",
+                                cursor: "pointer",
+                                padding: "1px 6px",
+                                borderRadius: 4,
+                                fontWeight: cf === 2 ? 700 : 500,
+                                background: cf === 2 ? "rgba(82,196,26,0.18)" : undefined,
+                                border: cf === 2 ? "1px solid #52c41a" : "1px solid transparent",
+                              }}
+                            >
+                              活动 {fmtDur(dog.summary.active_s)}
+                            </span>
+                          </Tooltip>
+                          <Tooltip title="点击切换到「静止/休息」片段列表进行复核">
+                            <span
+                              onClick={() => jumpCls(1)}
+                              style={{
+                                fontSize: 12,
+                                color: "#69b1ff",
+                                cursor: "pointer",
+                                padding: "1px 6px",
+                                borderRadius: 4,
+                                fontWeight: cf === 1 ? 700 : 500,
+                                background: cf === 1 ? "rgba(22,119,255,0.18)" : undefined,
+                                border: cf === 1 ? "1px solid #1677ff" : "1px solid transparent",
+                              }}
+                            >
+                              静止 {fmtDur(dog.summary.rest_s)}
+                            </span>
+                          </Tooltip>
+                          {dog.summary.sleep_s != null && (
+                            <Tooltip title="点击切换到「睡眠」片段列表进行复核">
+                              <span
+                                onClick={() => jumpCls(SLEEP_FILTER)}
+                                style={{
+                                  cursor: "pointer",
+                                  display: "inline-flex",
+                                  borderRadius: 5,
+                                  outline: cf === SLEEP_FILTER ? "2px solid #b37feb" : undefined,
+                                  outlineOffset: 1,
+                                }}
+                              >
+                                <SleepTag text={`睡眠 ${fmtDur(dog.summary.sleep_s)}`} />
+                              </span>
+                            </Tooltip>
+                          )}
+                        </>
+                      );
+                    })()}
                     <Tooltip
                       title={
                         <div style={{ fontSize: 12, lineHeight: 1.7 }}>
@@ -3631,11 +3702,27 @@ export default function AppDelivery() {
                   </Space>
                   <Space size={6} wrap align="center">
                     {curDogStat.done || curDogStat.totalScratches === 0 ? (
-                      <Tag color="success" icon={<CheckCircleFilled />} style={{ margin: 0 }}>
-                        {curDogStat.totalScratches > 0
-                          ? `已核完 ${curDogStat.reviewedScratches}/${curDogStat.totalScratches}（真${curDogStat.trueScratches}/非${curDogStat.falseScratches}）`
-                          : "0 抓挠"}
-                      </Tag>
+                      <Space size={6}>
+                        <Tag color="success" icon={<CheckCircleFilled />} style={{ margin: 0 }}>
+                          {curDogStat.totalScratches > 0
+                            ? `已核完 ${curDogStat.reviewedScratches}/${curDogStat.totalScratches}（真${curDogStat.trueScratches}/非${curDogStat.falseScratches}）`
+                            : "0 抓挠"}
+                        </Tag>
+                        {cf !== 3 && videoList.length > 0 && (
+                          <Button
+                            size="small"
+                            type="primary"
+                            ghost
+                            icon={<PlayCircleOutlined />}
+                            onClick={() => {
+                              const firstPending = videoList.find((e) => !reviewOfEv(e)) ?? videoList[0];
+                              if (firstPending) void openVideoFor(dog, firstPending, videoList);
+                            }}
+                          >
+                            复核当前类 ({videoList.length})
+                          </Button>
+                        )}
+                      </Space>
                     ) : (
                       <>
                         <Tag color="warning" style={{ margin: 0 }}>
@@ -3902,6 +3989,7 @@ export default function AppDelivery() {
                       value={cf}
                       onChange={(v) => {
                         updateClsFilter(Number(v));
+                        if (Number(v) !== 3 && revFilter !== "all") setRevFilter("all");
                         setTablePageMap((o) => ({ ...o, [dKey]: 1 }));
                       }}
                       options={[
