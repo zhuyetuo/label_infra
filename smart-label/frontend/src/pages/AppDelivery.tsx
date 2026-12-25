@@ -1,9 +1,9 @@
 import { useSearchParams } from "react-router-dom";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  Alert, Badge, Button, Card, Checkbox, Col, Collapse, Empty, Input, Modal, Progress, Row, Segmented, Select, Space, Spin, Statistic, Switch, Table, Tag, Tooltip, Typography, message, theme,
+  Alert, Badge, Button, Card, Checkbox, Col, Collapse, Drawer, Empty, Input, Modal, Progress, Row, Segmented, Select, Space, Spin, Statistic, Switch, Table, Tag, Tooltip, Typography, message, theme,
 } from "antd";
-import { CalendarOutlined, CheckCircleFilled, CheckCircleOutlined, CloseCircleFilled, CloudDownloadOutlined, CopyOutlined, PlayCircleOutlined, QuestionCircleFilled, ReloadOutlined, StepBackwardOutlined, StepForwardOutlined, ThunderboltOutlined, VideoCameraOutlined } from "@ant-design/icons";
+import { CalendarOutlined, CheckCircleFilled, CheckCircleOutlined, CloseCircleFilled, CloudDownloadOutlined, CopyOutlined, PlayCircleOutlined, QuestionCircleFilled, ReloadOutlined, SettingOutlined, StepBackwardOutlined, StepForwardOutlined, ThunderboltOutlined, VideoCameraOutlined } from "@ant-design/icons";
 import request, { errMsg } from "@/utils/request";
 import { useAuthStore } from "@/stores/authStore";
 import DeliveryImuWave, { ImuTag, loadImuWindow } from "@/components/DeliveryImuWave";
@@ -629,6 +629,7 @@ export default function AppDelivery() {
   const [autoDailySaving, setAutoDailySaving] = useState<boolean>(false);
   const prevAutoDailyRunningRef = useRef<boolean>(false);
   const loadDaysReqRef = useRef<number>(0);
+  const [toolsDrawerOpen, setToolsDrawerOpen] = useState<boolean>(false);
   const [pendingByModel, setPendingByModel] = useState<Record<string, { model: string; label: string; pending: number; total: number }[]>>({});
 
   const userRole = useAuthStore((s) => s.userInfo?.role);
@@ -2186,7 +2187,6 @@ export default function AppDelivery() {
                 },
               ]}
             />
-            <Tag color="cyan">双项圈自动合成为单虚拟项圈</Tag>
           </Space>
         }
         extra={
@@ -2202,83 +2202,21 @@ export default function AppDelivery() {
               ]}
             />
             <Segmented size="small" value={siteFilter} onChange={(v) => handleSiteChange(String(v))} options={siteOptions} />
-            <Tooltip
-              title={
-                <div style={{ fontSize: 12, lineHeight: 1.6 }}>
-                  <div>
-                    开启后，每天 <b>{String(autoDaily?.run_hour ?? 4).padStart(2, "0")}:{String(autoDaily?.run_minute ?? 30).padStart(2, "0")}</b> 自动跑<b>前一天</b>（最新完整日）全部 <b>{autoDaily?.total_models ?? 7}</b> 个模型。
-                  </div>
-                  <div style={{ opacity: 0.85 }}>已缓存的狗狗自动跳过，不覆盖正式交付数据。</div>
-                  {autoDaily?.last_run_at && (
-                    <div style={{ marginTop: 4, borderTop: "1px solid rgba(255,255,255,0.2)", paddingTop: 4 }}>
-                      上次：{autoDaily.last_run_at} · {autoDaily.last_summary || autoDaily.last_status}
-                    </div>
-                  )}
-                </div>
-              }
-            >
-              <span
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 6,
-                  padding: "1px 8px",
-                  borderRadius: 6,
-                  border: `1px solid ${autoDaily?.enabled ? "rgba(82,196,26,0.5)" : "rgba(255,255,255,0.18)"}`,
-                  background: autoDaily?.enabled ? "rgba(82,196,26,0.1)" : "transparent",
-                  fontSize: 12,
-                  lineHeight: "22px",
-                  cursor: "pointer",
-                }}
-              >
-                <Switch
-                  size="small"
-                  loading={autoDailySaving}
-                  checked={!!autoDaily?.enabled}
-                  onChange={(v) => void toggleAutoDaily(v)}
-                />
-                <span>每日自动跑全模型</span>
-              </span>
-            </Tooltip>
-            <Button
-              size="small"
-              icon={<ThunderboltOutlined />}
-              loading={!!autoDaily?.running}
-              onClick={() => void triggerAutoDailyNow()}
-            >
-              {autoDaily?.running
-                ? `全模型跑中 ${autoDaily.done_models}/${autoDaily.total_models}`
-                : "立即跑昨天"}
-            </Button>
-            <Tooltip title={`一键把 ${activeMonth || "本月"} 的全部可用日期，用全部 ${autoDaily?.total_models ?? 7} 个模型依次补齐（已缓存自动跳过，不覆盖正式交付数据）`}>
+            <Badge dot={!!(autoDaily?.running || batchStatus?.running)} offset={[-2, 2]}>
               <Button
                 size="small"
-                type="primary"
-                ghost
-                disabled={!!autoDaily?.running}
-                onClick={() => void triggerAutoDailyMonth()}
+                icon={<SettingOutlined />}
+                onClick={() => setToolsDrawerOpen(true)}
               >
-                {`跑${(activeMonth || "本月").slice(5)}月全模型`}
+                工具与批量
               </Button>
-            </Tooltip>
+            </Badge>
             <Button size="small" icon={<ReloadOutlined />} loading={loadingDays} onClick={() => void loadDays(false)}>
               刷新
             </Button>
           </Space>
         }
       >
-        {isTestModel && (
-          <Alert
-            type="warning"
-            showIcon
-            style={{ marginBottom: 10 }}
-            message={
-              <span style={{ fontSize: 12.5 }}>
-                当前处于 <b>【测试隔离模式】</b>：推理结果按测试模型名单独缓存，<b>绝不修改或覆盖「正式交付 (v11_micro_kd61_b045)」已交付的数据</b>。点进任意日期的狗狗后，可点击「⚔️ 对比正式版」逐段看误报/漏报/起止变化。
-              </span>
-            }
-          />
-        )}
         {autoDaily?.running && (
           <Alert
             type="info"
@@ -2886,310 +2824,6 @@ export default function AppDelivery() {
         })()}
       </Card>
 
-      {/* 1.5 多日批量推理 & 批量导出（默认折叠，节省空间） */}
-      <Card size="small" style={{ marginTop: 8 }} styles={{ body: { padding: "4px 8px" } }}>
-        <Collapse
-          size="small"
-          ghost
-          items={[{
-            key: "batch",
-            label: (
-              <Space size={8} wrap>
-                <ThunderboltOutlined style={{ color: "#faad14" }} />
-                <Text strong style={{ fontSize: 12.5 }}>多日批量推理 & 批量导出（后端联调）</Text>
-                <Tag color={siteFilter === "__all" ? "geekblue" : "blue"} style={{ marginInlineEnd: 0 }}>
-                  {SITE_LABEL[siteFilter] ?? siteFilter}
-                </Tag>
-                {batchStatus?.running && (
-                  <Tag color="processing" style={{ marginInlineEnd: 0 }}>
-                    运行中 {batchStatus.done}/{batchStatus.total}
-                  </Tag>
-                )}
-                {!batchStatus?.running && batchStatus && batchStatus.status !== "idle" && (
-                  <Text type="secondary" style={{ fontSize: 12 }}>{batchStatus.current}</Text>
-                )}
-              </Space>
-            ),
-            children: (
-              <div>
-        <Space size={10} wrap align="center">
-          <Space size={6}>
-            <Text style={{ fontSize: 12 }}>日期区间：</Text>
-            <Select
-              size="small"
-              style={{ width: 130 }}
-              value={batchStart || undefined}
-              onChange={setBatchStart}
-              placeholder="开始日期"
-              options={allUniqueDates.map((dt) => ({ label: dt, value: dt }))}
-            />
-            <Text type="secondary">至</Text>
-            <Select
-              size="small"
-              style={{ width: 130 }}
-              value={batchEnd || undefined}
-              onChange={setBatchEnd}
-              placeholder="结束日期"
-              options={allUniqueDates.map((dt) => ({ label: dt, value: dt }))}
-            />
-          </Space>
-          <Button
-            size="small"
-            type="primary"
-            icon={<ThunderboltOutlined />}
-            loading={!!batchStatus?.running}
-            disabled={!batchStart || !batchEnd}
-            onClick={() => void startBatchGenerate()}
-          >
-            {batchStatus?.running ? "批量推理中..." : "批量端侧推理"}
-          </Button>
-          <Button
-            size="small"
-            icon={<CloudDownloadOutlined />}
-            loading={batchExporting}
-            disabled={!batchStart || !batchEnd}
-            onClick={() => void runBatchExport("json")}
-          >
-            批量导出 JSON
-          </Button>
-          <Button
-            size="small"
-            icon={<CloudDownloadOutlined />}
-            loading={batchExporting}
-            disabled={!batchStart || !batchEnd}
-            onClick={() => void runBatchExport("csv")}
-          >
-            批量导出 CSV
-          </Button>
-          <Text type="secondary" style={{ fontSize: 12 }}>
-            （先点「批量端侧推理」后台逐天生成并缓存，已缓存的狗自动 0 秒跳过；完成后一键导出整个区间）
-          </Text>
-        </Space>
-        {batchStatus && batchStatus.status !== "idle" && (
-          <div style={{ marginTop: 8 }}>
-            <Space size={10} wrap style={{ width: "100%", justifyContent: "space-between" }}>
-              <Text style={{ fontSize: 12 }} type={batchStatus.status === "error" ? "danger" : undefined}>
-                {batchStatus.current}
-              </Text>
-              {batchStatus.total > 0 && (
-                <Text type="secondary" style={{ fontSize: 12 }}>
-                  进度：{batchStatus.done} / {batchStatus.total}
-                  {batchStatus.errors?.length ? `（失败 ${batchStatus.errors.length}）` : ""}
-                </Text>
-              )}
-            </Space>
-            {batchStatus.total > 0 && (
-              <Progress
-                size="small"
-                percent={Math.round((batchStatus.done / batchStatus.total) * 100)}
-                status={batchStatus.running ? "active" : batchStatus.status === "error" ? "exception" : "success"}
-                style={{ marginTop: 4, marginBottom: 0 }}
-              />
-            )}
-          </div>
-        )}
-              </div>
-            ),
-          }]}
-        />
-      </Card>
-
-      {/* 2. 单日精确选狗 & 参数控制（默认折叠，节省空间） */}
-      {curDay && (
-        <Card size="small" style={{ marginTop: 8 }} styles={{ body: { padding: "4px 8px" } }}>
-          <Collapse
-            size="small"
-            ghost
-            items={[{
-              key: "day-cfg",
-              label: (
-                <Space size={8} wrap>
-                  <Text strong style={{ fontSize: 12.5 }}>已选日期：</Text>
-                  <Tag color="blue" style={{ marginInlineEnd: 0 }}>
-                    {curDay.date} · {SITE_LABEL[curDay.site] ?? curDay.site}（已选 {selectedDogs.length}/{curDay.dogs.length} 只狗）
-                  </Tag>
-                  <Text type="secondary" style={{ fontSize: 12 }}>
-                    展开可勾选狗狗、调整断档/切段参数、强制重算或导出当日 JSON/CSV
-                  </Text>
-                </Space>
-              ),
-              extra: isSuper ? (
-                <Button
-                  size="small"
-                  danger={hiddenClips.length > 0}
-                  onClick={(e) => { e.stopPropagation(); setHiddenModalOpen(true); }}
-                >
-                  🚫 已屏蔽 ({hiddenClips.length})
-                </Button>
-              ) : undefined,
-              children: (
-                <Space direction="vertical" size={10} style={{ width: "100%" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-              <Space size={8} wrap>
-                <Text strong>已选日期：</Text>
-                <Tag color="blue" style={{ fontSize: 13, padding: "2px 8px" }}>
-                  {curDay.date} · {SITE_LABEL[curDay.site] ?? curDay.site}
-                </Tag>
-                <Text type="secondary" style={{ fontSize: 12 }}>
-                  （勾选要生成的狗，单只狗仅需 ~10–15 秒，已缓存的狗 0 秒复用）
-                </Text>
-              </Space>
-              <Space size={6}>
-                <Button size="small" onClick={() => setSelectedDogs(curDay.dogs.map((d) => d.key))}>全选</Button>
-                <Button size="small" onClick={() => setSelectedDogs(curDay.dogs.length ? [curDay.dogs[0].key] : [])}>只选第 1 只</Button>
-                <Button size="small" onClick={() => setSelectedDogs([])}>清空</Button>
-              </Space>
-            </div>
-
-            <Checkbox.Group
-              value={selectedDogs}
-              onChange={(vals) => setSelectedDogs(vals as string[])}
-              style={{ width: "100%" }}
-            >
-              {curDay.site === "__all" ? (
-                <div style={{ display: "flex", flexDirection: "column", gap: 6, width: "100%" }}>
-                  {curDay.sites.map((st) => {
-                    const sDogs = curDay.dogs.filter((dg) => dg.site === st);
-                    if (!sDogs.length) return null;
-                    return (
-                      <div
-                        key={st}
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          flexWrap: "wrap",
-                          gap: "6px 14px",
-                          paddingLeft: 8,
-                          borderLeft: `3px solid ${SITE_COLOR[st] ?? "#666"}`,
-                        }}
-                      >
-                        <Text strong style={{ fontSize: 12, color: SITE_COLOR[st], minWidth: 42 }}>
-                          {SITE_LABEL[st] ?? st}
-                        </Text>
-                        {sDogs.map((dg) => {
-                          const cage = bolangwangCageNum(dg.site, dg.imus);
-                          return (
-                            <Checkbox key={dg.key} value={dg.key}>
-                              <Space size={4}>
-                                {cage !== null && (
-                                  <Tag color="geekblue" style={{ margin: 0, fontSize: 11, lineHeight: "16px", padding: "0 4px" }}>
-                                    cam{cage}
-                                  </Tag>
-                                )}
-                                <Text strong>{dg.dog_name}</Text>
-                                <Text type="secondary" style={{ fontSize: 11 }}>({dg.imus.join("+")} · {dg.csv_count ?? "?"}文件)</Text>
-                                {dg.cached && <CheckCircleFilled style={{ color: "#52c41a", fontSize: 12 }} />}
-                              </Space>
-                            </Checkbox>
-                          );
-                        })}
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div style={{ display: "flex", flexWrap: "wrap", gap: "6px 14px" }}>
-                  {curDay.dogs.map((dg) => {
-                    const cage = bolangwangCageNum(dg.site, dg.imus);
-                    return (
-                      <Checkbox key={dg.key} value={dg.key}>
-                        <Space size={4}>
-                          {cage !== null && (
-                            <Tag color="geekblue" style={{ margin: 0, fontSize: 11, lineHeight: "16px", padding: "0 4px" }}>
-                              cam{cage}
-                            </Tag>
-                          )}
-                          <Text strong>{dg.dog_name}</Text>
-                          <Text type="secondary" style={{ fontSize: 11 }}>({dg.imus.join("+")} · {dg.csv_count ?? "?"}文件)</Text>
-                          {dg.cached && <CheckCircleFilled style={{ color: "#52c41a", fontSize: 12 }} />}
-                        </Space>
-                      </Checkbox>
-                    );
-                  })}
-                </div>
-              )}
-            </Checkbox.Group>
-
-            <Space size={12} wrap>
-              <Space size={6}>
-                <Text style={{ fontSize: 12 }}>蓝牙断档模拟：</Text>
-                <Select
-                  size="small"
-                  style={{ width: 210 }}
-                  value={gapMode}
-                  onChange={(v) => setGapMode(v)}
-                  options={[
-                    { value: "bridge_short", label: "桥接 ≤5 分钟短断档（推荐）" },
-                    { value: "strict", label: "严格真实（不补任何断档）" },
-                    { value: "smooth_demo", label: "演示平滑（桥接稳态断档）" },
-                  ]}
-                />
-              </Space>
-              <Tooltip title="开启后按 GR5515 固件 0x09 协议切段：未佩戴首段 2 分钟、之后每 10 分钟一条；静止/休息每 30 分钟一条">
-                <Space size={6}>
-                  <Text style={{ fontSize: 12 }}>0x09 协议切段：</Text>
-                  <Switch size="small" checked={sliceCkpt} onChange={setSliceCkpt} />
-                </Space>
-              </Tooltip>
-              <Button
-                type="primary"
-                icon={<PlayCircleOutlined />}
-                loading={busy}
-                disabled={selectedDogs.length === 0}
-                onClick={() => void runGenerateFor(curDay, selectedDogs, false, false)}
-              >
-                {selectedDogs.length === curDay.dogs.length
-                  ? `生成全天 ${selectedDogs.length} 只狗`
-                  : `仅生成所选 ${selectedDogs.length} 只狗`}
-              </Button>
-              {data && (
-                <>
-                  <Button icon={<ReloadOutlined />} loading={busy} onClick={() => void runGenerateFor(curDay, selectedDogs, true, false)}>
-                    强制重算
-                  </Button>
-                  <Button icon={<CloudDownloadOutlined />} onClick={() => downloadExport("json")}>
-                    导出当日 JSON
-                  </Button>
-                  <Button icon={<CloudDownloadOutlined />} onClick={() => downloadExport("csv")}>
-                    导出当日 CSV
-                  </Button>
-                </>
-              )}
-              {isSuper && (
-                <Button
-                  danger={hiddenClips.length > 0}
-                  onClick={() => setHiddenModalOpen(true)}
-                >
-                  🚫 已屏蔽 ({hiddenClips.length})
-                </Button>
-              )}
-            </Space>
-          </Space>
-              ),
-            }]}
-          />
-        </Card>
-      )}
-
-      {dayHealth && (dayHealth.counts.blank > 0 || dayHealth.counts.partial > 0 || dayHealth.counts.broken > 0) && (
-        <Alert
-          type="warning"
-          showIcon
-          style={{ marginTop: 12 }}
-          message={
-            <span>
-              当日录像异常预检（来自 <code>video_checks</code>）：
-              {dayHealth.counts.blank > 0 && <Tag color="error" style={{ marginLeft: 6 }}>全黑/断联 {dayHealth.counts.blank} 段</Tag>}
-              {dayHealth.counts.partial > 0 && <Tag color="warning" style={{ marginLeft: 4 }}>部分黑屏 {dayHealth.counts.partial} 段</Tag>}
-              {dayHealth.counts.broken > 0 && <Tag color="magenta" style={{ marginLeft: 4 }}>损坏 {dayHealth.counts.broken} 段</Tag>}
-              <span style={{ fontSize: 12, marginLeft: 6, color: token.colorTextSecondary }}>
-                （正常 {dayHealth.counts.ok} 段；点进异常片段时会给出具体提示）
-              </span>
-            </span>
-          }
-        />
-      )}
-
       {/* 3. 预览结果 */}
       {!data ? (
         <Card size="small" style={{ marginTop: 12 }}>
@@ -3197,22 +2831,6 @@ export default function AppDelivery() {
         </Card>
       ) : (
         <>
-          <Card size="small" style={{ marginTop: 12 }}>
-            <Space size={12} wrap>
-              <Badge status="success" text={`${data.date} · ${SITE_LABEL[data.site] ?? data.site}`} />
-              <Tag color="purple">模型：{data.model}</Tag>
-              <Tag>已加载 {data.dogs.length} 只狗</Tag>
-              <Tag>耗时：{data.elapsed_s}s</Tag>
-              <Space size={6}>
-                <span style={{ fontSize: 12 }}>图例：</span>
-                <Tag color="#8c8c8c">未佩戴 (0)</Tag>
-                <Tag color="#4c72b0">静止/休息 (1)</Tag>
-                <Tag color="#55a868">活动 (2)</Tag>
-                <Tag color="#c44e52">抓挠 (3)</Tag>
-              </Space>
-            </Space>
-          </Card>
-
           {/* 单狗切换栏：想看哪只点哪只，一次只展示一只狗，每只狗带复核进度与完全确认标志 */}
           {(() => {
             const perDogStats = data.dogs.map((d) => ({ dog: d, stat: getDogReviewStat(d, data.site) }));
@@ -3954,7 +3572,385 @@ export default function AppDelivery() {
             );
           })()}
 
-          {/* 4. JSON 格式预览（方便发给 App 后端核对字段） */}
+        </>
+      )}
+
+      <Drawer
+        title="工具与批量运维"
+        open={toolsDrawerOpen}
+        onClose={() => setToolsDrawerOpen(false)}
+        width={680}
+        destroyOnClose={false}
+      >
+        <Space direction="vertical" size={14} style={{ width: "100%" }}>
+          <Card size="small" title="自动化（全部 7 个模型）">
+            <Space size={10} wrap>
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  padding: "2px 10px",
+                  borderRadius: 6,
+                  border: `1px solid ${autoDaily?.enabled ? "rgba(82,196,26,0.5)" : "rgba(255,255,255,0.18)"}`,
+                  background: autoDaily?.enabled ? "rgba(82,196,26,0.1)" : "transparent",
+                  fontSize: 12.5,
+                }}
+              >
+                <Switch
+                  size="small"
+                  loading={autoDailySaving}
+                  checked={!!autoDaily?.enabled}
+                  onChange={(v) => void toggleAutoDaily(v)}
+                />
+                <span>
+                  每日 {String(autoDaily?.run_hour ?? 4).padStart(2, "0")}:{String(autoDaily?.run_minute ?? 30).padStart(2, "0")} 自动跑前一天全模型
+                </span>
+              </span>
+              <Button
+                size="small"
+                icon={<ThunderboltOutlined />}
+                loading={!!autoDaily?.running}
+                onClick={() => void triggerAutoDailyNow()}
+              >
+                {autoDaily?.running
+                  ? `全模型跑中 ${autoDaily.done_models}/${autoDaily.total_models}`
+                  : "立即跑昨天"}
+              </Button>
+              <Button
+                size="small"
+                type="primary"
+                ghost
+                disabled={!!autoDaily?.running}
+                onClick={() => void triggerAutoDailyMonth()}
+              >
+                {`跑${(activeMonth || "本月").slice(5)}月全模型`}
+              </Button>
+            </Space>
+            {autoDaily?.last_run_at && (
+              <div style={{ marginTop: 8, fontSize: 12, opacity: 0.78 }}>
+                上次：{autoDaily.last_run_at} · {autoDaily.last_summary || autoDaily.last_status}
+              </div>
+            )}
+          </Card>
+
+          {isSuper && (
+            <Card size="small" title="内容屏蔽管理（仅超管）">
+              <Button
+                danger={hiddenClips.length > 0}
+                onClick={() => setHiddenModalOpen(true)}
+              >
+                🚫 查看 / 恢复已屏蔽片段 ({hiddenClips.length})
+              </Button>
+            </Card>
+          )}
+
+      {/* 1.5 多日批量推理 & 批量导出（默认折叠，节省空间） */}
+      <Card size="small" style={{ marginTop: 8 }} styles={{ body: { padding: "4px 8px" } }}>
+        <Collapse
+          size="small"
+          ghost
+          items={[{
+            key: "batch",
+            label: (
+              <Space size={8} wrap>
+                <ThunderboltOutlined style={{ color: "#faad14" }} />
+                <Text strong style={{ fontSize: 12.5 }}>多日批量推理 & 批量导出（后端联调）</Text>
+                <Tag color={siteFilter === "__all" ? "geekblue" : "blue"} style={{ marginInlineEnd: 0 }}>
+                  {SITE_LABEL[siteFilter] ?? siteFilter}
+                </Tag>
+                {batchStatus?.running && (
+                  <Tag color="processing" style={{ marginInlineEnd: 0 }}>
+                    运行中 {batchStatus.done}/{batchStatus.total}
+                  </Tag>
+                )}
+                {!batchStatus?.running && batchStatus && batchStatus.status !== "idle" && (
+                  <Text type="secondary" style={{ fontSize: 12 }}>{batchStatus.current}</Text>
+                )}
+              </Space>
+            ),
+            children: (
+              <div>
+        <Space size={10} wrap align="center">
+          <Space size={6}>
+            <Text style={{ fontSize: 12 }}>日期区间：</Text>
+            <Select
+              size="small"
+              style={{ width: 130 }}
+              value={batchStart || undefined}
+              onChange={setBatchStart}
+              placeholder="开始日期"
+              options={allUniqueDates.map((dt) => ({ label: dt, value: dt }))}
+            />
+            <Text type="secondary">至</Text>
+            <Select
+              size="small"
+              style={{ width: 130 }}
+              value={batchEnd || undefined}
+              onChange={setBatchEnd}
+              placeholder="结束日期"
+              options={allUniqueDates.map((dt) => ({ label: dt, value: dt }))}
+            />
+          </Space>
+          <Button
+            size="small"
+            type="primary"
+            icon={<ThunderboltOutlined />}
+            loading={!!batchStatus?.running}
+            disabled={!batchStart || !batchEnd}
+            onClick={() => void startBatchGenerate()}
+          >
+            {batchStatus?.running ? "批量推理中..." : "批量端侧推理"}
+          </Button>
+          <Button
+            size="small"
+            icon={<CloudDownloadOutlined />}
+            loading={batchExporting}
+            disabled={!batchStart || !batchEnd}
+            onClick={() => void runBatchExport("json")}
+          >
+            批量导出 JSON
+          </Button>
+          <Button
+            size="small"
+            icon={<CloudDownloadOutlined />}
+            loading={batchExporting}
+            disabled={!batchStart || !batchEnd}
+            onClick={() => void runBatchExport("csv")}
+          >
+            批量导出 CSV
+          </Button>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            （先点「批量端侧推理」后台逐天生成并缓存，已缓存的狗自动 0 秒跳过；完成后一键导出整个区间）
+          </Text>
+        </Space>
+        {batchStatus && batchStatus.status !== "idle" && (
+          <div style={{ marginTop: 8 }}>
+            <Space size={10} wrap style={{ width: "100%", justifyContent: "space-between" }}>
+              <Text style={{ fontSize: 12 }} type={batchStatus.status === "error" ? "danger" : undefined}>
+                {batchStatus.current}
+              </Text>
+              {batchStatus.total > 0 && (
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  进度：{batchStatus.done} / {batchStatus.total}
+                  {batchStatus.errors?.length ? `（失败 ${batchStatus.errors.length}）` : ""}
+                </Text>
+              )}
+            </Space>
+            {batchStatus.total > 0 && (
+              <Progress
+                size="small"
+                percent={Math.round((batchStatus.done / batchStatus.total) * 100)}
+                status={batchStatus.running ? "active" : batchStatus.status === "error" ? "exception" : "success"}
+                style={{ marginTop: 4, marginBottom: 0 }}
+              />
+            )}
+          </div>
+        )}
+              </div>
+            ),
+          }]}
+        />
+      </Card>
+
+      {/* 2. 单日精确选狗 & 参数控制（默认折叠，节省空间） */}
+      {curDay && (
+        <Card size="small" style={{ marginTop: 8 }} styles={{ body: { padding: "4px 8px" } }}>
+          <Collapse
+            size="small"
+            ghost
+            items={[{
+              key: "day-cfg",
+              label: (
+                <Space size={8} wrap>
+                  <Text strong style={{ fontSize: 12.5 }}>已选日期：</Text>
+                  <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                    {curDay.date} · {SITE_LABEL[curDay.site] ?? curDay.site}（已选 {selectedDogs.length}/{curDay.dogs.length} 只狗）
+                  </Tag>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    展开可勾选狗狗、调整断档/切段参数、强制重算或导出当日 JSON/CSV
+                  </Text>
+                </Space>
+              ),
+              extra: isSuper ? (
+                <Button
+                  size="small"
+                  danger={hiddenClips.length > 0}
+                  onClick={(e) => { e.stopPropagation(); setHiddenModalOpen(true); }}
+                >
+                  🚫 已屏蔽 ({hiddenClips.length})
+                </Button>
+              ) : undefined,
+              children: (
+                <Space direction="vertical" size={10} style={{ width: "100%" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+              <Space size={8} wrap>
+                <Text strong>已选日期：</Text>
+                <Tag color="blue" style={{ fontSize: 13, padding: "2px 8px" }}>
+                  {curDay.date} · {SITE_LABEL[curDay.site] ?? curDay.site}
+                </Tag>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  （勾选要生成的狗，单只狗仅需 ~10–15 秒，已缓存的狗 0 秒复用）
+                </Text>
+              </Space>
+              <Space size={6}>
+                <Button size="small" onClick={() => setSelectedDogs(curDay.dogs.map((d) => d.key))}>全选</Button>
+                <Button size="small" onClick={() => setSelectedDogs(curDay.dogs.length ? [curDay.dogs[0].key] : [])}>只选第 1 只</Button>
+                <Button size="small" onClick={() => setSelectedDogs([])}>清空</Button>
+              </Space>
+            </div>
+
+            <Checkbox.Group
+              value={selectedDogs}
+              onChange={(vals) => setSelectedDogs(vals as string[])}
+              style={{ width: "100%" }}
+            >
+              {curDay.site === "__all" ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, width: "100%" }}>
+                  {curDay.sites.map((st) => {
+                    const sDogs = curDay.dogs.filter((dg) => dg.site === st);
+                    if (!sDogs.length) return null;
+                    return (
+                      <div
+                        key={st}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          flexWrap: "wrap",
+                          gap: "6px 14px",
+                          paddingLeft: 8,
+                          borderLeft: `3px solid ${SITE_COLOR[st] ?? "#666"}`,
+                        }}
+                      >
+                        <Text strong style={{ fontSize: 12, color: SITE_COLOR[st], minWidth: 42 }}>
+                          {SITE_LABEL[st] ?? st}
+                        </Text>
+                        {sDogs.map((dg) => {
+                          const cage = bolangwangCageNum(dg.site, dg.imus);
+                          return (
+                            <Checkbox key={dg.key} value={dg.key}>
+                              <Space size={4}>
+                                {cage !== null && (
+                                  <Tag color="geekblue" style={{ margin: 0, fontSize: 11, lineHeight: "16px", padding: "0 4px" }}>
+                                    cam{cage}
+                                  </Tag>
+                                )}
+                                <Text strong>{dg.dog_name}</Text>
+                                <Text type="secondary" style={{ fontSize: 11 }}>({dg.imus.join("+")} · {dg.csv_count ?? "?"}文件)</Text>
+                                {dg.cached && <CheckCircleFilled style={{ color: "#52c41a", fontSize: 12 }} />}
+                              </Space>
+                            </Checkbox>
+                          );
+                        })}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "6px 14px" }}>
+                  {curDay.dogs.map((dg) => {
+                    const cage = bolangwangCageNum(dg.site, dg.imus);
+                    return (
+                      <Checkbox key={dg.key} value={dg.key}>
+                        <Space size={4}>
+                          {cage !== null && (
+                            <Tag color="geekblue" style={{ margin: 0, fontSize: 11, lineHeight: "16px", padding: "0 4px" }}>
+                              cam{cage}
+                            </Tag>
+                          )}
+                          <Text strong>{dg.dog_name}</Text>
+                          <Text type="secondary" style={{ fontSize: 11 }}>({dg.imus.join("+")} · {dg.csv_count ?? "?"}文件)</Text>
+                          {dg.cached && <CheckCircleFilled style={{ color: "#52c41a", fontSize: 12 }} />}
+                        </Space>
+                      </Checkbox>
+                    );
+                  })}
+                </div>
+              )}
+            </Checkbox.Group>
+
+            <Space size={12} wrap>
+              <Space size={6}>
+                <Text style={{ fontSize: 12 }}>蓝牙断档模拟：</Text>
+                <Select
+                  size="small"
+                  style={{ width: 210 }}
+                  value={gapMode}
+                  onChange={(v) => setGapMode(v)}
+                  options={[
+                    { value: "bridge_short", label: "桥接 ≤5 分钟短断档（推荐）" },
+                    { value: "strict", label: "严格真实（不补任何断档）" },
+                    { value: "smooth_demo", label: "演示平滑（桥接稳态断档）" },
+                  ]}
+                />
+              </Space>
+              <Tooltip title="开启后按 GR5515 固件 0x09 协议切段：未佩戴首段 2 分钟、之后每 10 分钟一条；静止/休息每 30 分钟一条">
+                <Space size={6}>
+                  <Text style={{ fontSize: 12 }}>0x09 协议切段：</Text>
+                  <Switch size="small" checked={sliceCkpt} onChange={setSliceCkpt} />
+                </Space>
+              </Tooltip>
+              <Button
+                type="primary"
+                icon={<PlayCircleOutlined />}
+                loading={busy}
+                disabled={selectedDogs.length === 0}
+                onClick={() => void runGenerateFor(curDay, selectedDogs, false, false)}
+              >
+                {selectedDogs.length === curDay.dogs.length
+                  ? `生成全天 ${selectedDogs.length} 只狗`
+                  : `仅生成所选 ${selectedDogs.length} 只狗`}
+              </Button>
+              {data && (
+                <>
+                  <Button icon={<ReloadOutlined />} loading={busy} onClick={() => void runGenerateFor(curDay, selectedDogs, true, false)}>
+                    强制重算
+                  </Button>
+                  <Button icon={<CloudDownloadOutlined />} onClick={() => downloadExport("json")}>
+                    导出当日 JSON
+                  </Button>
+                  <Button icon={<CloudDownloadOutlined />} onClick={() => downloadExport("csv")}>
+                    导出当日 CSV
+                  </Button>
+                </>
+              )}
+              {isSuper && (
+                <Button
+                  danger={hiddenClips.length > 0}
+                  onClick={() => setHiddenModalOpen(true)}
+                >
+                  🚫 已屏蔽 ({hiddenClips.length})
+                </Button>
+              )}
+            </Space>
+          </Space>
+              ),
+            }]}
+          />
+        </Card>
+      )}
+
+      {dayHealth && (dayHealth.counts.blank > 0 || dayHealth.counts.partial > 0 || dayHealth.counts.broken > 0) && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginTop: 12 }}
+          message={
+            <span>
+              当日录像异常预检（来自 <code>video_checks</code>）：
+              {dayHealth.counts.blank > 0 && <Tag color="error" style={{ marginLeft: 6 }}>全黑/断联 {dayHealth.counts.blank} 段</Tag>}
+              {dayHealth.counts.partial > 0 && <Tag color="warning" style={{ marginLeft: 4 }}>部分黑屏 {dayHealth.counts.partial} 段</Tag>}
+              {dayHealth.counts.broken > 0 && <Tag color="magenta" style={{ marginLeft: 4 }}>损坏 {dayHealth.counts.broken} 段</Tag>}
+              <span style={{ fontSize: 12, marginLeft: 6, color: token.colorTextSecondary }}>
+                （正常 {dayHealth.counts.ok} 段；点进异常片段时会给出具体提示）
+              </span>
+            </span>
+          }
+        />
+      )}
+
+
+          {data && (
           <Card size="small" style={{ marginTop: 12 }}>
             <Collapse
               size="small"
@@ -3984,8 +3980,9 @@ export default function AppDelivery() {
               ]}
             />
           </Card>
-        </>
-      )}
+          )}
+        </Space>
+      </Drawer>
 
       <Modal
         open={vidModal.open}
