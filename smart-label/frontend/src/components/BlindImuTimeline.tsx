@@ -155,13 +155,23 @@ export default function BlindImuTimeline({
     if (aiHints && aiHints.length > 0) {
       for (const h of aiHints) {
         if (h.end_s < winStart || h.start_s > winEnd) continue;
-        const sx = Math.max(0, xOf(h.start_s));
-        const ex = Math.min(width, xOf(h.end_s));
-        const sw = Math.max(3, ex - sx);
-        ctx.fillStyle = "rgba(179, 127, 235, 0.28)";
+        const rawSx = xOf(h.start_s);
+        const rawEx = xOf(h.end_s);
+        const rawW = rawEx - rawSx;
+        const minW = actualSpan > 600 ? 6 : 4;
+        const cx = (rawSx + rawEx) / 2;
+        const sw = Math.max(minW, rawW);
+        const sx = Math.max(0, Math.min(width - sw, rawW < minW ? cx - sw / 2 : rawSx));
+        // Vivid magenta/purple band + bright top/bottom caps + crisp side border so thin hints never get missed
+        ctx.fillStyle = "rgba(217, 70, 239, 0.34)";
         ctx.fillRect(sx, 0, sw, plotH);
-        ctx.fillStyle = "#b37feb";
-        ctx.fillRect(sx, 0, sw, 4);
+        ctx.strokeStyle = "rgba(232, 121, 249, 0.85)";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(sx + 0.5, 0.5, Math.max(1, sw - 1), plotH - 1);
+        ctx.fillStyle = "#f0abfc";
+        ctx.fillRect(sx, 0, sw, actualSpan > 600 ? 6 : 5);
+        ctx.fillStyle = "#d946ef";
+        ctx.fillRect(sx, plotH - 3, sw, 3);
       }
     }
 
@@ -197,7 +207,7 @@ export default function BlindImuTimeline({
       ctx.fillStyle = "rgba(255,255,255,0.45)";
       ctx.font = "10px monospace";
       ctx.fillText(`+${maxAbs.toFixed(1)}g`, 4, 11);
-      ctx.fillText("0", 4, plotH / 2 - 3);
+      if (plotH >= 60) ctx.fillText("0", 4, plotH / 2 - 3);
       ctx.fillText(`-${maxAbs.toFixed(1)}g`, 4, plotH - 4);
 
       const drawLine = (vals: number[], color: string, lw: number, yFn: (v: number) => number, dash?: number[]) => {

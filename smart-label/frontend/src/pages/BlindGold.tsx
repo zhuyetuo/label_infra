@@ -665,7 +665,7 @@ export default function BlindGold() {
                   活跃区{imuEnv?.active_total_s ? ` ${Math.round(imuEnv.active_total_s / 60)}m` : ""}
                 </Button>
                 <Button size="small" loading={aiHintsLoading}
-                  style={showAiHints ? { borderColor: "#b37feb", color: "#d3adf7" } : undefined}
+                  style={showAiHints ? { borderColor: "#e879f9", color: "#f5d0fe", background: "rgba(217,70,239,0.18)" } : undefined}
                   onClick={() => {
                     const next = !showAiHints;
                     setShowAiHints(next);
@@ -673,6 +673,18 @@ export default function BlindGold() {
                   }}>
                   {showAiHints ? `👁 AI(${aiHints.length})` : "👁 AI提示"}
                 </Button>
+                {showAiHints && aiHints.length > 0 && (
+                  <>
+                    <Button size="small" onClick={() => {
+                      const prev = [...aiHints].reverse().find((h) => h.start_s < curTime - 1.5) || aiHints[aiHints.length - 1];
+                      seekTo(Math.max(0, prev.start_s - 1), true, false);
+                    }}>◀AI</Button>
+                    <Button size="small" onClick={() => {
+                      const nxt = aiHints.find((h) => h.start_s > curTime + 1.5) || aiHints[0];
+                      seekTo(Math.max(0, nxt.start_s - 1), true, false);
+                    }}>AI▶</Button>
+                  </>
+                )}
                 <Button size="small" type={markStart != null ? "primary" : "default"} onClick={handleMarkStart}>
                   {markStart != null ? `S:${fmtSec(markStart)}` : "S开始"}
                 </Button>
