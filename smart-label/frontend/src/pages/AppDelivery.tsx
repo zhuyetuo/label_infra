@@ -2054,13 +2054,15 @@ export default function AppDelivery() {
   const sampleJsonStr = useMemo(() => {
     if (!data || !data.dogs.length) return "";
     const first = data.dogs[0];
+    const { per_imu: _omitPerImu, ...restFirst } = first as typeof first & { per_imu?: unknown };
+    void _omitPerImu;
     return JSON.stringify(
       {
         schema_version: data.schema_version,
         date: data.date,
         site: first.site || data.site,
         model: data.model,
-        dogs: [{ ...first, events: first.events.slice(0, 5) }],
+        dogs: [{ ...restFirst, events: first.events.slice(0, 5) }],
       },
       null,
       2,
