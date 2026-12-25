@@ -3218,26 +3218,9 @@ export default function AppDelivery() {
               const s = x.dog.site || data.site;
               return s !== "bolangwang" && s !== "yingpeng";
             });
-            return (
-              <Card size="small" style={{ marginTop: 8 }} styles={{ body: { padding: "8px 12px" } }}>
-                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-                    <Space size={6} wrap align="center">
-                      {blwDogs.length > 0 ? (
-                        <>
-                          <span style={{ fontSize: 11.5, fontWeight: 700, color: "#69b1ff", borderLeft: "3px solid #1677ff", paddingLeft: 6, minWidth: 100 }}>
-                            佛山狗场-博朗旺
-                          </span>
-                          {blwDogs.map(renderDogBtn)}
-                        </>
-                      ) : (
-                        <>
-                          <Text strong style={{ fontSize: 13 }}>切换查看狗狗：</Text>
-                          {perDogStats.map(renderDogBtn)}
-                        </>
-                      )}
-                    </Space>
-                    <Space size={6} wrap>
+            const progressBar = (
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, paddingTop: 6, marginTop: 2, borderTop: "1px solid rgba(255,255,255,0.08)" }}>
+                <Space size={6} wrap>
                     {allDayConfirmed ? (
                       <Tag color="success" style={{ margin: 0, fontWeight: 700, fontSize: 12, padding: "2px 8px" }}>
                         🏅 本日 {doneDogs}/{totDogs} 犬已完全确认（真 {trueSc} · 非 {falseSc}{unsureSc > 0 ? ` · 不确定 ${unsureSc}` : ""}）
@@ -3272,11 +3255,28 @@ export default function AppDelivery() {
                         ✓ 一键确认 0抓挠犬 ({zeroUnconfirmed.length})
                       </Button>
                     )}
-                  </Space>
-                  </div>
+                </Space>
+              </div>
+            );
+            return (
+              <Card size="small" style={{ marginTop: 8 }} styles={{ body: { padding: "8px 12px" } }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {blwDogs.length > 0 ? (
+                    <Space size={6} wrap align="center">
+                      <span style={{ fontSize: 11.5, fontWeight: 700, color: "#69b1ff", borderLeft: "3px solid #1677ff", paddingLeft: 6, minWidth: 100, display: "inline-block" }}>
+                        佛山狗场-博朗旺
+                      </span>
+                      {blwDogs.map(renderDogBtn)}
+                    </Space>
+                  ) : (
+                    <Space size={6} wrap align="center">
+                      <Text strong style={{ fontSize: 13 }}>切换查看狗狗：</Text>
+                      {perDogStats.map(renderDogBtn)}
+                    </Space>
+                  )}
                   {blwDogs.length > 0 && ypDogs.length > 0 && (
                     <Space size={6} wrap align="center">
-                      <span style={{ fontSize: 11.5, fontWeight: 700, color: "#b37feb", borderLeft: "3px solid #722ed1", paddingLeft: 6, minWidth: 100 }}>
+                      <span style={{ fontSize: 11.5, fontWeight: 700, color: "#b37feb", borderLeft: "3px solid #722ed1", paddingLeft: 6, minWidth: 100, display: "inline-block" }}>
                         影棚
                       </span>
                       {ypDogs.map(renderDogBtn)}
@@ -3288,6 +3288,7 @@ export default function AppDelivery() {
                       {otherDogs.map(renderDogBtn)}
                     </Space>
                   )}
+                  {progressBar}
                 </div>
               </Card>
             );
