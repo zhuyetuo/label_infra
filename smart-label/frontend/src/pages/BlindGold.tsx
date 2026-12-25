@@ -721,7 +721,9 @@ export default function BlindGold() {
             markStart={markStart}
             winStart={0}
             winSpan={duration}
-            height={52}
+            height={56}
+            rawWave={rawWave}
+            rawMode={rawMode === "energy" ? "energy" : "3ax"}
             onSeek={(t) => seekTo(t, true, true)}
             onSeekEnd={(t) => seekTo(t, true, false)}
             onSelectSeg={setActiveSegId}
