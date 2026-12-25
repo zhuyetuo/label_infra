@@ -1273,8 +1273,8 @@ export default function AppDelivery() {
       .catch(() => {});
   };
 
-  const openVideoFor = async (dog: DogDelivery, ev: DeliveryEvent, filteredList: DeliveryEvent[]) => {
-    if (!data) return;
+  const openVideoFor = async (dog: DogDelivery, ev: DeliveryEvent, filteredList: DeliveryEvent[], hasPayload = false) => {
+    if (!data && !hasPayload) return;
     const idx = filteredList.findIndex((x) => x.seq === ev.seq);
     const sameDogOpen = vidModal.open && vidModal.dog?.dog_name === dog.dog_name && (vidModal.dog?.site || "") === (dog.site || "");
     setVidModal((old) => ({ open: true, loading: true, dog, ev, list: filteredList, idx, activeCam: sameDogOpen ? old.activeCam : "", info: null, err: null }));
@@ -1408,8 +1408,10 @@ export default function AppDelivery() {
         );
         void loadDays(false);
       }
+      return merged;
     } catch (e) {
       if (!silent) message.error(`生成失败：${errMsg(e)}`);
+      return null;
     } finally {
       setBusy(false);
     }
@@ -1981,6 +1983,42 @@ export default function AppDelivery() {
     } else {
       setData(null);
     }
+  };
+
+  const openClipFromItch = async (dt: string, dogKey: string) => {
+    const card = calData.byDate.get(dt);
+    if (!card) {
+      message.warning(`未找到 ${dt} 的日历数据`);
+      return;
+    }
+    setSelectedDate(dt);
+    setActiveDog(dogKey);
+    let payload: DeliveryPayload | null = data && data.date === dt ? data : null;
+    const findDog = (pl: DeliveryPayload | null) =>
+      pl?.dogs.find((d) => `${d.site || pl.site}::${d.dog_name}` === dogKey) ?? null;
+    let dog = findDog(payload);
+    if (!dog) {
+      const hide = message.loading(`正在加载 ${dt} 抓挠片段视频...`, 0);
+      try {
+        const cachedKeys = card.dogs.filter((x) => x.cached).map((x) => x.key);
+        payload = (await runGenerateFor(card, cachedKeys.length > 0 ? cachedKeys : [dogKey], false, true)) ?? null;
+        dog = findDog(payload);
+      } finally {
+        hide();
+      }
+    }
+    if (!dog) {
+      message.warning(`未在 ${dt} 缓存中找到该犬数据`);
+      return;
+    }
+    const scList = dog.events.filter((e) => e.class_id === 3);
+    if (scList.length === 0) {
+      message.info(`${dog.dog_name} 在 ${dt} 无抓挠片段（0 次）`);
+      return;
+    }
+    // 默认直接定位到当天单次最长的那条抓挠片段（同时保留当天全部抓挠供弹窗内上下切换）
+    const longestEv = scList.reduce((best, cur) => (cur.duration_s > best.duration_s ? cur : best), scList[0]);
+    void openVideoFor(dog, longestEv, scList, true);
   };
 
   // 热力日历数据：按月（标准 7 列月历） / 全部（所有有数据的日期紧凑方块）
@@ -2640,12 +2678,15 @@ export default function AppDelivery() {
               <ItchAnalyticsPanel
                 model={edgeModel}
                 siteFilter={siteFilter}
+                onPreviewClip={(dt, dogKey) => {
+                  void openClipFromItch(dt, dogKey);
+                }}
                 onJumpDayDog={(dt, dogKey) => {
                   const card = calData.byDate.get(dt);
                   setCalMode("month");
                   setActiveMonth(dt.slice(0, 7));
-                  setActiveDog(dogKey);
                   if (card) pickDay(card);
+                  window.setTimeout(() => setActiveDog(dogKey), 0);
                 }}
               />
             );

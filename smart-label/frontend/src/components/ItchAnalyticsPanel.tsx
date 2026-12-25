@@ -162,10 +162,12 @@ const METRIC_THRESHOLDS: Record<
 export default function ItchAnalyticsPanel({
   model,
   siteFilter,
+  onPreviewClip,
   onJumpDayDog,
 }: {
   model: string;
   siteFilter: string;
+  onPreviewClip?: (date: string, dogKey: string) => void;
   onJumpDayDog?: (date: string, dogKey: string) => void;
 }) {
   const [loading, setLoading] = useState(false);
@@ -710,7 +712,7 @@ export default function ItchAnalyticsPanel({
                           style={{ cursor: "pointer" }}
                           onMouseEnter={() => setHoverIdx(i)}
                           onMouseLeave={() => setHoverIdx(null)}
-                          onClick={() => onJumpDayDog?.(r.date, r.dog_key)}
+                          onClick={() => (onPreviewClip ? onPreviewClip(r.date, r.dog_key) : onJumpDayDog?.(r.date, r.dog_key))}
                         >
                           {isHov && <line x1={x} y1={PT} x2={x} y2={PT + ch} stroke="rgba(255,255,255,0.22)" strokeDasharray="2,2" />}
                           <rect x={x - 16} y={PT} width={32} height={ch} fill="transparent" />
@@ -769,7 +771,7 @@ export default function ItchAnalyticsPanel({
                         }}
                       >
                         <div style={{ fontWeight: 700, color: pointColor(hr) }}>
-                          {hr.date} · {hr.whistle_tier} → {hr.c_ref_level}（点击圆点看视频）
+                          {hr.date} · {hr.whistle_tier} → {hr.c_ref_level}（点击圆点直接弹窗播最长抓挠视频）
                         </div>
                         <div>
                           实测：<b>{hr.rate_per_hour ?? "-"} 次/h</b> ｜ <b>{hr.scratch_count} 次</b> ｜ 总时长 <b>{Math.round(hr.scratch_duration_s)}s</b>（最长 {hr.max_scratch_duration_s}s）
@@ -888,7 +890,7 @@ export default function ItchAnalyticsPanel({
                 rowKey={(r) => `${r.date}_${r.dog_key}`}
                 dataSource={[...dogRows].reverse()}
                 pagination={false}
-                onRow={(r) => ({ onDoubleClick: () => onJumpDayDog?.(r.date, r.dog_key), style: { cursor: "pointer" } })}
+                onRow={(r) => ({ onDoubleClick: () => (onPreviewClip ? onPreviewClip(r.date, r.dog_key) : onJumpDayDog?.(r.date, r.dog_key)), style: { cursor: "pointer" } })}
                 columns={[
                   { title: "日期", dataIndex: "date", width: 72, render: (v: string) => v.slice(5) },
                   {
@@ -940,13 +942,28 @@ export default function ItchAnalyticsPanel({
                     sorter: (a, b) => a.scratch_duration_s - b.scratch_duration_s,
                     render: (v: number) => `${Math.round(v)}s`,
                   },
-                  { title: "最长单次", dataIndex: "max_scratch_duration_s", width: 78, render: (v: number) => `${v}s` },
+                  {
+                    title: "最长单次",
+                    dataIndex: "max_scratch_duration_s",
+                    width: 86,
+                    sorter: (a, b) => a.max_scratch_duration_s - b.max_scratch_duration_s,
+                    render: (v: number, r: ItchDailyRow) =>
+                      r.scratch_count > 0 ? (
+                        <Tooltip title="点击直接弹窗播放该天单次最长的抓挠视频">
+                          <a style={{ fontWeight: 600 }} onClick={() => onPreviewClip?.(r.date, r.dog_key)}>
+                            ▶ {v}s
+                          </a>
+                        </Tooltip>
+                      ) : (
+                        <span>0s</span>
+                      ),
+                  },
                   { title: "夜间", dataIndex: "night_count", width: 60 },
                   { title: "佩戴", dataIndex: "wear_hours", width: 68, render: (v: number) => `${v}h` },
                   {
                     title: "",
                     width: 54,
-                    render: (_: unknown, r: ItchDailyRow) => <a onClick={() => onJumpDayDog?.(r.date, r.dog_key)}>查看</a>,
+                    render: (_: unknown, r: ItchDailyRow) => <Tooltip title="切换到日历复核页查看该天完整24h时间轴"><a onClick={() => onJumpDayDog?.(r.date, r.dog_key)}>日历</a></Tooltip>,
                   },
                 ]}
               />
