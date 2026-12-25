@@ -162,17 +162,21 @@ const METRIC_THRESHOLDS: Record<
 export default function ItchAnalyticsPanel({
   model,
   siteFilter,
+  selectedDogKey,
+  onSelectDog,
   onPreviewClip,
   onJumpDayDog,
 }: {
   model: string;
   siteFilter: string;
+  selectedDogKey?: string;
+  onSelectDog?: (dogKey: string) => void;
   onPreviewClip?: (date: string, dogKey: string) => void;
   onJumpDayDog?: (date: string, dogKey: string) => void;
 }) {
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState<ItchAnalyticsResp | null>(null);
-  const [selectedDog, setSelectedDog] = useState<string>("");
+  const [selectedDog, setSelectedDog] = useState<string>(() => selectedDogKey || "");
   const [metric, setMetric] = useState<MetricKey>("rate_per_hour");
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [showSelfBase, setShowSelfBase] = useState(true);
@@ -225,8 +229,9 @@ export default function ItchAnalyticsPanel({
 
   const activeDogKey = useMemo(() => {
     if (selectedDog && filteredDogs.some((d) => d.dog_key === selectedDog)) return selectedDog;
+    if (selectedDogKey && filteredDogs.some((d) => d.dog_key === selectedDogKey)) return selectedDogKey;
     return filteredDogs[0]?.dog_key ?? "";
-  }, [filteredDogs, selectedDog]);
+  }, [filteredDogs, selectedDog, selectedDogKey]);
 
   const activeBaseline = useMemo(
     () => filteredDogs.find((d) => d.dog_key === activeDogKey) ?? null,
@@ -323,8 +328,8 @@ export default function ItchAnalyticsPanel({
     focusRow && focusRow.scratch_count > 0
       ? Number((focusRow.scratch_duration_s / focusRow.scratch_count).toFixed(1))
       : null;
-  const dogTotalScratchCnt = useMemo(() => dogRows.reduce((s, r) => s + (r.scratch_count || 0), 0), [dogRows]);
-  const dogTotalScratchDur = useMemo(() => dogRows.reduce((s, r) => s + (r.scratch_duration_s || 0), 0), [dogRows]);
+  const dogTotalScratchCnt = dogRows.reduce((s, r) => s + (r.scratch_count || 0), 0);
+  const dogTotalScratchDur = dogRows.reduce((s, r) => s + (r.scratch_duration_s || 0), 0);
   const dogAvgBoutSec = dogTotalScratchCnt > 0 ? Number((dogTotalScratchDur / dogTotalScratchCnt).toFixed(1)) : null;
   const whistlePtrPct = (() => {
     const s = Math.max(0, focusNormSec);
@@ -436,7 +441,7 @@ export default function ItchAnalyticsPanel({
             return (
               <div
                 key={d.dog_key}
-                onClick={() => { setSelectedDog(d.dog_key); setHoverIdx(null); }}
+                onClick={() => { setSelectedDog(d.dog_key); onSelectDog?.(d.dog_key); setHoverIdx(null); }}
                 style={{
                   cursor: "pointer",
                   padding: "6px 8px",

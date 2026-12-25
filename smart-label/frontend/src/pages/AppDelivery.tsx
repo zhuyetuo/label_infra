@@ -599,7 +599,10 @@ export default function AppDelivery() {
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
 
   // 热力日历视图模式：按月 | 全部
-  const [calMode, setCalMode] = useState<"month" | "all" | "accuracy" | "itch">("month");
+  const [calMode, setCalMode] = useState<"month" | "all" | "accuracy" | "itch">(() => {
+    const v = searchParams.get("view");
+    return v === "all" || v === "accuracy" || v === "itch" ? v : "month";
+  });
   const [activeMonth, setActiveMonth] = useState<string>("");
 
   // 批量推理 & 批量导出状态
@@ -1300,6 +1303,7 @@ export default function AppDelivery() {
 
   useEffect(() => {
     const next = new URLSearchParams();
+    if (calMode !== "month") next.set("view", calMode);
     if (selectedDate) next.set("date", selectedDate);
     if (siteFilter && siteFilter !== "__all") next.set("site", siteFilter);
     if (activeDog) next.set("dog", activeDog);
@@ -1310,7 +1314,7 @@ export default function AppDelivery() {
     if (next.toString() !== searchParams.toString()) {
       setSearchParams(next, { replace: true });
     }
-  }, [selectedDate, siteFilter, activeDog, edgeModel, gapMode, vidModal.open, vidModal.ev, searchParams, setSearchParams]);
+  }, [calMode, selectedDate, siteFilter, activeDog, edgeModel, gapMode, vidModal.open, vidModal.ev, searchParams, setSearchParams]);
 
   // URL 带 ?seq=xxx 时，数据加载完自动弹出对应片段视频（必须等当前日期与狗狗数据就绪，避免被旧数据提前清空）
   const urlSeqParam = searchParams.get("seq");
@@ -2678,6 +2682,8 @@ export default function AppDelivery() {
               <ItchAnalyticsPanel
                 model={edgeModel}
                 siteFilter={siteFilter}
+                selectedDogKey={activeDog}
+                onSelectDog={(dk) => setActiveDog(dk)}
                 onPreviewClip={(dt, dogKey) => {
                   void openClipFromItch(dt, dogKey);
                 }}
