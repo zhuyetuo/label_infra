@@ -1518,7 +1518,7 @@ async def run_auto_daily_all_models(
             "last_summary": summary,
             "last_errors": errors[:20],
         }
-        if trigger == "schedule":
+        if trigger == "schedule" or yesterday_cn() in date_set:
             final_patch["last_run_date"] = today_str
         return save_auto_daily_config(final_patch)
     except Exception as exc:
