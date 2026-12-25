@@ -1,7 +1,7 @@
 import { useSearchParams } from "react-router-dom";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  Alert, Badge, Button, Card, Checkbox, Col, Collapse, Drawer, Empty, Input, Modal, Progress, Row, Segmented, Select, Space, Spin, Statistic, Switch, Table, Tag, Tooltip, Typography, message, theme,
+  Alert, Badge, Button, Card, Checkbox, Col, Collapse, Drawer, Empty, Input, Modal, Popover, Progress, Row, Segmented, Select, Space, Spin, Statistic, Switch, Table, Tag, Tooltip, Typography, message, theme,
 } from "antd";
 import { CalendarOutlined, CheckCircleFilled, CheckCircleOutlined, CloseCircleFilled, CloudDownloadOutlined, CopyOutlined, PlayCircleOutlined, QuestionCircleFilled, ReloadOutlined, SettingOutlined, StepBackwardOutlined, StepForwardOutlined, ThunderboltOutlined, VideoCameraOutlined } from "@ant-design/icons";
 import request, { errMsg } from "@/utils/request";
@@ -2204,6 +2204,65 @@ export default function AppDelivery() {
               ]}
             />
             <Segmented size="small" value={siteFilter} onChange={(v) => handleSiteChange(String(v))} options={siteOptions} />
+            {autoDaily?.running && (
+              <Tooltip
+                title={
+                  <div style={{ width: 260, fontSize: 12 }}>
+                    <div>后台自动跑全部模型（{autoDaily.target_date || autoDaily.default_target_date}）</div>
+                    <div style={{ opacity: 0.8 }}>{autoDaily.current_detail}</div>
+                    <Progress size="small" percent={Math.round((autoDaily.done_models / Math.max(1, autoDaily.total_models)) * 100)} status="active" />
+                  </div>
+                }
+              >
+                <Tag color="processing" style={{ margin: 0, cursor: "default" }}>
+                  全模型 {autoDaily.done_models}/{autoDaily.total_models}
+                </Tag>
+              </Tooltip>
+            )}
+            {batchStatus?.running && (
+              <Tooltip
+                title={
+                  <div style={{ width: 260, fontSize: 12 }}>
+                    <div>{batchStatus.current || "批量补增中"}</div>
+                    <Progress size="small" percent={batchStatus.total > 0 ? Math.round((batchStatus.done / batchStatus.total) * 100) : 0} status="active" />
+                  </div>
+                }
+              >
+                <Tag color="processing" style={{ margin: 0, cursor: "default" }}>
+                  补增 {batchStatus.done}/{batchStatus.total}
+                </Tag>
+              </Tooltip>
+            )}
+            {!batchStatus?.running && !autoDaily?.running && pendingSummary.days.length > 0 && (
+              <Popover
+                trigger="hover"
+                placement="bottomRight"
+                content={
+                  <Space direction="vertical" size={8} style={{ maxWidth: 320 }}>
+                    <Text style={{ fontSize: 12 }}>
+                      {pendingSummary.days.length} 天共 {pendingSummary.dogDays} 只狗次有新数据（{pendingSummary.label}），已缓存的狗自动跳过
+                    </Text>
+                    <Space size={6} wrap>
+                      {curMonthPending.days.length > 0 && (
+                        <Button
+                          size="small"
+                          type="primary"
+                          icon={<ThunderboltOutlined />}
+                          onClick={() => void startBatchGenerate(undefined, undefined, curMonthPending.days.map((d) => d.date))}
+                        >
+                          补本月 {curMonthPending.days.length} 天
+                        </Button>
+                      )}
+                      <Button size="small" onClick={openBackfillModal}>勾选日期补增</Button>
+                    </Space>
+                  </Space>
+                }
+              >
+                <Tag color="gold" style={{ margin: 0, cursor: "pointer" }}>
+                  可补增 {pendingSummary.days.length} 天
+                </Tag>
+              </Popover>
+            )}
             <Badge dot={!!(autoDaily?.running || batchStatus?.running)} offset={[-2, 2]}>
               <Button
                 size="small"
@@ -2219,138 +2278,7 @@ export default function AppDelivery() {
           </Space>
         }
       >
-        {autoDaily?.running && (
-          <Alert
-            type="info"
-            showIcon
-            style={{ marginBottom: 10 }}
-            message={
-              <Space size={8} wrap>
-                <Text strong>
-                  正在后台自动跑全部模型（目标日期：{autoDaily.target_date || autoDaily.default_target_date}）
-                </Text>
-                <Text type="secondary" style={{ fontSize: 12 }}>
-                  {autoDaily.current_detail || "准备中..."}（{autoDaily.done_models} / {autoDaily.total_models} 模型）
-                </Text>
-              </Space>
-            }
-            description={
-              autoDaily.total_models > 0 ? (
-                <Progress
-                  size="small"
-                  percent={Math.round((autoDaily.done_models / autoDaily.total_models) * 100)}
-                  status="active"
-                  style={{ marginTop: 2, marginBottom: 0 }}
-                />
-              ) : undefined
-            }
-          />
-        )}
-        {batchStatus?.running ? (() => {
-          const elapsedS = batchStatus.started_at > 0 ? Math.max(0, Math.floor(Date.now() / 1000 - batchStatus.started_at)) : 0;
-          const fmtDur = (sec: number) => {
-            if (sec < 60) return `${sec}s`;
-            const m = Math.floor(sec / 60);
-            const r = sec % 60;
-            if (m < 60) return `${m}m${r > 0 ? `${r}s` : ""}`;
-            const h = Math.floor(m / 60);
-            return `${h}h${m % 60}m`;
-          };
-          const avgS = batchStatus.done > 0 && elapsedS > 0 ? elapsedS / batchStatus.done : 0;
-          const remCount = Math.max(0, batchStatus.total - batchStatus.done);
-          const etaS = avgS > 0 ? Math.round(avgS * remCount) : 0;
-          const finishTime = etaS > 0 ? new Date(Date.now() + etaS * 1000).toTimeString().slice(0, 5) : "";
-          return (
-          <Alert
-            type="info"
-            showIcon
-            style={{ marginBottom: 10 }}
-            message={
-              <Space size={8} wrap>
-                <Text strong>正在后台补增端侧推理（可直接切换上方模型查看其它已缓存数据）...</Text>
-                <Text type="secondary" style={{ fontSize: 12 }}>
-                  {batchStatus.current || "处理中"}
-                  {batchStatus.total > 0 ? `（${batchStatus.done} / ${batchStatus.total}）` : ""}
-                </Text>
-                {elapsedS > 0 && (
-                  <Tag color="blue" style={{ marginInlineEnd: 0 }}>
-                    已耗时 {fmtDur(elapsedS)}
-                  </Tag>
-                )}
-                {etaS > 0 ? (
-                  <Tag color="purple" style={{ marginInlineEnd: 0 }}>
-                    均速 {fmtDur(Math.round(avgS))}/项 · 预估剩余 {fmtDur(etaS)}（约 {finishTime} 完成）
-                  </Tag>
-                ) : (
-                  <Tag color="default" style={{ marginInlineEnd: 0 }}>
-                    正在测算剩余耗时...
-                  </Tag>
-                )}
-              </Space>
-            }
-            description={
-              batchStatus.total > 0 ? (
-                <Progress
-                  size="small"
-                  percent={Math.round((batchStatus.done / batchStatus.total) * 100)}
-                  status="active"
-                  style={{ marginTop: 2, marginBottom: 0 }}
-                />
-              ) : undefined
-            }
-          />
-          );
-        })() : pendingSummary.days.length > 0 ? (
-          <Alert
-            type="warning"
-            showIcon
-            style={{ marginBottom: 10 }}
-            message={
-              <Space size={8} wrap align="center" style={{ width: "100%", justifyContent: "space-between" }}>
-                <Space size={6} wrap>
-                  <Text strong>
-                    发现 {pendingSummary.days.length} 天共 {pendingSummary.dogDays} 只狗次有新数据可补增
-                  </Text>
-                  <Tooltip title={pendingSummary.days.map((d) => `${d.date}（${d.cached_dogs}/${d.dogs.length}）`).join("，")}>
-                    <Tag color="gold" style={{ marginInlineEnd: 0 }}>{pendingSummary.label}</Tag>
-                  </Tooltip>
-                  <Text type="secondary" style={{ fontSize: 12 }}>
-                    {curMonthPending.days.length > 0
-                      ? `其中当前月 ${curMonthPending.month} 待补 ${curMonthPending.days.length} 天（${curMonthPending.dogDays} 只狗次）`
-                      : `${pendingSummary.freshCount > 0 ? `全新待推理 ${pendingSummary.freshCount} 天` : ""}${pendingSummary.freshCount > 0 && pendingSummary.partialCount > 0 ? "，" : ""}${pendingSummary.partialCount > 0 ? `部分待补全 ${pendingSummary.partialCount} 天` : ""}`}
-                    （已缓存的狗自动 0 秒跳过）
-                  </Text>
-                </Space>
-                <Space size={6} wrap>
-                  {curMonthPending.days.length > 0 && (
-                    <Button
-                      size="small"
-                      type="primary"
-                      icon={<ThunderboltOutlined />}
-                      onClick={() =>
-                        void startBatchGenerate(
-                          undefined,
-                          undefined,
-                          curMonthPending.days.map((d) => d.date),
-                        )
-                      }
-                    >
-                      仅补本月（{curMonthPending.month} · {curMonthPending.days.length}天）
-                    </Button>
-                  )}
-                  <Button
-                    size="small"
-                    type={curMonthPending.days.length > 0 ? "default" : "primary"}
-                    onClick={openBackfillModal}
-                  >
-                    勾选日期补增
-                  </Button>
-                </Space>
-              </Space>
-            }
-          />
-        ) : null}
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
+        <div style={{ display: calMode === "itch" ? "none" : "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 8 }}>
           <Space size={6} wrap>
             {calMode === "month" && calData.months.length > 0 && (() => {
               const mIdx = calData.months.indexOf(calData.curMonth);
@@ -2847,10 +2775,10 @@ export default function AppDelivery() {
       </Card>
 
       {/* 3. 预览结果 */}
-      {!data ? (
-        <Card size="small" style={{ marginTop: 12 }}>
-          <Empty description="在上方日历点选日期，并勾选 1 只或多只狗后点击生成（带绿标的日期已缓存，点击直接秒开预览）" />
-        </Card>
+      {calMode !== "itch" && (!data ? (
+        <div style={{ marginTop: 8, textAlign: "center", padding: "10px 0", fontSize: 12, opacity: 0.55 }}>
+          点击日历任意日期开始复核
+        </div>
       ) : (
         <>
           {/* 单狗切换栏：想看哪只点哪只，一次只展示一只狗，每只狗带复核进度与完全确认标志 */}
@@ -3595,7 +3523,7 @@ export default function AppDelivery() {
           })()}
 
         </>
-      )}
+      ))}
 
       <Drawer
         title="工具与批量运维"
