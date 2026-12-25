@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import os
 import re
 from collections import defaultdict
@@ -21,7 +23,8 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dog import Dog
-from app.models.media_file import MediaFile
+from app.core.config import settings
+from app.models.media_file import MediaFile, MediaFileType
 from app.models.sample import Sample
 from app.models.session_cam_map import SessionCamMap
 from app.services import dog_name_service, site_layout
@@ -29,6 +32,7 @@ from app.services import dog_name_service, site_layout
 _IMU_SUFFIX = re.compile(r"_imu\d+$")
 
 _START_RE = re.compile(r"_(\d{8})_(\d{2})(\d{2})(\d{2})(\d{3})")
+_VIDEO_ONLY_RE = re.compile(r"^(multicam_\d{8}_\d{9})_cam(\d+)_raw\.mp4$")
 
 _SLOTS = ("cam1", "cam2", "cam3")
 
@@ -182,9 +186,18 @@ def _session_videos(samples: list[Sample], session_key: str) -> dict[int, str]:
     return out
 
 
-def mapping_of(samples: list[Sample], session_key: str) -> dict[int, int]:
-    """这一场当前的「录制机位 → 真实机位」。没人路线时就是一一对应。"""
+def mapping_of(samples: list[Sample], session_key: str, saved: dict | None = None) -> dict[int, int]:
+    """这一场当前的「录制机位 → 真实机位」。没人路线时就是一一对应。
+
+    saved：机位核对表里存的这一场纠正。**有就以它为准**——样本上的槽位可能被别的任务
+    （跨机补挂）按文件名多挂了一路，逐个样本反推会被那一路带偏（12-01 两路都显示成 3 号间）"""
     videos = _session_videos(samples, session_key)
+    if saved:
+        try:
+            sv = {int(k): int(v) for k, v in saved.items()}
+            return {cam: sv.get(cam, cam) for cam in videos}
+        except (TypeError, ValueError):
+            pass
     out = {cam: cam for cam in videos}
     for s in samples:
         for slot in _SLOTS:
@@ -362,8 +375,8 @@ def _session_start(key: str) -> datetime | None:
 
 
 def _machine_of(cams: list[int]) -> int:
-    """1 = 1 号机（cam1~3，管 1~3 号间），2 = 2 号机（cam4~6，管 4~6 号间）。"""
-    groups = {1 if c <= 3 else 2 for c in cams if 1 <= c <= 6}
+    """1 = 1 号机（cam1~3，管 1~3 号间），2 = 2 号机（cam4~6，管 4~6 号间），3 = 3 号机（cam7+，户外）。"""
+    groups = {1 if c <= 3 else (2 if c <= 6 else 3) for c in cams if c >= 1}
     return groups.pop() if len(groups) == 1 else 0
 
 
@@ -387,7 +400,7 @@ def _pair_segments(sessions: list[dict]) -> list[dict]:
             machine = _machine_of([c["recorded_cam"] for c in s["cams"]])
             target = None
             for b in buckets:
-                if len(b["sessions"]) >= 2:
+                if len(b["sessions"]) >= 3:
                     continue
                 if machine and machine in b["machines"]:
                     continue
@@ -504,8 +517,8 @@ async def list_sessions(db: AsyncSession, date: str | None = None, site: str | N
         if site and s_site != site:
             continue
         videos = _session_videos(samples, session_key)
-        mapping = mapping_of(samples, session_key)
-        corrected = bool(maps.get(session_key)) or any(s.video_cams for s in samples)
+        mapping = mapping_of(samples, session_key, (maps.get(session_key).mapping if maps.get(session_key) else None))
+        corrected =bool(maps.get(session_key)) or any(s.video_cams for s in samples)
         site_name = site_layout.SITES.get(s_site, {}).get("name", s_site)
         sample_items = []
         for s in samples:
@@ -563,6 +576,70 @@ async def list_sessions(db: AsyncSession, date: str | None = None, site: str | N
             "samples": sample_items,
         })
 
+    # 兜底扫描纯视频文件（如某小时户外 cam7 未绑定 IMU，采集端存为 *_cam7_raw.mp4，没有 CSV 不会进 Sample 表）
+    existing_sess_cams = {
+        (sess["day_dir"], sess["session_key"], c["recorded_cam"])
+        for sess in sessions
+        for c in sess["cams"]
+    }
+    day_dir_sites: dict[str, str] = {}
+    for sess in sessions:
+        if sess["day_dir"]:
+            day_dir_sites[sess["day_dir"]] = sess["site"]
+
+    video_only_groups: dict[tuple[str, str], dict[int, str]] = defaultdict(dict)
+    for ddir, s_site in day_dir_sites.items():
+        full_dir = os.path.join(settings.nas_root, ddir.lstrip("/"))
+        if not os.path.isdir(full_dir):
+            continue
+        try:
+            names = os.listdir(full_dir)
+        except OSError:
+            continue
+        for fn in names:
+            m_vo = _VIDEO_ONLY_RE.match(fn)
+            if not m_vo:
+                continue
+            sk, cam_str = m_vo.group(1), m_vo.group(2)
+            cam_n = int(cam_str)
+            if (ddir, sk, cam_n) in existing_sess_cams:
+                continue
+            rel_p = f"{ddir}/{fn}" if ddir else fn
+            video_only_groups[(ddir, sk)][cam_n] = rel_p
+
+    if video_only_groups:
+        extra_keys = [sk for _d, sk in video_only_groups if sk not in maps]
+        if extra_keys:
+            for m in (await db.execute(select(SessionCamMap).where(SessionCamMap.session_key.in_(extra_keys)))).scalars().all():
+                maps[m.session_key] = m
+        for (ddir, sk), cam_paths in sorted(video_only_groups.items(), key=lambda kv: kv[0][1]):
+            s_site = day_dir_sites[ddir]
+            site_name = site_layout.SITES.get(s_site, {}).get("name", s_site)
+            saved_m = {int(k): int(v) for k, v in (maps[sk].mapping or {}).items()} if sk in maps else {}
+            sessions.append({
+                "session_key": sk,
+                "date": date,
+                "day_dir": ddir,
+                "site": s_site,
+                "site_name": site_name,
+                "corrected": bool(maps.get(sk)),
+                "rooms": room_options(s_site),
+                "cams": [
+                    {
+                        "recorded_cam": rec_c,
+                        "real_cam": saved_m.get(rec_c, rec_c),
+                        "path": cam_paths[rec_c],
+                        "room_options": [
+                            {"value": c, "label": _room_label(s_site, c)}
+                            for c in sorted(cam_room_choices(s_site, rec_c))
+                        ],
+                        "samples": 0,
+                    }
+                    for rec_c in sorted(cam_paths)
+                ],
+                "samples": [],
+            })
+
     all_paths = [c["path"] for sess in sessions for c in sess["cams"]]
     media_ids = {
         path: mid
@@ -572,6 +649,29 @@ async def list_sessions(db: AsyncSession, date: str | None = None, site: str | N
             )
         ).all()
     } if all_paths else {}
+
+    # 纯视频兜底文件可能尚未建 MediaFile 记录，自动补建以便前端直接预览/播放
+    missing_media_paths = [p_rel for p_rel in dict.fromkeys(all_paths) if p_rel not in media_ids]
+    if missing_media_paths:
+        created_mfs: list[MediaFile] = []
+        for p_rel in missing_media_paths:
+            full_p = os.path.join(settings.nas_root, p_rel.lstrip("/"))
+            if not os.path.isfile(full_p):
+                continue
+            mf = MediaFile(
+                file_type=MediaFileType.raw_video,
+                relative_path=p_rel,
+                content_type="video/mp4",
+                size_bytes=os.path.getsize(full_p),
+            )
+            db.add(mf)
+            created_mfs.append(mf)
+        if created_mfs:
+            await db.commit()
+            for mf in created_mfs:
+                await db.refresh(mf)
+                media_ids[mf.relative_path] = mf.id
+
     for sess in sessions:
         for c in sess["cams"]:
             c["media_id"] = media_ids.get(c["path"])
@@ -706,7 +806,35 @@ async def save_mapping(db: AsyncSession, session_key: str, mapping: dict[int, in
     ).scalars().all()
     samples = [s for s in rows if session_key_of(s.sample_code) == session_key]
     if not samples:
-        raise ValueError("这一场没有样本")
+        # 该场次可能尚未导入样本库（例如短时重启切片，如 09:00-09:15），但原始 MP4 已存在且 App 交付正在使用：
+        # 直接校验并写入全局 session_cam_maps，使 App 交付立即生效、后续导入样本自动沿用！
+        clean: dict[int, int] = {}
+        for k, v in (mapping or {}).items():
+            ks = str(k).replace("cam", "").strip()
+            if ks.isdigit() and str(v).isdigit():
+                clean[int(ks)] = int(v)
+        if not clean:
+            raise ValueError("机位映射不能为空")
+        if len(set(clean.values())) != len(clean):
+            raise ValueError("不能把多路画面指向同一个笼号")
+        site = site_layout.site_of(session_key, "", "")
+        if not site:
+            # 从 session_key 对应的原始目录推断站点
+            m_d = re.match(r"multicam_(\d{4})(\d{2})(\d{2})_", session_key)
+            if m_d:
+                dd = f"{m_d.group(1)}_{m_d.group(2)}_{m_d.group(3)}"
+                for cand in ("bolangwang", "yingpeng"):
+                    if (Path("/home/toky/ai_data/data_raw") / f"{dd}_{cand}").is_dir():
+                        site = cand
+                        break
+        await _upsert(db, session_key, site or "bolangwang", clean, user_id)
+        await db.commit()
+        return {
+            "session_key": session_key,
+            "updated": 0,
+            "mapping": {str(k): v for k, v in clean.items()},
+            "note": "本场暂无已导入样本，已写入全局机位映射表，App 交付立即生效",
+        }
     day_dir = os.path.dirname(samples[0].video_cam1_path or "")
     site = site_layout.site_of(session_key, day_dir, samples[0].video_cam1_path)
     result = await _validate_and_apply(db, samples, session_key, site, mapping, user_id)
@@ -858,7 +986,9 @@ async def reset_mapping(db: AsyncSession, session_key: str) -> dict:
     ).scalars().all()
     samples = [s for s in rows if session_key_of(s.sample_code) == session_key]
     if not samples:
-        raise ValueError("这一场没有样本")
+        await db.execute(delete(SessionCamMap).where(SessionCamMap.session_key == session_key))
+        await db.commit()
+        return {"session_key": session_key, "updated": 0}
     videos = _session_videos(samples, session_key)
     identity = {cam: cam for cam in videos}
     result = _apply_slots(db, samples, session_key, identity, mark_corrected=False)
@@ -867,12 +997,142 @@ async def reset_mapping(db: AsyncSession, session_key: str) -> dict:
     return {"session_key": session_key, **result}
 
 
+DEFAULT_KEY_PREFIX = "__default__:"
+_DEFAULT_GROUPS = {
+    "bolangwang": [[1, 2, 3], [4, 5, 6]],
+}
+
+
 async def mappings_by_session(db: AsyncSession) -> dict[str, dict[int, int]]:
     """自动扫描用：已人工核对过的场次 → {录制机位: 真实机位}。"""
     out: dict[str, dict[int, int]] = {}
     for row in (await db.execute(select(SessionCamMap))).scalars().all():
+        if (row.session_key or "").startswith(DEFAULT_KEY_PREFIX):
+            continue
         try:
             out[row.session_key] = {int(k): int(v) for k, v in (row.mapping or {}).items()}
         except (TypeError, ValueError):
             continue
     return out
+
+
+async def get_default_mapping(db: AsyncSession, site: str = "bolangwang") -> dict:
+    """读取场地全局默认机位映射（{录制cam号: 真实笼号}），用于看板展示及每日新数据自动继承。"""
+    skey = f"{DEFAULT_KEY_PREFIX}{site}"
+    groups = _DEFAULT_GROUPS.get(site, [[1, 2, 3], [4, 5, 6]])
+    identity = {str(c): c for g in groups for c in g}
+    row = (await db.execute(select(SessionCamMap).where(SessionCamMap.session_key == skey))).scalar_one_or_none()
+    if not row or not isinstance(row.mapping, dict):
+        return {"site": site, "mapping": identity, "effective_from": None, "updated_at": None}
+    raw = row.mapping
+    mp_raw = raw.get("mapping") if isinstance(raw.get("mapping"), dict) else raw
+    mp = dict(identity)
+    for k, v in mp_raw.items():
+        if str(k).isdigit():
+            try:
+                mp[str(k)] = int(v)
+            except (TypeError, ValueError):
+                pass
+    eff = raw.get("effective_from") if isinstance(raw, dict) else None
+    return {
+        "site": site,
+        "mapping": mp,
+        "effective_from": eff,
+        "updated_at": row.updated_at.isoformat() if getattr(row, "updated_at", None) else None,
+    }
+
+
+async def apply_default_to_unmapped(db: AsyncSession, site: str = "bolangwang") -> dict:
+    """把生效中的默认机位映射自动套用到 effective_from 之后尚未人工核对的新场次。"""
+    cfg = await get_default_mapping(db, site)
+    eff = cfg.get("effective_from")
+    mp_str = cfg.get("mapping") or {}
+    mp = {int(k): int(v) for k, v in mp_str.items() if str(k).isdigit()}
+    if not eff or all(k == v for k, v in mp.items()):
+        return {"applied_sessions": 0, "updated_samples": 0}
+    eff_ymd = str(eff).replace("-", "")  # YYYYMMDD
+
+    # 找出已有手动映射的 session
+    existing_keys = {
+        r[0] for r in (await db.execute(select(SessionCamMap.session_key))).all()
+        if r[0] and not r[0].startswith(DEFAULT_KEY_PREFIX)
+    }
+    # 扫描所有符合日期范围的样本，按 session_key 分组
+    all_samples = (await db.execute(
+        select(Sample).where(Sample.sample_code.like("multicam_%"))
+    )).scalars().all()
+    by_sess: dict[str, list[Sample]] = defaultdict(list)
+    for s in all_samples:
+        sk = session_key_of(s.sample_code)
+        if not sk or sk in existing_keys:
+            continue
+        m = _START_RE.search(sk)
+        if not m or m.group(1) < eff_ymd:
+            continue
+        s_site = site_layout.site_of(s.sample_code, s.video_cam1_path or "", s.imu_csv_path or "")
+        if s_site != site:
+            continue
+        by_sess[sk].append(s)
+
+    applied_sessions = 0
+    updated_samples = 0
+    for sk, samples in sorted(by_sess.items()):
+        videos = _session_videos(samples, sk)
+        if not videos:
+            continue
+        sub = {cam: mp.get(cam, cam) for cam in videos}
+        if all(k == v for k, v in sub.items()):
+            continue
+        # 校验 sub 是否合法双射（防止跨机位）
+        if len(set(sub.values())) != len(sub):
+            continue
+        try:
+            res = await save_mapping(db, sk, sub, user_id=None)
+            applied_sessions += 1
+            updated_samples += int(res.get("updated") or 0)
+        except Exception:
+            continue
+    return {"applied_sessions": applied_sessions, "updated_samples": updated_samples}
+
+
+async def save_default_mapping(
+    db: AsyncSession,
+    site: str,
+    mapping: dict[int, int],
+    effective_from: str | None,
+    user_id: int | None,
+) -> dict:
+    """保存全局默认机位映射（仅允许同采集机内互换：1~3、4~6），并立即对 effective_from 起的新场次生效。"""
+    groups = _DEFAULT_GROUPS.get(site, [[1, 2, 3], [4, 5, 6]])
+    clean: dict[str, int] = {}
+    for g in groups:
+        g_set = set(g)
+        vals = []
+        for c in g:
+            v = int(mapping.get(c, mapping.get(str(c), c)))
+            if v not in g_set:
+                raise ValueError(f"机位 cam{c} 只能在同机位组 {g} 内互换")
+            vals.append(v)
+            clean[str(c)] = v
+        if len(set(vals)) != len(g):
+            raise ValueError(f"同机位组 {g} 内目标笼号不能重复")
+
+    eff = effective_from or date_cls.today().isoformat()
+    skey = f"{DEFAULT_KEY_PREFIX}{site}"
+    row = (await db.execute(select(SessionCamMap).where(SessionCamMap.session_key == skey))).scalar_one_or_none()
+    payload = {"mapping": clean, "effective_from": eff}
+    if row is None:
+        row = SessionCamMap(session_key=skey, site=site, mapping=payload, updated_by=user_id)
+        db.add(row)
+    else:
+        row.mapping = payload
+        row.updated_by = user_id
+        row.updated_at = datetime.now()
+    await db.commit()
+    auto_res = await apply_default_to_unmapped(db, site=site)
+    return {
+        "site": site,
+        "mapping": clean,
+        "effective_from": eff,
+        **auto_res,
+    }
