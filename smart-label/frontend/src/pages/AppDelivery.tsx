@@ -606,6 +606,28 @@ export default function AppDelivery() {
   const [batchStatus, setBatchStatus] = useState<BatchStatus | null>(null);
   const [batchExporting, setBatchExporting] = useState<boolean>(false);
   const prevBatchRunningRef = useRef<boolean>(false);
+  interface AutoDailyStatus {
+    enabled: boolean;
+    run_hour: number;
+    run_minute: number;
+    running: boolean;
+    trigger?: string;
+    target_date?: string;
+    default_target_date?: string;
+    total_models: number;
+    done_models: number;
+    current_model?: string;
+    current_detail?: string;
+    last_run_date?: string;
+    last_target_date?: string;
+    last_run_at?: string;
+    last_status?: string;
+    last_summary?: string;
+    last_errors?: string[];
+  }
+  const [autoDaily, setAutoDaily] = useState<AutoDailyStatus | null>(null);
+  const [autoDailySaving, setAutoDailySaving] = useState<boolean>(false);
+  const prevAutoDailyRunningRef = useRef<boolean>(false);
 
   const userRole = useAuthStore((s) => s.userInfo?.role);
   const isSuper = userRole === "super_admin";
@@ -1750,11 +1772,60 @@ export default function AppDelivery() {
     return () => window.removeEventListener("keydown", onKey);
   }, [vidModal.open, vidModal.dog, vidModal.ev, revTags, revNote, customTags]);
 
+  const fetchAutoDaily = async () => {
+    try {
+      const res = await request.get<never, AutoDailyStatus>("/app-delivery/auto-daily");
+      setAutoDaily(res);
+      if (prevAutoDailyRunningRef.current && !res.running) {
+        void loadDays(false);
+        if (res.last_status === "done" || res.last_status === "partial") {
+          message.success(res.last_summary || "全部模型自动补跑完成");
+        } else if (res.last_status === "empty") {
+          message.info(res.last_summary || "暂无可跑数据");
+        }
+      }
+      prevAutoDailyRunningRef.current = !!res.running;
+    } catch { /* ignore */ }
+  };
+
+  const toggleAutoDaily = async (checked: boolean) => {
+    setAutoDailySaving(true);
+    try {
+      const res = await request.post<never, AutoDailyStatus>("/app-delivery/auto-daily", { enabled: checked });
+      setAutoDaily(res);
+      const hh = String(res.run_hour ?? 4).padStart(2, "0");
+      const mm = String(res.run_minute ?? 30).padStart(2, "0");
+      message.success(checked ? `已开启：每天 ${hh}:${mm} 自动跑前一天全部 ${res.total_models} 个模型` : "已关闭每日自动跑");
+    } catch (e) {
+      message.error(errMsg(e));
+    } finally {
+      setAutoDailySaving(false);
+    }
+  };
+
+  const triggerAutoDailyNow = async () => {
+    try {
+      const res = await request.post<never, AutoDailyStatus>("/app-delivery/auto-daily/run-now", {});
+      setAutoDaily(res);
+      prevAutoDailyRunningRef.current = !!res.running;
+      message.info(`已启动后台跑昨天（${res.default_target_date || "最新"}）全部 ${res.total_models} 个模型`);
+    } catch (e) {
+      message.error(errMsg(e));
+    }
+  };
+
   useEffect(() => {
     void loadDays(Boolean(selectedDate));
     void fetchBatchStatus();
+    void fetchAutoDaily();
     void loadCustomTags();
   }, []);
+
+  useEffect(() => {
+    if (!autoDaily?.running) return;
+    const t = window.setInterval(() => { void fetchAutoDaily(); }, 5000);
+    return () => window.clearInterval(t);
+  }, [autoDaily?.running]);
 
   useEffect(() => {
     if (!batchStatus?.running) return;
@@ -2103,6 +2174,54 @@ export default function AppDelivery() {
               ]}
             />
             <Segmented size="small" value={siteFilter} onChange={(v) => handleSiteChange(String(v))} options={siteOptions} />
+            <Tooltip
+              title={
+                <div style={{ fontSize: 12, lineHeight: 1.6 }}>
+                  <div>
+                    开启后，每天 <b>{String(autoDaily?.run_hour ?? 4).padStart(2, "0")}:{String(autoDaily?.run_minute ?? 30).padStart(2, "0")}</b> 自动跑<b>前一天</b>（最新完整日）全部 <b>{autoDaily?.total_models ?? 7}</b> 个模型。
+                  </div>
+                  <div style={{ opacity: 0.85 }}>已缓存的狗狗自动跳过，不覆盖正式交付数据。</div>
+                  {autoDaily?.last_run_at && (
+                    <div style={{ marginTop: 4, borderTop: "1px solid rgba(255,255,255,0.2)", paddingTop: 4 }}>
+                      上次：{autoDaily.last_run_at} · {autoDaily.last_summary || autoDaily.last_status}
+                    </div>
+                  )}
+                </div>
+              }
+            >
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  padding: "1px 8px",
+                  borderRadius: 6,
+                  border: `1px solid ${autoDaily?.enabled ? "rgba(82,196,26,0.5)" : "rgba(255,255,255,0.18)"}`,
+                  background: autoDaily?.enabled ? "rgba(82,196,26,0.1)" : "transparent",
+                  fontSize: 12,
+                  lineHeight: "22px",
+                  cursor: "pointer",
+                }}
+              >
+                <Switch
+                  size="small"
+                  loading={autoDailySaving}
+                  checked={!!autoDaily?.enabled}
+                  onChange={(v) => void toggleAutoDaily(v)}
+                />
+                <span>每日自动跑全模型</span>
+              </span>
+            </Tooltip>
+            <Button
+              size="small"
+              icon={<ThunderboltOutlined />}
+              loading={!!autoDaily?.running}
+              onClick={() => void triggerAutoDailyNow()}
+            >
+              {autoDaily?.running
+                ? `全模型跑中 ${autoDaily.done_models}/${autoDaily.total_models}`
+                : "立即跑昨天"}
+            </Button>
             <Button size="small" icon={<ReloadOutlined />} loading={loadingDays} onClick={() => void loadDays(false)}>
               刷新
             </Button>
@@ -2118,6 +2237,33 @@ export default function AppDelivery() {
               <span style={{ fontSize: 12.5 }}>
                 当前处于 <b>【测试隔离模式】</b>：推理结果按测试模型名单独缓存，<b>绝不修改或覆盖「正式交付 (v11_micro_kd61_b045)」已交付的数据</b>。点进任意日期的狗狗后，可点击「⚔️ 对比正式版」逐段看误报/漏报/起止变化。
               </span>
+            }
+          />
+        )}
+        {autoDaily?.running && (
+          <Alert
+            type="info"
+            showIcon
+            style={{ marginBottom: 10 }}
+            message={
+              <Space size={8} wrap>
+                <Text strong>
+                  正在后台自动跑全部模型（目标日期：{autoDaily.target_date || autoDaily.default_target_date}）
+                </Text>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  {autoDaily.current_detail || "准备中..."}（{autoDaily.done_models} / {autoDaily.total_models} 模型）
+                </Text>
+              </Space>
+            }
+            description={
+              autoDaily.total_models > 0 ? (
+                <Progress
+                  size="small"
+                  percent={Math.round((autoDaily.done_models / autoDaily.total_models) * 100)}
+                  status="active"
+                  style={{ marginTop: 2, marginBottom: 0 }}
+                />
+              ) : undefined
             }
           />
         )}

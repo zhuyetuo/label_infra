@@ -103,6 +103,31 @@ async def _warm_zero_signal_cache() -> None:
         logger.exception("无信号 CSV 缓存补全失败")
 
 
+
+
+async def _auto_daily_app_delivery_check() -> None:
+    """每日定时自动补跑前一天（最新完整日）的全部 App 交付模型（已缓存自动跳过）。"""
+    from app.services import app_delivery_service as ads
+
+    try:
+        cfg = ads.get_auto_daily_config()
+        if not cfg.get("enabled") or cfg.get("running"):
+            return
+        now_cn = ads._cn_now()
+        today_str = now_cn.date().isoformat()
+        if cfg.get("last_run_date") == today_str:
+            return
+        run_h = int(cfg.get("run_hour", 4))
+        run_m = int(cfg.get("run_minute", 30))
+        if (now_cn.hour, now_cn.minute) < (run_h, run_m):
+            return
+        logger.info("触发每日自动跑 App 交付全部模型：目标日期=%s", ads.yesterday_cn())
+        res = await ads.run_auto_daily_all_models(trigger="schedule")
+        logger.info("每日自动跑 App 交付结束：status=%s summary=%s", res.get("last_status"), res.get("last_summary"))
+    except Exception:  # noqa: BLE001
+        logger.exception("每日自动跑 App 交付异常")
+
+
 async def main() -> None:
     scheduler = AsyncIOScheduler()
     scheduler.add_job(_collect_local_model_stats, "interval", minutes=5, id="local_model_stats", next_run_time=datetime.now())
@@ -113,8 +138,10 @@ async def main() -> None:
     scheduler.add_job(_daily_smart_clean_scan, "cron", hour=3, minute=0, id="daily_smart_clean_scan", next_run_time=datetime.now())
     # 每天凌晨 03:10（及启动后后台静默）补全无信号 CSV 缓存，不卡前台一键智能处理
     scheduler.add_job(_warm_zero_signal_cache, "cron", hour=3, minute=10, id="warm_zero_signal_cache", next_run_time=datetime.now())
+    # 每 10 分钟检查一次「每日自动跑 App 交付全部模型」开关（默认 04:30 执行前一天）
+    scheduler.add_job(_auto_daily_app_delivery_check, "interval", minutes=10, id="auto_daily_app_delivery")
     scheduler.start()
-    logger.info("定时任务已启动：超时回收(每2分钟) + NAS样本自动扫描(每10分钟) + 本地模型计数采集(每5分钟) + 每日智能清理检测(03:00) + 无信号CSV缓存(03:10)")
+    logger.info("定时任务已启动：超时回收(每2分钟) + NAS样本自动扫描(每10分钟) + 本地模型计数采集(每5分钟) + 每日智能清理检测(03:00) + 无信号CSV缓存(03:10) + App交付每日自动全模型检查(每10分钟)")
     await asyncio.Event().wait()  # 常驻进程
 
 

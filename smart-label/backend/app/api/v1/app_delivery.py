@@ -1551,3 +1551,54 @@ async def session_cam_previews(
             "health": health_map.get(rel) or ({"verdict": "broken", "error": "缺少 moov 索引或无法解析（可能因中断未正常封尾）"} if not _had_kf else None),
         })
     return ok({"session_key": session_key, "cameras": out_cams})
+
+
+# ---------------------------------------------------------------- 每日自动跑全部模型（默认前一天最新数据）
+class AutoDailyConfigIn(BaseModel):
+    enabled: bool | None = None
+    run_hour: int | None = Field(None, ge=0, le=23)
+    run_minute: int | None = Field(None, ge=0, le=59)
+
+
+class AutoDailyRunIn(BaseModel):
+    target_date: str | None = None
+
+
+def _auto_daily_payload() -> dict:
+    cfg = svc.get_auto_daily_config()
+    cfg["models"] = svc.ALL_AUTO_DAILY_MODELS
+    cfg["default_target_date"] = svc.yesterday_cn()
+    return cfg
+
+
+@router.get("/auto-daily")
+async def get_auto_daily():
+    return ok(_auto_daily_payload())
+
+
+@router.post("/auto-daily")
+async def update_auto_daily(body: AutoDailyConfigIn):
+    patch = {}
+    if body.enabled is not None:
+        patch["enabled"] = bool(body.enabled)
+    if body.run_hour is not None:
+        patch["run_hour"] = int(body.run_hour)
+    if body.run_minute is not None:
+        patch["run_minute"] = int(body.run_minute)
+    if patch:
+        svc.save_auto_daily_config(patch)
+    return ok(_auto_daily_payload())
+
+
+@router.post("/auto-daily/run-now")
+async def run_auto_daily_now(body: AutoDailyRunIn | None = None):
+    import asyncio
+    cur = svc.get_auto_daily_config()
+    if cur.get("running"):
+        return ok(_auto_daily_payload())
+    t_date = (body.target_date if body else None) or None
+    if t_date and not _DATE_STR_RE.match(t_date):
+        raise HTTPException(status_code=400, detail="非法日期格式")
+    asyncio.create_task(svc.run_auto_daily_all_models(target_date=t_date, trigger="manual"))
+    await asyncio.sleep(0.05)
+    return ok(_auto_daily_payload())

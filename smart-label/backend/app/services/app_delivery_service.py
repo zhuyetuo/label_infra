@@ -1270,3 +1270,188 @@ def batch_delivery_to_csv(batch_payload: dict[str, Any]) -> str:
                     ev["interpolated"], ev["source_imu"],
                 ])
     return buf.getvalue()
+
+
+# ---------------------------------------------------------------- 每日自动跑全部模型（默认前一天最新完整数据）
+ALL_AUTO_DAILY_MODELS: list[str] = [
+    "v11_micro_kd61_b045",
+    "srv:edge_m2m_16s_3ax_mlgate_d48@viterbi_strict",
+    "srv:edge_m2m_16s_3ax_mlgate_d32@viterbi_strict",
+    "srv:edge_m2m_16s_3ax_ssl_best@viterbi_strict",
+    "srv:edge_m2m_16s_3ax_ssl_d32@viterbi_strict",
+    "srv:srv_m2m_16s_6ax_mstcnpp@viterbi_strict",
+    "srv:srv_m2m_16s_6ax_ens@viterbi_strict",
+]
+AUTO_DAILY_CONFIG_FILE = CACHE_DIR / "auto_daily_config.json"
+
+
+def _cn_now() -> datetime:
+    from datetime import timedelta, timezone
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("Asia/Shanghai"))
+    except Exception:
+        return datetime.now(timezone(timedelta(hours=8)))
+
+
+def yesterday_cn() -> str:
+    from datetime import timedelta
+    return (_cn_now().date() - timedelta(days=1)).isoformat()
+
+
+def _auto_daily_defaults() -> dict[str, Any]:
+    return {
+        "enabled": False,
+        "run_hour": 4,
+        "run_minute": 30,
+        "running": False,
+        "trigger": "",
+        "target_date": "",
+        "total_models": len(ALL_AUTO_DAILY_MODELS),
+        "done_models": 0,
+        "current_model": "",
+        "current_detail": "",
+        "started_at": 0.0,
+        "finished_at": 0.0,
+        "last_run_date": "",
+        "last_target_date": "",
+        "last_run_at": "",
+        "last_status": "",
+        "last_summary": "",
+        "last_errors": [],
+    }
+
+
+def get_auto_daily_config() -> dict[str, Any]:
+    cfg = _auto_daily_defaults()
+    if AUTO_DAILY_CONFIG_FILE.is_file():
+        try:
+            raw = json.loads(AUTO_DAILY_CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cfg.update(raw)
+        except Exception:
+            pass
+    cfg["total_models"] = len(ALL_AUTO_DAILY_MODELS)
+    # 防卡死：超过 4 小时仍标记 running 视为异常中断，自动解锁
+    if cfg.get("running") and cfg.get("started_at"):
+        try:
+            if time.time() - float(cfg["started_at"]) > 4 * 3600:
+                cfg["running"] = False
+                cfg["last_status"] = "timeout"
+        except Exception:
+            cfg["running"] = False
+    return cfg
+
+
+def save_auto_daily_config(patch: dict[str, Any]) -> dict[str, Any]:
+    import os
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cfg = get_auto_daily_config()
+    cfg.update(patch)
+    cfg["total_models"] = len(ALL_AUTO_DAILY_MODELS)
+    tmp = AUTO_DAILY_CONFIG_FILE.with_suffix(f".tmp.{os.getpid()}.{time.time_ns()}")
+    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, AUTO_DAILY_CONFIG_FILE)
+    return cfg
+
+
+async def run_auto_daily_all_models(
+    target_date: str | None = None,
+    trigger: str = "manual",
+) -> dict[str, Any]:
+    from app.db.session import SessionLocal
+
+    cur = get_auto_daily_config()
+    if cur.get("running"):
+        return cur
+
+    t_date = (target_date or "").strip() or yesterday_cn()
+    now_cn = _cn_now()
+    today_str = now_cn.date().isoformat()
+    save_auto_daily_config({
+        "running": True,
+        "trigger": trigger,
+        "target_date": t_date,
+        "done_models": 0,
+        "total_models": len(ALL_AUTO_DAILY_MODELS),
+        "current_model": "",
+        "current_detail": f"正在扫描 {t_date} 可用数据...",
+        "started_at": round(time.time(), 1),
+        "finished_at": 0.0,
+        "last_status": "running",
+        "last_errors": [],
+    })
+
+    errors: list[str] = []
+    try:
+        async with SessionLocal() as db:
+            all_days = await list_available_days(db, limit=45)
+        targets = [d for d in all_days if d["date"] == t_date]
+        targets.sort(key=lambda x: x["site"])
+        if not targets:
+            patch = {
+                "running": False,
+                "current_model": "",
+                "current_detail": f"{t_date} 暂无可用原始数据",
+                "finished_at": round(time.time(), 1),
+                "last_target_date": t_date,
+                "last_run_at": _cn_now().strftime("%Y-%m-%d %H:%M:%S"),
+                "last_status": "empty",
+                "last_summary": f"{t_date} 暂无可用原始数据",
+                "last_errors": [],
+            }
+            return save_auto_daily_config(patch)
+
+        total_sites = len(targets)
+        for idx, m in enumerate(ALL_AUTO_DAILY_MODELS, 1):
+            short_m = m.replace("srv:", "").split("@")[0]
+            for s_idx, item in enumerate(targets, 1):
+                st_name = item["site"]
+                save_auto_daily_config({
+                    "current_model": m,
+                    "current_detail": f"模型 {idx}/{len(ALL_AUTO_DAILY_MODELS)} ({short_m}) · {t_date} {st_name} ({s_idx}/{total_sites})",
+                })
+                try:
+                    async with SessionLocal() as db:
+                        await generate_delivery(
+                            db=db,
+                            date_str=t_date,
+                            site=st_name,
+                            model=m,
+                            gap_mode="bridge_short",
+                            dog_names=None,
+                            slice_checkpoints=True,
+                            force=False,
+                        )
+                except Exception as exc:
+                    errors.append(f"{short_m} {t_date} {st_name}: {exc}")
+            save_auto_daily_config({"done_models": idx})
+
+        status_val = "done" if not errors else "partial"
+        summary = f"{t_date} 全部 {len(ALL_AUTO_DAILY_MODELS)} 个模型 × {total_sites} 场地完成" + (f"（失败 {len(errors)}）" if errors else "")
+        final_patch: dict[str, Any] = {
+            "running": False,
+            "current_model": "",
+            "current_detail": summary,
+            "finished_at": round(time.time(), 1),
+            "last_target_date": t_date,
+            "last_run_at": _cn_now().strftime("%Y-%m-%d %H:%M:%S"),
+            "last_status": status_val,
+            "last_summary": summary,
+            "last_errors": errors[:20],
+        }
+        if trigger == "schedule":
+            final_patch["last_run_date"] = today_str
+        return save_auto_daily_config(final_patch)
+    except Exception as exc:
+        return save_auto_daily_config({
+            "running": False,
+            "current_model": "",
+            "current_detail": f"自动运行异常：{exc}",
+            "finished_at": round(time.time(), 1),
+            "last_target_date": t_date,
+            "last_run_at": _cn_now().strftime("%Y-%m-%d %H:%M:%S"),
+            "last_status": "error",
+            "last_summary": f"{t_date} 自动运行异常：{exc}",
+            "last_errors": [str(exc)],
+        })
