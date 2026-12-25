@@ -1,5 +1,5 @@
 import { useSearchParams } from "react-router-dom";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Alert, Badge, Button, Card, Checkbox, Col, Collapse, Drawer, Empty, Input, Modal, Popover, Progress, Row, Segmented, Select, Space, Spin, Statistic, Switch, Table, Tag, Tooltip, Typography, message, theme,
 } from "antd";
@@ -155,7 +155,7 @@ export interface EventReviewItem {
   pred_confidence: number;
   seq: number;
   model: string;
-  verdict: "scratch" | "not_scratch" | "unsure";
+  verdict: ReviewVerdict;
   tags: string[];
   note: string;
   reviewer?: string;
@@ -179,6 +179,9 @@ interface DateReviewsPayload {
   dogs_done: Record<string, DogDoneRecord>;
 }
 
+type ReviewVerdict = "scratch" | "not_scratch" | "rest" | "sleep" | "active" | "not_active" | "unworn" | "worn" | "unsure";
+type ReviewFilterKey = "all" | "pending" | "reviewed" | ReviewVerdict;
+
 interface DogReviewSummaryStat {
   site: string;
   dog_name: string;
@@ -189,6 +192,7 @@ interface DogReviewSummaryStat {
   unsure_scratches?: number;
   explicit_done: boolean;
   done: boolean;
+  by_cls?: Record<string, [number, number]>;
 }
 
 interface ReviewsSummaryPayload {
@@ -234,22 +238,184 @@ const UNSURE_QUICK_TAGS = [
   "动作模糊难判断",
 ];
 
+const REST_QUICK_TAGS = [
+  "趴卧清醒",
+  "端坐/站立不动",
+  "抬头张望",
+  "舔毛/理毛",
+  "刚躺下未睡",
+  "其实在活动",
+  "其实是抓挠(漏检)",
+  "未佩戴静置",
+];
+
+const SLEEP_QUICK_TAGS = [
+  "侧卧熟睡",
+  "趴睡闭眼",
+  "蜷缩熟睡",
+  "呼吸平稳",
+  "浅睡偶有微动",
+  "睡中翻身/抽动",
+  "入睡/醒来边界偏宽",
+];
+
+const ACTIVE_QUICK_TAGS = [
+  "走动/小跑",
+  "进食/喝水",
+  "玩闹/互动",
+  "嗅闻/探索",
+  "扒笼/转圈",
+  "甩头/抖身",
+];
+
+const NOT_ACTIVE_QUICK_TAGS = [
+  "其实是抓挠(漏检)",
+  "其实是静止",
+  "其实是睡眠",
+  "未佩戴搬动/晃动",
+];
+
+const UNWORN_QUICK_TAGS = [
+  "摘下静置桌面",
+  "充电中",
+  "人工手持/更换",
+];
+
+const WORN_QUICK_TAGS = [
+  "佩戴熟睡(极静误判)",
+  "佩戴静止",
+  "项圈佩戴过松",
+];
+
+const BUILTIN_TAGS_BY_VERDICT: Record<ReviewVerdict, string[]> = {
+  scratch: SCRATCH_QUICK_TAGS,
+  not_scratch: NOT_SCRATCH_QUICK_TAGS,
+  rest: REST_QUICK_TAGS,
+  sleep: SLEEP_QUICK_TAGS,
+  active: ACTIVE_QUICK_TAGS,
+  not_active: NOT_ACTIVE_QUICK_TAGS,
+  unworn: UNWORN_QUICK_TAGS,
+  worn: WORN_QUICK_TAGS,
+  unsure: UNSURE_QUICK_TAGS,
+};
+
+const VERDICT_META: Record<ReviewVerdict, {
+  label: string;
+  full: string;
+  tip: string;
+  tagColor: string;
+  capHex: string;
+  borderHex: string;
+  activeBg: string;
+  activeBorder: string;
+  idleBorder: string;
+  idleText: string;
+  kind: "pos" | "neg" | "unsure" | "sleep" | "rest";
+}> = {
+  scratch: {
+    label: "抓挠", full: "✓ 已确认：抓挠", tip: "✅ 已确认:抓挠",
+    tagColor: "success", capHex: "#52c41a", borderHex: "#52c41a",
+    activeBg: "#389e0d", activeBorder: "#52c41a", idleBorder: "rgba(82,196,26,0.55)", idleText: "#73d13d", kind: "pos",
+  },
+  not_scratch: {
+    label: "非抓挠", full: "✗ 已确认：非抓挠", tip: "❌ 已确认:非抓挠",
+    tagColor: "error", capHex: "#faad14", borderHex: "#ff7875",
+    activeBg: "#cf1322", activeBorder: "#ff4d4f", idleBorder: "rgba(255,77,79,0.55)", idleText: "#ff7875", kind: "neg",
+  },
+  rest: {
+    label: "静止", full: "🛋️ 已确认：静止", tip: "🛋️ 已确认:静止",
+    tagColor: "geekblue", capHex: "#69b1ff", borderHex: "#4096ff",
+    activeBg: "#1d39c4", activeBorder: "#597ef7", idleBorder: "rgba(89,126,247,0.55)", idleText: "#85a5ff", kind: "rest",
+  },
+  sleep: {
+    label: "睡眠", full: "😴 已确认：睡眠", tip: "😴 已确认:睡眠",
+    tagColor: "purple", capHex: "#b37feb", borderHex: "#9254de",
+    activeBg: "#722ed1", activeBorder: "#b37feb", idleBorder: "rgba(146,84,222,0.6)", idleText: "#d3adf7", kind: "sleep",
+  },
+  active: {
+    label: "活动", full: "✓ 已确认：活动", tip: "✅ 已确认:活动",
+    tagColor: "success", capHex: "#52c41a", borderHex: "#52c41a",
+    activeBg: "#389e0d", activeBorder: "#52c41a", idleBorder: "rgba(82,196,26,0.55)", idleText: "#73d13d", kind: "pos",
+  },
+  not_active: {
+    label: "非活动", full: "✗ 已确认：非活动", tip: "❌ 已确认:非活动",
+    tagColor: "error", capHex: "#faad14", borderHex: "#ff7875",
+    activeBg: "#cf1322", activeBorder: "#ff4d4f", idleBorder: "rgba(255,77,79,0.55)", idleText: "#ff7875", kind: "neg",
+  },
+  unworn: {
+    label: "未佩戴", full: "✓ 已确认：未佩戴", tip: "✅ 已确认:未佩戴",
+    tagColor: "success", capHex: "#52c41a", borderHex: "#52c41a",
+    activeBg: "#389e0d", activeBorder: "#52c41a", idleBorder: "rgba(82,196,26,0.55)", idleText: "#73d13d", kind: "pos",
+  },
+  worn: {
+    label: "已佩戴", full: "✗ 已确认：已佩戴", tip: "❌ 已确认:已佩戴",
+    tagColor: "error", capHex: "#faad14", borderHex: "#ff7875",
+    activeBg: "#cf1322", activeBorder: "#ff4d4f", idleBorder: "rgba(255,77,79,0.55)", idleText: "#ff7875", kind: "neg",
+  },
+  unsure: {
+    label: "不确定", full: "? 已标记：不确定", tip: "❓ 已标记:不确定",
+    tagColor: "processing", capHex: "#1677ff", borderHex: "#1677ff",
+    activeBg: "#0958d9", activeBorder: "#4096ff", idleBorder: "rgba(22,119,255,0.55)", idleText: "#69b1ff", kind: "unsure",
+  },
+};
+
+function verdictOptionsForEvent(ev: DeliveryEvent | null | undefined): [ReviewVerdict, ReviewVerdict, ReviewVerdict] {
+  const cid = ev?.class_id ?? 3;
+  if (cid === 1) return ["rest", "sleep", "unsure"];
+  if (cid === 2) return ["active", "not_active", "unsure"];
+  if (cid === 0) return ["unworn", "worn", "unsure"];
+  return ["scratch", "not_scratch", "unsure"];
+}
+
+function defaultDraftVerdictForEvent(ev: DeliveryEvent | null | undefined): ReviewVerdict {
+  const cid = ev?.class_id ?? 3;
+  if (cid === 1) return ev?.sleep ? "sleep" : "rest";
+  if (cid === 2) return "active";
+  if (cid === 0) return "unworn";
+  return "not_scratch";
+}
+
+const _REVIEW_MATCH_CACHE = new WeakMap<
+  EventReviewItem[],
+  { byCls: Record<number, EventReviewItem[]>; memo: WeakMap<DeliveryEvent, EventReviewItem | null> }
+>();
+
 function matchEventReview(ev: DeliveryEvent, dogItems: EventReviewItem[]): EventReviewItem | null {
   if (!dogItems || dogItems.length === 0 || ev.class_id === NODATA_CLS) return null;
+  let entry = _REVIEW_MATCH_CACHE.get(dogItems);
+  if (!entry) {
+    const byCls: Record<number, EventReviewItem[]> = { 0: [], 1: [], 2: [], 3: [] };
+    for (const it of dogItems) {
+      const c = it.pred_class_id ?? 3;
+      (byCls[c] ?? (byCls[c] = [])).push(it);
+    }
+    entry = { byCls, memo: new WeakMap() };
+    _REVIEW_MATCH_CACHE.set(dogItems, entry);
+  }
+  if (entry.memo.has(ev)) {
+    return entry.memo.get(ev) ?? null;
+  }
+  const evCls = ev.class_id;
+  const cand = entry.byCls[evCls];
+  if (!cand || cand.length === 0) {
+    entry.memo.set(ev, null);
+    return null;
+  }
+
   const evS = ev.start_ts;
   const evD = Math.max(1, ev.duration_s || 1);
   const evE = evS + evD;
-  const evCls = ev.class_id;
 
-  for (const it of dogItems) {
-    const itCls = it.pred_class_id ?? 3;
-    if (itCls === evCls && Math.abs(it.start_ts - evS) <= 0.6) return it;
+  for (const it of cand) {
+    if (Math.abs(it.start_ts - evS) <= 0.6) {
+      entry.memo.set(ev, it);
+      return it;
+    }
   }
   if (evCls === 3) {
     let best: EventReviewItem | null = null;
     let bestScore = -1e9;
-    for (const it of dogItems) {
-      if ((it.pred_class_id ?? 3) !== 3) continue;
+    for (const it of cand) {
       const rs = it.start_ts;
       const rd = Math.max(1, it.duration_s || 1);
       const ov = Math.min(evE, rs + rd) - Math.max(evS, rs);
@@ -261,14 +427,18 @@ function matchEventReview(ev: DeliveryEvent, dogItems: EventReviewItem[]): Event
         }
       }
     }
+    entry.memo.set(ev, best);
     return best;
   }
-  for (const it of dogItems) {
-    if ((it.pred_class_id ?? 3) !== evCls) continue;
+  for (const it of cand) {
     const rs = it.start_ts;
     const rd = Math.max(1, it.duration_s || 1);
-    if (Math.abs(rs - evS) <= 1.0 && Math.abs(rd - evD) <= Math.max(2.0, 0.25 * evD)) return it;
+    if (Math.abs(rs - evS) <= 1.0 && Math.abs(rd - evD) <= Math.max(2.0, 0.25 * evD)) {
+      entry.memo.set(ev, it);
+      return it;
+    }
   }
+  entry.memo.set(ev, null);
   return null;
 }
 
@@ -372,7 +542,7 @@ const gapEvents = (events: DeliveryEvent[], lo: number, hi: number, imu: string)
 
 const hms = (ts: number) => new Date(ts * 1000 + 8 * 3600e3).toISOString().slice(11, 19);
 
-function Timeline24h({
+const Timeline24h = memo(function Timeline24h({
   dateStr, events, onPick, label, activeKey, filterSpec, reviewOf,
 }: {
   dateStr: string;
@@ -384,114 +554,324 @@ function Timeline24h({
   reviewOf?: (ev: DeliveryEvent) => EventReviewItem | null;
 }) {
   const { token } = theme.useToken();
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [cssW, setCssW] = useState<number>(0);
+  const [hoverIdx, setHoverIdx] = useState<number>(-1);
+  const [hoverX, setHoverX] = useState<number>(0);
+
   const dayStart = useMemo(() => new Date(`${dateStr}T00:00:00+08:00`).getTime() / 1000, [dateStr]);
   const gaps = useMemo(() => gapEvents(events, dayStart, dayStart + 86400, ""), [events, dayStart]);
-  const hasFilter = !!filterSpec && (filterSpec.cls !== -1 || filterSpec.minDur > 0 || filterSpec.hFrom !== 0 || filterSpec.hTo !== 24);
-  const matchFilter = (ev: DeliveryEvent) => {
-    if (!filterSpec) return true;
-    const { cls, minDur, hFrom, hTo } = filterSpec;
-    if (ev.duration_s < minDur) return false;
-    if (hFrom !== 0 || hTo !== 24) {
-      if (!(ev.start_ts < dayStart + hTo * 3600 && ev.start_ts + ev.duration_s > dayStart + hFrom * 3600)) return false;
+
+  const fCls = filterSpec?.cls ?? -1;
+  const fMinDur = filterSpec?.minDur ?? 0;
+  const fHFrom = filterSpec?.hFrom ?? 0;
+  const fHTo = filterSpec?.hTo ?? 24;
+  const hasFilter = !!filterSpec && (fCls !== -1 || fMinDur > 0 || fHFrom !== 0 || fHTo !== 24);
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const update = () => {
+      const w = Math.round(el.getBoundingClientRect().width);
+      if (w > 0) setCssW((prev) => (prev === w ? prev : w));
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const bars = useMemo(() => {
+    const matchEv = (ev: DeliveryEvent) => {
+      if (!filterSpec) return true;
+      if (ev.duration_s < fMinDur) return false;
+      if (fHFrom !== 0 || fHTo !== 24) {
+        if (!(ev.start_ts < dayStart + fHTo * 3600 && ev.start_ts + ev.duration_s > dayStart + fHFrom * 3600)) return false;
+      }
+      if (fCls === -1) return true;
+      if (fCls === NODATA_FILTER) return ev.class_id === NODATA_CLS;
+      if (fCls === SLEEP_FILTER) return !!ev.sleep;
+      return ev.class_id === fCls;
+    };
+
+    type BarItem = {
+      ev: DeliveryEvent;
+      isGap: boolean;
+      leftFrac: number;
+      durFrac: number;
+      isHit: boolean;
+      isDim: boolean;
+      color: string;
+      rev: EventReviewItem | null;
+      prio: number;
+    };
+
+    const list: BarItem[] = [];
+    for (const g of gaps) {
+      const isHit = hasFilter && matchEv(g);
+      const isDim = hasFilter && !isHit;
+      const lf = Math.max(0, Math.min(1, (g.start_ts - dayStart) / 86400));
+      const df = Math.max(0, Math.min(1 - lf, g.duration_s / 86400));
+      list.push({
+        ev: g,
+        isGap: true,
+        leftFrac: lf,
+        durFrac: df,
+        isHit,
+        isDim,
+        color: isHit ? "#666666" : NODATA_COLOR,
+        rev: null,
+        prio: isHit ? 3 : 0,
+      });
     }
-    if (cls === -1) return true;
-    if (cls === NODATA_FILTER) return ev.class_id === NODATA_CLS;
-    if (cls === SLEEP_FILTER) return !!ev.sleep;
-    return ev.class_id === cls;
+    for (const ev of events) {
+      const isHit = hasFilter && matchEv(ev);
+      const isDim = hasFilter && !isHit;
+      const lf = Math.max(0, Math.min(1, (ev.start_ts - dayStart) / 86400));
+      const df = Math.max(0, Math.min(1 - lf, ev.duration_s / 86400));
+      const color = fCls === SLEEP_FILTER && isHit
+        ? SLEEP_COLOR
+        : (CLS_COLORS[ev.class_id] ?? "#dd8452");
+      const rev = reviewOf ? reviewOf(ev) : null;
+      list.push({
+        ev,
+        isGap: false,
+        leftFrac: lf,
+        durFrac: df,
+        isHit,
+        isDim,
+        color,
+        rev,
+        prio: isHit ? 4 : (ev.class_id === 3 ? 2 : 1),
+      });
+    }
+    return list;
+  }, [events, gaps, dayStart, hasFilter, fCls, fMinDur, fHFrom, fHTo, filterSpec, reviewOf]);
+
+  useEffect(() => {
+    const cvs = canvasRef.current;
+    if (!cvs || cssW <= 0) return;
+    const H = 36; // y=9..35 为 26px 轨道，y=0..9 留给凸起高亮片段与选中框
+    const TRACK_Y = 9;
+    const TRACK_H = 26;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const pw = Math.round(cssW * dpr);
+    const ph = Math.round(H * dpr);
+    if (cvs.width !== pw || cvs.height !== ph) {
+      cvs.width = pw;
+      cvs.height = ph;
+    }
+    const ctx = cvs.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, H);
+
+    // 轨道圆角背景
+    ctx.fillStyle = token.colorFillQuaternary;
+    ctx.beginPath();
+    ctx.roundRect(0, TRACK_Y, cssW, TRACK_H, 4);
+    ctx.fill();
+
+    let hitCount = 0;
+    for (let i = 0; i < bars.length; i++) {
+      if (bars[i].isHit) hitCount++;
+    }
+    const sparseHits = hitCount > 0 && hitCount <= 90;
+
+    // Pass 1: 普通与置灰片段
+    for (let i = 0; i < bars.length; i++) {
+      const b = bars[i];
+      const isAct = activeKey === `${b.ev.seq}:${b.ev.start_ts}`;
+      if (b.isHit || isAct) continue;
+      const x = b.leftFrac * cssW;
+      const w = Math.min(cssW - x, Math.max(cssW * 0.0018, b.durFrac * cssW));
+      const y = b.isDim ? TRACK_Y + 4 : (b.isGap ? TRACK_Y : TRACK_Y + 2);
+      const h = b.isDim ? TRACK_H - 4 : (b.isGap ? TRACK_H : TRACK_H - 4);
+      ctx.globalAlpha = b.isDim ? 0.14 : (b.ev.interpolated ? 0.45 : 0.9);
+      ctx.fillStyle = b.color;
+      ctx.fillRect(x, y, w, h);
+      if (b.isGap && !b.isDim && w >= 4) {
+        ctx.fillStyle = "rgba(255,255,255,0.07)";
+        for (let sx = x + 2; sx < x + w - 1; sx += 6) {
+          ctx.fillRect(sx, y, 1.5, h);
+        }
+      }
+      if (!b.isGap && b.ev.class_id === 3 && !b.isDim) {
+        ctx.globalAlpha = 0.95;
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(x + w - 1, y, 1, h);
+      }
+      if (b.rev) {
+        const vm = VERDICT_META[b.rev.verdict];
+        ctx.globalAlpha = b.isDim ? 0.35 : 1;
+        ctx.fillStyle = vm?.capHex ?? "#52c41a";
+        ctx.fillRect(x, y, Math.max(2, w), 3);
+      }
+    }
+
+    // Pass 2: 命中高亮片段（单次 Canvas 批量绘制，无千级 DOM 阴影合成卡顿）
+    ctx.globalAlpha = 1;
+    for (let i = 0; i < bars.length; i++) {
+      const b = bars[i];
+      if (!b.isHit) continue;
+      const isAct = activeKey === `${b.ev.seq}:${b.ev.start_ts}`;
+      if (isAct) continue;
+      const x = b.leftFrac * cssW;
+      const w = Math.min(cssW - x, Math.max(3, cssW * 0.0032, b.durFrac * cssW));
+      const y = TRACK_Y - 6;
+      const h = TRACK_H + 6;
+      ctx.fillStyle = b.color;
+      ctx.fillRect(x, y, w, h);
+      if (b.isGap) {
+        ctx.fillStyle = "rgba(255,255,255,0.26)";
+        for (let sx = x + 2; sx < x + w - 1; sx += 6) {
+          ctx.fillRect(sx, y + 2, 1.5, h - 2);
+        }
+      }
+      if (b.rev) {
+        const vm = VERDICT_META[b.rev.verdict];
+        ctx.fillStyle = vm?.capHex ?? "#52c41a";
+        ctx.fillRect(x, y, w, 3);
+      } else {
+        ctx.fillStyle = "rgba(255,255,255,0.88)";
+        ctx.fillRect(x, y, w, 2);
+      }
+      if (sparseHits) {
+        ctx.strokeStyle = "rgba(255,255,255,0.35)";
+        ctx.lineWidth = 0.75;
+        ctx.strokeRect(x + 0.4, y + 0.4, Math.max(1, w - 0.8), h - 0.8);
+      }
+    }
+
+    // Pass 3: 悬停与当前选中片段描边
+    const drawFocus = (idx: number, isSelected: boolean) => {
+      if (idx < 0 || idx >= bars.length) return;
+      const b = bars[idx];
+      const x = b.leftFrac * cssW;
+      const minW = b.isHit || isSelected ? 3.5 : 2.5;
+      const w = Math.min(cssW - x, Math.max(minW, cssW * (b.isHit ? 0.0032 : 0.002), b.durFrac * cssW));
+      const y = isSelected ? 0 : (b.isHit ? TRACK_Y - 7 : TRACK_Y - 2);
+      const h = H - 1 - y;
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = b.color;
+      ctx.fillRect(x, y, w, h);
+      if (b.rev) {
+        const vm = VERDICT_META[b.rev.verdict];
+        ctx.fillStyle = vm?.capHex ?? "#52c41a";
+        ctx.fillRect(x, y, w, 3);
+      }
+      ctx.strokeStyle = isSelected ? "#faad14" : "rgba(255,255,255,0.92)";
+      ctx.lineWidth = isSelected ? 2 : 1.5;
+      ctx.strokeRect(x + 0.5, y + 0.5, Math.max(1.5, w - 1), Math.max(2, h - 1));
+    };
+
+    if (hoverIdx >= 0 && hoverIdx < bars.length) {
+      const hb = bars[hoverIdx];
+      if (activeKey !== `${hb.ev.seq}:${hb.ev.start_ts}`) {
+        drawFocus(hoverIdx, false);
+      }
+    }
+    if (activeKey) {
+      const actIdx = bars.findIndex((b) => `${b.ev.seq}:${b.ev.start_ts}` === activeKey);
+      if (actIdx >= 0) drawFocus(actIdx, true);
+    }
+  }, [bars, cssW, activeKey, hoverIdx, token.colorFillQuaternary]);
+
+  const pickAtX = (mx: number): number => {
+    if (cssW <= 0 || bars.length === 0) return -1;
+    const pad = 4;
+    let bestIdx = -1;
+    let bestPrio = -1;
+    let bestDist = 1e9;
+    for (let i = 0; i < bars.length; i++) {
+      const b = bars[i];
+      const x0 = b.leftFrac * cssW;
+      const w = Math.min(cssW - x0, Math.max(b.isHit ? 3 : 2, cssW * (b.isHit ? 0.0032 : 0.0018), b.durFrac * cssW));
+      const x1 = x0 + w;
+      if (mx >= x0 - pad && mx <= x1 + pad) {
+        const inside = mx >= x0 && mx <= x1;
+        const effPrio = b.prio + (inside ? 0.4 : 0);
+        const dist = Math.abs(mx - (x0 + x1) * 0.5);
+        if (effPrio > bestPrio || (effPrio === bestPrio && dist < bestDist)) {
+          bestPrio = effPrio;
+          bestDist = dist;
+          bestIdx = i;
+        }
+      }
+    }
+    return bestIdx;
   };
+
+  const hoveredBar = hoverIdx >= 0 && hoverIdx < bars.length ? bars[hoverIdx] : null;
+  const tooltipText = useMemo(() => {
+    if (!hoveredBar) return "";
+    const ev = hoveredBar.ev;
+    if (hoveredBar.isGap) {
+      return `无数据 · ${hms(ev.start_ts)}–${hms(ev.start_ts + ev.duration_s)}（${fmtDur(ev.duration_s)}）：这段时间未采到项圈数据（点击定位列表）`;
+    }
+    const rev = hoveredBar.rev;
+    const vm = rev ? VERDICT_META[rev.verdict] : null;
+    const revTip = rev
+      ? ` · ${vm?.tip ?? rev.verdict}${rev.tags?.length ? `[${rev.tags.join("/")}]` : ""}${rev.note ? `(${rev.note})` : ""}`
+      : (ev.class_id === 3 || hoveredBar.isHit ? " · ⏳ 待确认" : "");
+    return `#${ev.seq} ${ev.class_name}${ev.sleep ? " · 睡眠" : ""} ${ev.confidence}% · ${ev.start_time.slice(11, 19)} (${ev.duration_s}s)${ev.interpolated ? " [断档桥接]" : ""}${revTip} · 点击定位列表`;
+  }, [hoveredBar]);
+
   return (
     <div style={label ? { display: "flex", alignItems: "flex-start", gap: 8 } : undefined}>
       {label && <div style={{ width: 150, flex: "none", paddingTop: 4, fontSize: 12 }}>{label}</div>}
       <div style={label ? { flex: 1, minWidth: 0 } : undefined}>
-      <div style={{ position: "relative", height: 26, marginTop: 8, background: token.colorFillQuaternary, borderRadius: 4, overflow: "visible" }}>
-        {/* 没有任何片段的时间段（项圈没采到数据）：深色底 + 鼠标提示 */}
-        {gaps.map((g) => {
-          const isAct = activeKey === `${g.seq}:${g.start_ts}`;
-          const isHit = hasFilter && matchFilter(g);
-          const isDim = hasFilter && !isHit;
-          return (
-            <Tooltip key={`gap${g.start_ts}`} title={`无数据 · ${hms(g.start_ts)}–${hms(g.start_ts + g.duration_s)}（${fmtDur(g.duration_s)}）：这段时间没有采到项圈数据（点击定位到下方列表）`}>
-              <div
-                onClick={() => onPick?.(g)}
-                style={{
-                  position: "absolute",
-                  top: isAct ? -9 : (isHit ? -7 : (isDim ? 4 : 0)),
-                  bottom: isAct ? -1 : 0,
-                  left: `${((g.start_ts - dayStart) / 86400) * 100}%`,
-                  width: `${Math.max(isHit ? 0.35 : 0.18, (g.duration_s / 86400) * 100)}%`,
-                  minWidth: (isHit || isAct) ? 3 : undefined,
-                  borderRadius: (isHit || isAct) ? "3px 3px 0 0" : undefined,
-                  cursor: onPick ? "pointer" : undefined,
-                  background: isHit ? "#666" : NODATA_COLOR,
-                  backgroundImage: isHit
-                    ? "repeating-linear-gradient(135deg, rgba(255,255,255,.32) 0 4px, transparent 4px 8px)"
-                    : "repeating-linear-gradient(135deg, rgba(255,255,255,.06) 0 4px, transparent 4px 8px)",
-                  opacity: isAct ? 1 : (isDim ? 0.18 : 1),
-                  borderTop: isHit && !isAct ? "2px solid #f0f0f0" : undefined,
-                  outline: isAct ? "2px solid #faad14" : (isHit ? "1px solid #d9d9d9" : undefined),
-                  boxShadow: isAct ? "0 0 8px rgba(250, 173, 20, 0.9)" : undefined,
-                  zIndex: isAct ? 6 : (isHit ? 3 : undefined),
-                  transition: "top 0.16s ease, opacity 0.16s ease",
-                }}
-              />
-            </Tooltip>
-          );
-        })}
-        {events.map((ev) => {
-          const isAct = activeKey === `${ev.seq}:${ev.start_ts}`;
-          const isHit = hasFilter && matchFilter(ev);
-          const isDim = hasFilter && !isHit;
-          const left = Math.max(0, ((ev.start_ts - dayStart) / 86400) * 100);
-          const minW = isHit ? 0.32 : 0.18;
-          const width = Math.min(100 - left, Math.max(minW, (ev.duration_s / 86400) * 100));
-          const bgColor = (filterSpec?.cls === SLEEP_FILTER && isHit)
-            ? SLEEP_COLOR
-            : (CLS_COLORS[ev.class_id] ?? "#dd8452");
-          const rev = reviewOf ? reviewOf(ev) : null;
-          const revTip = rev
-            ? ` · ${rev.verdict === "scratch" ? "✅ 已确认:抓挠" : rev.verdict === "unsure" ? "❓ 已标记:不确定" : "❌ 已确认:非抓挠"}${rev.tags?.length ? `[${rev.tags.join("/")}]` : ""}${rev.note ? `(${rev.note})` : ""}`
-            : (ev.class_id === 3 ? " · ⏳ 待确认" : "");
-          return (
-            <Tooltip
-              key={ev.seq}
-              title={`#${ev.seq} ${ev.class_name}${ev.sleep ? " · 睡眠" : ""} ${ev.confidence}% · ${ev.start_time.slice(11, 19)} (${ev.duration_s}s)${ev.interpolated ? " [断档桥接]" : ""}${revTip} · 点击定位到下方列表`}
+        <div
+          ref={wrapRef}
+          style={{ position: "relative", height: 36, marginTop: 0, cursor: onPick && hoverIdx >= 0 ? "pointer" : "default" }}
+          onMouseMove={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            const mx = e.clientX - rect.left;
+            const idx = pickAtX(mx);
+            setHoverIdx((prev) => (prev === idx ? prev : idx));
+            if (idx >= 0) setHoverX(mx);
+          }}
+          onMouseLeave={() => setHoverIdx(-1)}
+          onClick={(e) => {
+            if (!onPick) return;
+            const rect = e.currentTarget.getBoundingClientRect();
+            const idx = pickAtX(e.clientX - rect.left);
+            if (idx >= 0 && bars[idx]) onPick(bars[idx].ev);
+          }}
+        >
+          <canvas ref={canvasRef} style={{ width: "100%", height: 36, display: "block" }} />
+          {hoveredBar && tooltipText && (
+            <div
+              style={{
+                position: "absolute",
+                bottom: 39,
+                left: Math.max(8, Math.min(Math.max(8, cssW - 16), hoverX)),
+                transform: hoverX > cssW * 0.72 ? "translateX(-92%)" : hoverX < cssW * 0.22 ? "translateX(-8%)" : "translateX(-50%)",
+                background: "rgba(0, 0, 0, 0.88)",
+                color: "#fff",
+                fontSize: 12,
+                lineHeight: 1.45,
+                padding: "5px 10px",
+                borderRadius: 6,
+                whiteSpace: "nowrap",
+                pointerEvents: "none",
+                zIndex: 1050,
+                boxShadow: "0 4px 12px rgba(0,0,0,0.35)",
+                border: "1px solid rgba(255,255,255,0.14)",
+              }}
             >
-              <div
-                onClick={() => onPick?.(ev)}
-                style={{
-                  position: "absolute",
-                  left: `${left}%`,
-                  width: `${width}%`,
-                  minWidth: (isHit || isAct) ? 3 : undefined,
-                  top: isAct ? -9 : (isHit ? -7 : (isDim ? 4 : 2)),
-                  bottom: isAct ? -1 : (isHit ? 0 : 2),
-                  borderRadius: (isHit || isAct) ? "3px 3px 0 0" : undefined,
-                  cursor: onPick ? "pointer" : undefined,
-                  background: bgColor,
-                  opacity: isAct ? 1 : (isDim ? 0.13 : (isHit ? 1 : (ev.interpolated ? 0.45 : 0.9))),
-                  borderTop: rev
-                    ? `3px solid ${rev.verdict === "scratch" ? "#52c41a" : rev.verdict === "unsure" ? "#1677ff" : "#faad14"}`
-                    : (isHit && !isAct ? "2px solid rgba(255,255,255,0.88)" : undefined),
-                  borderRight: ev.class_id === 3 && !isDim && !isHit ? "1px solid #fff" : undefined,
-                  outline: isAct ? "2px solid #faad14" : undefined,
-                  boxShadow: isAct
-                    ? "0 0 8px rgba(250, 173, 20, 0.9)"
-                    : (isHit ? "0 -2px 6px rgba(255, 255, 255, 0.25)" : undefined),
-                  zIndex: isAct ? 6 : (isHit ? 3 : undefined),
-                  transition: "top 0.16s ease, opacity 0.16s ease",
-                }}
-              />
-            </Tooltip>
-          );
-        })}
-      </div>
-      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: token.colorTextTertiary, marginTop: 2 }}>
-        <span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span>
-      </div>
+              {tooltipText}
+            </div>
+          )}
+        </div>
+        <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: token.colorTextTertiary, marginTop: 1 }}>
+          <span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span>
+        </div>
       </div>
     </div>
   );
-}
+});
 
 
 interface TriStageContext {
@@ -944,9 +1324,10 @@ export default function AppDelivery() {
   const [autoDailySaving, setAutoDailySaving] = useState<boolean>(false);
   const prevAutoDailyRunningRef = useRef<boolean>(false);
   const loadDaysReqRef = useRef<number>(0);
-  const [revFilter, setRevFilter] = useState<"all" | "pending" | "scratch" | "not_scratch" | "unsure">(() => {
-    const r = searchParams.get("rev");
-    return r === "pending" || r === "scratch" || r === "not_scratch" || r === "unsure" ? r : "all";
+  const [revFilter, setRevFilter] = useState<ReviewFilterKey>(() => {
+    const r = searchParams.get("rev") as ReviewFilterKey | null;
+    const allowed: ReviewFilterKey[] = ["all", "pending", "reviewed", "scratch", "not_scratch", "rest", "sleep", "active", "not_active", "unworn", "worn", "unsure"];
+    return r && allowed.includes(r) ? r : "all";
   });
   const [toolsDrawerOpen, setToolsDrawerOpen] = useState<boolean>(() => searchParams.get("drawer") === "tools");
   const [pendingByModel, setPendingByModel] = useState<Record<string, { model: string; label: string; pending: number; total: number }[]>>({});
@@ -1897,35 +2278,38 @@ export default function AppDelivery() {
   // 人工复核确认状态（当日详情 + 日历总览进度 + 弹窗右侧编辑草稿）
   const [dateReviews, setDateReviews] = useState<DateReviewsPayload>({ date: "", updated_at: "", items: {}, dogs_done: {} });
   const [reviewsSummary, setReviewsSummary] = useState<ReviewsSummaryPayload>({ by_date: {} });
-  const [revVerdict, setRevVerdict] = useState<"" | "scratch" | "not_scratch" | "unsure">("");
+  const [revVerdict, setRevVerdict] = useState<"" | ReviewVerdict>("");
   const [revTags, setRevTags] = useState<string[]>([]);
   const [revNote, setRevNote] = useState<string>("");
   const [revSaving, setRevSaving] = useState<boolean>(false);
-  const [customTags, setCustomTags] = useState<{ scratch: string[]; not_scratch: string[]; unsure: string[] }>({
-    scratch: [], not_scratch: [], unsure: [],
-  });
+  const [customTags, setCustomTags] = useState<Partial<Record<ReviewVerdict, string[]>>>({});
   const [addingTag, setAddingTag] = useState<boolean>(false);
   const [newTagInput, setNewTagInput] = useState<string>("");
 
-  const getTagPoolFor = (v: "" | "scratch" | "not_scratch" | "unsure") => {
-    const key: "scratch" | "not_scratch" | "unsure" = v || "not_scratch";
-    const builtIn = key === "scratch" ? SCRATCH_QUICK_TAGS : key === "unsure" ? UNSURE_QUICK_TAGS : NOT_SCRATCH_QUICK_TAGS;
+  const getTagPoolFor = (v: "" | ReviewVerdict, evObj?: DeliveryEvent | null) => {
+    const key: ReviewVerdict = v || defaultDraftVerdictForEvent(evObj ?? vidModal.ev);
+    const builtIn = BUILTIN_TAGS_BY_VERDICT[key] ?? NOT_SCRATCH_QUICK_TAGS;
     const extra = customTags[key] ?? [];
     return Array.from(new Set([...builtIn, ...extra]));
   };
 
+  const normalizeCustomTags = (raw: Record<string, unknown> | null | undefined): Partial<Record<ReviewVerdict, string[]>> => {
+    const out: Partial<Record<ReviewVerdict, string[]>> = {};
+    if (!raw || typeof raw !== "object") return out;
+    for (const k of Object.keys(BUILTIN_TAGS_BY_VERDICT) as ReviewVerdict[]) {
+      if (Array.isArray(raw[k])) out[k] = raw[k] as string[];
+    }
+    return out;
+  };
+
   const loadCustomTags = async () => {
     try {
-      const res = await request.get<never, { scratch: string[]; not_scratch: string[]; unsure: string[] }>(
+      const res = await request.get<never, Record<string, unknown>>(
         "/app-delivery/reviews/custom-tags",
         { silent: true } as never,
       );
       if (res && typeof res === "object") {
-        setCustomTags({
-          scratch: Array.isArray(res.scratch) ? res.scratch : [],
-          not_scratch: Array.isArray(res.not_scratch) ? res.not_scratch : [],
-          unsure: Array.isArray(res.unsure) ? res.unsure : [],
-        });
+        setCustomTags(normalizeCustomTags(res));
       }
     } catch {
       // ignore
@@ -1938,19 +2322,13 @@ export default function AppDelivery() {
       setAddingTag(false);
       return;
     }
-    const targetVerdict: "scratch" | "not_scratch" | "unsure" = revVerdict || "not_scratch";
+    const targetVerdict: ReviewVerdict = revVerdict || defaultDraftVerdictForEvent(vidModal.ev);
     try {
-      const updated = await request.post<never, { scratch: string[]; not_scratch: string[]; unsure: string[] }>(
+      const updated = await request.post<never, Record<string, unknown>>(
         "/app-delivery/reviews/custom-tags",
         { verdict: targetVerdict, tag: clean, action: "add" },
       );
-      if (updated) {
-        setCustomTags({
-          scratch: Array.isArray(updated.scratch) ? updated.scratch : [],
-          not_scratch: Array.isArray(updated.not_scratch) ? updated.not_scratch : [],
-          unsure: Array.isArray(updated.unsure) ? updated.unsure : [],
-        });
-      }
+      if (updated) setCustomTags(normalizeCustomTags(updated));
       setNewTagInput("");
       setAddingTag(false);
       const nextTags = revTags.includes(clean) ? revTags : [...revTags, clean];
@@ -1968,19 +2346,13 @@ export default function AppDelivery() {
     }
   };
 
-  const handleRemoveCustomTag = async (verdictKey: "scratch" | "not_scratch" | "unsure", tg: string) => {
+  const handleRemoveCustomTag = async (verdictKey: ReviewVerdict, tg: string) => {
     try {
-      const updated = await request.post<never, { scratch: string[]; not_scratch: string[]; unsure: string[] }>(
+      const updated = await request.post<never, Record<string, unknown>>(
         "/app-delivery/reviews/custom-tags",
         { verdict: verdictKey, tag: tg, action: "remove" },
       );
-      if (updated) {
-        setCustomTags({
-          scratch: Array.isArray(updated.scratch) ? updated.scratch : [],
-          not_scratch: Array.isArray(updated.not_scratch) ? updated.not_scratch : [],
-          unsure: Array.isArray(updated.unsure) ? updated.unsure : [],
-        });
-      }
+      if (updated) setCustomTags(normalizeCustomTags(updated));
     } catch (e) {
       message.error(`删除标签失败：${errMsg(e)}`);
     }
@@ -2076,7 +2448,7 @@ export default function AppDelivery() {
   }, [vidModal.open, vidModal.dog?.dog_name, vidModal.dog?.site, vidModal.ev?.seq, vidModal.ev?.start_ts, dogReviewsMap]);
 
   const saveModalReview = async (
-    nextVerdict: "" | "scratch" | "not_scratch" | "unsure",
+    nextVerdict: "" | ReviewVerdict,
     nextTags: string[],
     nextNote: string,
     advanceNext = false,
@@ -2164,33 +2536,21 @@ export default function AppDelivery() {
     }
   };
 
-  // 视频弹窗快捷键：1 = 确认抓挠，2 = 确认非抓挠，3 = 不确定（焦点不在输入框时生效）
+  // 视频弹窗快捷键：1 / 2 / 3 自动对应当前片段所属行为类别的三个复核选项（如静止/睡眠/不确定 或 抓挠/非抓挠/不确定）
   useEffect(() => {
-    if (!vidModal.open) return;
+    if (!vidModal.open || !vidModal.ev) return;
+    const opts = verdictOptionsForEvent(vidModal.ev);
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
       if (tag === "textarea" || tag === "input") return;
-      if (e.key === "1") {
+      const chosen: ReviewVerdict | null = e.key === "1" ? opts[0] : e.key === "2" ? opts[1] : e.key === "3" ? opts[2] : null;
+      if (chosen) {
         e.preventDefault();
-        setRevVerdict("scratch");
-        const pool = getTagPoolFor("scratch");
+        setRevVerdict(chosen);
+        const pool = getTagPoolFor(chosen, vidModal.ev);
         const keepTags = revTags.filter((t) => pool.includes(t));
         setRevTags(keepTags);
-        void saveModalReview("scratch", keepTags, revNote, false);
-      } else if (e.key === "2") {
-        e.preventDefault();
-        setRevVerdict("not_scratch");
-        const pool = getTagPoolFor("not_scratch");
-        const keepTags = revTags.filter((t) => pool.includes(t));
-        setRevTags(keepTags);
-        void saveModalReview("not_scratch", keepTags, revNote, false);
-      } else if (e.key === "3") {
-        e.preventDefault();
-        setRevVerdict("unsure");
-        const pool = getTagPoolFor("unsure");
-        const keepTags = revTags.filter((t) => pool.includes(t));
-        setRevTags(keepTags);
-        void saveModalReview("unsure", keepTags, revNote, false);
+        void saveModalReview(chosen, keepTags, revNote, false);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -2863,40 +3223,71 @@ export default function AppDelivery() {
                   <div><span style={{ display: "inline-block", width: 10, height: 10, borderRadius: 2, background: "rgba(82,196,26,0.35)", border: "1px solid #52c41a", marginRight: 6 }} />全部已推理</div>
                   <div><span style={{ display: "inline-block", width: 10, height: 10, borderRadius: 2, background: "rgba(250,173,20,0.32)", border: "1px solid #faad14", marginRight: 6 }} />部分已推理</div>
                   <div><span style={{ display: "inline-block", width: 10, height: 10, borderRadius: 2, background: "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.15)", marginRight: 6 }} />待推理</div>
-                  <div>🏅 全确认 = 该日抓挠已全部人工核对</div>
-                  <div>悬停日期格可看各模型待核明细</div>
+                  <div>🏅 全确认 = 当前所选类别片段已全部人工核对</div>
+                  <div>悬停日期格可看复核进度与各模型待核明细</div>
                 </div>
               }
             >
               <Text type="secondary" style={{ fontSize: 12, cursor: "help" }}>图例 ⓘ</Text>
             </Tooltip>
             {(() => {
+              const clsLbl = clsFilter === -1 ? "全部" : clsFilter === 3 ? "抓挠" : clsFilter === 2 ? "活动" : clsFilter === 1 ? "静止" : clsFilter === SLEEP_FILTER ? "睡眠" : clsFilter === 0 ? "未佩戴" : "无数据";
+              const clsKey = clsFilter === -1 ? "all" : clsFilter === SLEEP_FILTER ? "sleep" : clsFilter === NODATA_FILTER ? null : String(clsFilter);
+              if (!clsKey) {
+                return <Tag style={{ marginInlineEnd: 0, fontSize: 11.5 }}>无数据段（无需核对）</Tag>;
+              }
               const targetDates = calMode === "month"
                 ? calData.allDatesDesc.filter((dt) => dt.startsWith((calData.curMonth || "") + "-"))
                 : calData.allDatesDesc;
               let pendingTot = 0;
               let pendingDays = 0;
+              let allTot = 0;
+              let revTot = 0;
               for (const dt of targetDates) {
                 const c = calData.byDate.get(dt);
                 if (!c) continue;
                 const dObj = reviewsSummary.by_date?.[dt]?.dogs ?? {};
                 let dRem = 0;
                 for (const dg of c.dogs) {
-                  const st = dObj[dg.key];
-                  if (st && st.total_scratches > st.reviewed_scratches) {
-                    dRem += (st.total_scratches - st.reviewed_scratches);
+                  let t = 0, r = 0;
+                  const liveDog = data?.date === dt ? data.dogs.find((x) => `${x.site || data.site}::${x.dog_name}` === dg.key) : undefined;
+                  if (liveDog) {
+                    const evs = liveDog.events.filter((ev) => clsFilter === -1 ? true : clsFilter === SLEEP_FILTER ? !!ev.sleep : ev.class_id === clsFilter);
+                    t = evs.length;
+                    const dItems = dogReviewsMap.get(dg.key) ?? [];
+                    for (const ev of evs) if (matchEventReview(ev, dItems)) r++;
+                  } else {
+                    const st = dObj[dg.key];
+                    if (st) {
+                      if (clsFilter === 3) {
+                        t = st.total_scratches;
+                        r = st.reviewed_scratches;
+                      } else if (st.by_cls?.[clsKey]) {
+                        [t, r] = st.by_cls[clsKey];
+                      }
+                    }
                   }
+                  allTot += t;
+                  revTot += r;
+                  if (t > r) dRem += (t - r);
                 }
                 if (dRem > 0) { pendingTot += dRem; pendingDays++; }
               }
+              if (clsFilter !== 3 && allTot === 0) {
+                return (
+                  <Tag style={{ marginInlineEnd: 0, fontSize: 11.5 }}>
+                    当前范围无{clsLbl}片段
+                  </Tag>
+                );
+              }
               if (pendingTot <= 0) return (
                 <Tag color="success" style={{ marginInlineEnd: 0, fontSize: 11.5 }}>
-                  当前范围全部抓挠已核对
+                  当前范围全部{clsLbl}已核对{clsFilter !== 3 && allTot > 0 ? `（${allTot} 条）` : ""}
                 </Tag>
               );
               return (
-                <Tag color="volcano" style={{ marginInlineEnd: 0, fontSize: 11.5, fontWeight: 600 }}>
-                  待核抓挠：{pendingTot} 条（{pendingDays} 天）
+                <Tag color={clsFilter === 3 ? "volcano" : "warning"} style={{ marginInlineEnd: 0, fontSize: 11.5, fontWeight: 600 }}>
+                  待核{clsLbl}：{pendingTot} 条（{pendingDays} 天{clsFilter !== 3 && revTot > 0 ? ` · 已核 ${revTot}` : ""}）
                 </Tag>
               );
             })()}
@@ -2934,7 +3325,10 @@ export default function AppDelivery() {
             const isPartial = cachedN > 0 && cachedN < totalN;
             const isSel = curDay?.date === dt;
 
-            // 计算该日（在当前场地筛选范围内）的人工复核进度与完全确认标志
+            // 计算该日（在当前场地筛选与当前所选行为类别范围内）的人工复核进度与确认标志
+            const isScratchCal = clsFilter === 3;
+            const calClsLbl = clsFilter === -1 ? "全部" : clsFilter === 3 ? "抓挠" : clsFilter === 2 ? "活动" : clsFilter === 1 ? "静止" : clsFilter === SLEEP_FILTER ? "睡眠" : clsFilter === 0 ? "未佩戴" : "无数据";
+            const calClsKey = clsFilter === -1 ? "all" : clsFilter === SLEEP_FILTER ? "sleep" : clsFilter === NODATA_FILTER ? null : String(clsFilter);
             const dayRevObj = reviewsSummary.by_date?.[dt]?.dogs ?? {};
             let revDogsDone = 0;
             let revScDone = 0;
@@ -2943,6 +3337,9 @@ export default function AppDelivery() {
             let revFalse = 0;
             let revUnsure = 0;
             let hasAnyRev = false;
+            let clsDayTot = 0;
+            let clsDayRev = 0;
+            const perDogClsPair: Record<string, [number, number]> = {};
             for (const dg of card.dogs) {
               const st = dayRevObj[dg.key];
               if (st) {
@@ -2954,14 +3351,32 @@ export default function AppDelivery() {
                 if (st.done) revDogsDone++;
                 if (st.reviewed_scratches > 0 || st.explicit_done) hasAnyRev = true;
               }
+              if (!isScratchCal && calClsKey) {
+                let dtot = 0, drev = 0;
+                const liveDog = data?.date === dt ? data.dogs.find((x) => `${x.site || data.site}::${x.dog_name}` === dg.key) : undefined;
+                if (liveDog) {
+                  const evs = liveDog.events.filter((ev) => clsFilter === -1 ? true : clsFilter === SLEEP_FILTER ? !!ev.sleep : ev.class_id === clsFilter);
+                  dtot = evs.length;
+                  const dItems = dogReviewsMap.get(dg.key) ?? [];
+                  for (const ev of evs) if (matchEventReview(ev, dItems)) drev++;
+                } else if (st?.by_cls?.[calClsKey]) {
+                  [dtot, drev] = st.by_cls[calClsKey];
+                }
+                perDogClsPair[dg.key] = [dtot, drev];
+                clsDayTot += dtot;
+                clsDayRev += drev;
+              }
             }
-            const isDayFullyConfirmed = isAll && totalN > 0 && (revDogsDone >= totalN || (revScTot > 0 && revScDone >= revScTot));
+            const clsDayPend = Math.max(0, clsDayTot - clsDayRev);
+            const isScratchFullyConfirmed = isAll && totalN > 0 && (revDogsDone >= totalN || (revScTot > 0 && revScDone >= revScTot));
             const isAllScratchesConfirmed = isAll && revScTot > 0 && revScDone >= revScTot;
+            const isClsFullyConfirmed = isAll && totalN > 0 && !!calClsKey && clsDayTot > 0 && clsDayPend === 0;
+            const isDayFullyConfirmed = isScratchCal ? isScratchFullyConfirmed : isClsFullyConfirmed;
 
             const bg = isDayFullyConfirmed
               ? "rgba(82,196,26,0.30)"
               : isAll
-                ? "rgba(82,196,26,0.20)"
+                ? "rgba(82,196,26,0.16)"
                 : isPartial
                   ? "rgba(250,173,20,0.20)"
                   : token.colorBgContainer;
@@ -2970,7 +3385,7 @@ export default function AppDelivery() {
               : isDayFullyConfirmed
                 ? "#73d13d"
                 : isAll
-                  ? "#52c41a"
+                  ? "rgba(82,196,26,0.65)"
                   : isPartial
                     ? "#faad14"
                     : token.colorBorderSecondary;
@@ -3001,6 +3416,11 @@ export default function AppDelivery() {
               const names = card.dogs
                 .filter((dg) => dg.site === st)
                 .map((dg) => {
+                  if (!isScratchCal && calClsKey) {
+                    const [dtot, drev] = perDogClsPair[dg.key] ?? [0, 0];
+                    const mark = dtot > 0 && drev >= dtot ? "🏅" : drev > 0 ? `(${drev}/${dtot})` : dtot > 0 ? `(待${dtot})` : "(0)";
+                    return `${dg.dog_name}${mark}`;
+                  }
                   const rs = dayRevObj[dg.key];
                   const revMark = rs?.done ? "🏅" : (rs && rs.reviewed_scratches > 0 ? `(${rs.reviewed_scratches}/${rs.total_scratches})` : (dg.cached ? "✓" : ""));
                   const dAcc = rs && (rs.true_scratches + rs.false_scratches > 0)
@@ -3021,7 +3441,12 @@ export default function AppDelivery() {
                     <div style={{ fontWeight: 600, marginBottom: 2 }}>
                       {dt} · 共 {totalN} 只狗（已推理 {cachedN}/{totalN}）· {card.csv_count} 文件
                     </div>
-                    {hasAnyRev && (
+                    {!isScratchCal && calClsKey && (
+                      <div style={{ color: clsDayPend === 0 && clsDayTot > 0 ? "#95de64" : "#ffd591", fontWeight: 600, marginBottom: 3 }}>
+                        当天「{calClsLbl}」进度：已核 {clsDayRev}/{clsDayTot} 条{clsDayPend > 0 ? `（待核 ${clsDayPend} 条）` : ""}
+                      </div>
+                    )}
+                    {isScratchCal && hasAnyRev && (
                       <>
                         <div style={{ color: _colAcc(revTrue, revFalse), fontWeight: 600 }}>
                           当天准确率：{_fmtAcc(revTrue, revFalse)}（真 {revTrue} / 误 {revFalse}{revUnsure > 0 ? ` · 不确定 ${revUnsure}` : ""} · 已核 {revScDone}/{revScTot}）
@@ -3076,7 +3501,7 @@ export default function AppDelivery() {
                     }}
                   >
                     <span>{dt.slice(8)}</span>
-                    {!isDayFullyConfirmed && revScTot > revScDone && (
+                    {!isDayFullyConfirmed && (isScratchCal ? revScTot > revScDone : clsDayPend > 0) && (
                       <span style={{ width: 5, height: 5, borderRadius: "50%", background: "#faad14", display: "inline-block" }} />
                     )}
                   </div>
@@ -3107,23 +3532,41 @@ export default function AppDelivery() {
                   </div>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
                     <span style={{ fontSize: 11, color: token.colorTextSecondary }}>{totalN} 只狗</span>
-                    {isDayFullyConfirmed ? (
+                    {isScratchCal ? (
+                      isDayFullyConfirmed ? (
+                        <span style={{ fontSize: 10.5, fontWeight: 700, color: "#fff", background: "#389e0d", padding: "0 5px", borderRadius: 3, lineHeight: "16px" }}>
+                          🏅全确认
+                        </span>
+                      ) : isAllScratchesConfirmed ? (
+                        <span style={{ fontSize: 10.5, fontWeight: 700, color: "#b7eb8f", background: "rgba(56,158,13,0.45)", border: "1px solid #52c41a", padding: "0 4px", borderRadius: 3, lineHeight: "15px" }}>
+                          ✓抓挠全核
+                        </span>
+                      ) : hasAnyRev ? (
+                        <span style={{ fontSize: 10.5, fontWeight: 600, color: "#ffd666", background: "rgba(250,173,20,0.22)", border: "1px solid rgba(250,173,20,0.55)", padding: "0 4px", borderRadius: 3, lineHeight: "15px" }}>
+                          已核{revScDone}/{revScTot || totalN}
+                        </span>
+                      ) : revScTot > 0 ? (
+                        <span style={{ fontSize: 10.5, fontWeight: 600, color: "#ffbb96", background: "rgba(250,84,28,0.16)", border: "1px solid rgba(250,84,28,0.45)", padding: "0 4px", borderRadius: 3, lineHeight: "15px" }}>
+                          待核{revScTot}条
+                        </span>
+                      ) : null
+                    ) : !calClsKey || cachedN === 0 ? null : clsDayTot === 0 ? (
+                      <span style={{ fontSize: 10.5, color: token.colorTextTertiary, background: "rgba(140,140,140,0.15)", padding: "0 5px", borderRadius: 3, lineHeight: "15px" }}>
+                        {calClsLbl}0
+                      </span>
+                    ) : isClsFullyConfirmed ? (
                       <span style={{ fontSize: 10.5, fontWeight: 700, color: "#fff", background: "#389e0d", padding: "0 5px", borderRadius: 3, lineHeight: "16px" }}>
-                        🏅全确认
+                        🏅{calClsLbl}全核
                       </span>
-                    ) : isAllScratchesConfirmed ? (
-                      <span style={{ fontSize: 10.5, fontWeight: 700, color: "#b7eb8f", background: "rgba(56,158,13,0.45)", border: "1px solid #52c41a", padding: "0 4px", borderRadius: 3, lineHeight: "15px" }}>
-                        ✓抓挠全核
-                      </span>
-                    ) : hasAnyRev ? (
+                    ) : clsDayRev > 0 ? (
                       <span style={{ fontSize: 10.5, fontWeight: 600, color: "#ffd666", background: "rgba(250,173,20,0.22)", border: "1px solid rgba(250,173,20,0.55)", padding: "0 4px", borderRadius: 3, lineHeight: "15px" }}>
-                        已核{revScDone}/{revScTot || totalN}
+                        已核{clsDayRev}/{clsDayTot}
                       </span>
-                    ) : revScTot > 0 ? (
-                      <span style={{ fontSize: 10.5, fontWeight: 600, color: "#ffbb96", background: "rgba(250,84,28,0.16)", border: "1px solid rgba(250,84,28,0.45)", padding: "0 4px", borderRadius: 3, lineHeight: "15px" }}>
-                        待核{revScTot}条
+                    ) : (
+                      <span style={{ fontSize: 10.5, fontWeight: 600, color: "#ffd591", background: "rgba(250,140,22,0.18)", border: "1px solid rgba(250,140,22,0.48)", padding: "0 4px", borderRadius: 3, lineHeight: "15px" }}>
+                        待核{clsDayPend}
                       </span>
-                    ) : null}
+                    )}
                   </div>
                 </div>
                 )}
@@ -3573,16 +4016,21 @@ export default function AppDelivery() {
                   return true;
                 });
             const revCounts = (() => {
-              let pending = 0, sc = 0, nsc = 0, un = 0;
+              const byV: Record<ReviewVerdict, number> = {
+                scratch: 0, not_scratch: 0, rest: 0, sleep: 0, active: 0, not_active: 0, unworn: 0, worn: 0, unsure: 0,
+              };
+              let pending = 0;
+              let reviewed = 0;
               for (const ev of baseFiltered) {
                 if (ev.class_id === NODATA_CLS) continue;
                 const rv = reviewOfEv(ev);
                 if (!rv) pending++;
-                else if (rv.verdict === "scratch") sc++;
-                else if (rv.verdict === "not_scratch") nsc++;
-                else if (rv.verdict === "unsure") un++;
+                else {
+                  reviewed++;
+                  if (byV[rv.verdict] !== undefined) byV[rv.verdict]++;
+                }
               }
-              return { pending, sc, nsc, un };
+              return { pending, reviewed, byV, sc: byV.scratch, nsc: byV.not_scratch, un: byV.unsure };
             })();
             const filtered = revFilter === "all"
               ? baseFiltered
@@ -3590,6 +4038,7 @@ export default function AppDelivery() {
                   if (ev.class_id === NODATA_CLS) return false;
                   const rv = reviewOfEv(ev);
                   if (revFilter === "pending") return !rv;
+                  if (revFilter === "reviewed") return !!rv;
                   return rv?.verdict === revFilter;
                 });
             // 看「全部」时，无数据的时间段也按时间顺序插在表里（灰色「无数据」行）
@@ -4074,7 +4523,7 @@ export default function AppDelivery() {
                       value={cf}
                       onChange={(v) => {
                         updateClsFilter(Number(v));
-                        if (Number(v) !== 3 && revFilter !== "all") setRevFilter("all");
+                        setRevFilter("all");
                         setTablePageMap((o) => ({ ...o, [dKey]: 1 }));
                       }}
                       options={[
@@ -4099,16 +4548,49 @@ export default function AppDelivery() {
                         size="small"
                         value={revFilter}
                         onChange={(v) => {
-                          setRevFilter(v as "all" | "pending" | "scratch" | "not_scratch" | "unsure");
+                          setRevFilter(v as ReviewFilterKey);
                           setTablePageMap((o) => ({ ...o, [dKey]: 1 }));
                         }}
-                        options={[
-                          { label: "全部状态", value: "all" },
-                          { label: `⏳ 待确认 (${revCounts.pending})`, value: "pending" },
-                          { label: `✓ 抓挠 (${revCounts.sc})`, value: "scratch" },
-                          { label: `✗ 非抓挠 (${revCounts.nsc})`, value: "not_scratch" },
-                          { label: `? 不确定 (${revCounts.un})`, value: "unsure" },
-                        ]}
+                        options={
+                          cf === 1 || cf === SLEEP_FILTER
+                            ? [
+                                { label: "全部状态", value: "all" },
+                                { label: `⏳ 待确认 (${revCounts.pending})`, value: "pending" },
+                                { label: `🛋️ 静止 (${revCounts.byV.rest})`, value: "rest" },
+                                { label: `😴 睡眠 (${revCounts.byV.sleep})`, value: "sleep" },
+                                { label: `? 不确定 (${revCounts.un})`, value: "unsure" },
+                              ]
+                            : cf === 2
+                              ? [
+                                  { label: "全部状态", value: "all" },
+                                  { label: `⏳ 待确认 (${revCounts.pending})`, value: "pending" },
+                                  { label: `✓ 活动 (${revCounts.byV.active})`, value: "active" },
+                                  { label: `✗ 非活动 (${revCounts.byV.not_active})`, value: "not_active" },
+                                  { label: `? 不确定 (${revCounts.un})`, value: "unsure" },
+                                ]
+                              : cf === 0
+                                ? [
+                                    { label: "全部状态", value: "all" },
+                                    { label: `⏳ 待确认 (${revCounts.pending})`, value: "pending" },
+                                    { label: `✓ 未佩戴 (${revCounts.byV.unworn})`, value: "unworn" },
+                                    { label: `✗ 已佩戴 (${revCounts.byV.worn})`, value: "worn" },
+                                    { label: `? 不确定 (${revCounts.un})`, value: "unsure" },
+                                  ]
+                                : cf === -1
+                                  ? [
+                                      { label: "全部状态", value: "all" },
+                                      { label: `⏳ 待确认 (${revCounts.pending})`, value: "pending" },
+                                      { label: `✓ 已核对 (${revCounts.reviewed})`, value: "reviewed" },
+                                      { label: `? 不确定 (${revCounts.un})`, value: "unsure" },
+                                    ]
+                                  : [
+                                      { label: "全部状态", value: "all" },
+                                      { label: `⏳ 待确认 (${revCounts.pending})`, value: "pending" },
+                                      { label: `✓ 抓挠 (${revCounts.sc})`, value: "scratch" },
+                                      { label: `✗ 非抓挠 (${revCounts.nsc})`, value: "not_scratch" },
+                                      { label: `? 不确定 (${revCounts.un})`, value: "unsure" },
+                                    ]
+                        }
                       />
                       <Popover
                         trigger="hover"
@@ -4267,21 +4749,20 @@ export default function AppDelivery() {
                               </Button>
                             );
                           }
-                          const isSc = rv.verdict === "scratch";
-                          const isUn = rv.verdict === "unsure";
+                          const vm = VERDICT_META[rv.verdict] ?? VERDICT_META.unsure;
                           const detailStr = [rv.tags?.join("、"), rv.note].filter(Boolean).join(" · ");
                           return (
-                            <Tooltip title={`${isSc ? "✅ 已确认：抓挠" : isUn ? "❓ 已标记：不确定" : "❌ 已确认：非抓挠"}${detailStr ? ` — ${detailStr}` : ""}（点击修改）`}>
+                            <Tooltip title={`${vm.tip}${detailStr ? ` — ${detailStr}` : ""}（点击修改）`}>
                               <div
                                 onClick={() => void openVideoFor(dog, r, videoList)}
                                 style={{ display: "inline-flex", alignItems: "center", gap: 6, maxWidth: 245, cursor: "pointer" }}
                               >
                                 <Tag
-                                  color={isSc ? "success" : isUn ? "processing" : "error"}
-                                  icon={isSc ? <CheckCircleFilled /> : isUn ? <QuestionCircleFilled /> : <CloseCircleFilled />}
+                                  color={vm.tagColor}
+                                  icon={vm.kind === "unsure" ? <QuestionCircleFilled /> : vm.kind === "neg" ? <CloseCircleFilled /> : <CheckCircleFilled />}
                                   style={{ margin: 0, fontWeight: 600 }}
                                 >
-                                  {isSc ? "抓挠" : isUn ? "不确定" : "非抓挠"}
+                                  {vm.label}
                                 </Tag>
                                 {detailStr && (
                                   <span style={{ fontSize: 12, color: token.colorTextSecondary, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
@@ -4840,8 +5321,9 @@ export default function AppDelivery() {
           const modalSavedRev = (vidModal.dog && vidModal.ev)
             ? matchEventReview(vidModal.ev, dogReviewsMap.get(`${vidModal.dog.site || data?.site || ""}::${vidModal.dog.dog_name}`) ?? [])
             : null;
-          const quickTagPool = getTagPoolFor(revVerdict);
-          const curVerdictKey: "scratch" | "not_scratch" | "unsure" = revVerdict || "not_scratch";
+          const modalVerdictOpts = verdictOptionsForEvent(vidModal.ev);
+          const quickTagPool = getTagPoolFor(revVerdict, vidModal.ev);
+          const curVerdictKey: ReviewVerdict = revVerdict || defaultDraftVerdictForEvent(vidModal.ev);
           const curCustomSet = new Set(customTags[curVerdictKey] ?? []);
           return (
           <div style={{ display: "flex", gap: 16, alignItems: "stretch", flexWrap: "wrap" }}>
@@ -5194,7 +5676,7 @@ export default function AppDelivery() {
               flex: "0 0 336px",
               width: 336,
               background: token.colorFillQuaternary,
-              border: `1px solid ${modalSavedRev ? (modalSavedRev.verdict === "scratch" ? "#52c41a" : modalSavedRev.verdict === "unsure" ? "#1677ff" : "#ff7875") : token.colorBorderSecondary}`,
+              border: `1px solid ${modalSavedRev ? (VERDICT_META[modalSavedRev.verdict]?.borderHex ?? "#52c41a") : token.colorBorderSecondary}`,
               borderRadius: 8,
               padding: 12,
               display: "flex",
@@ -5207,101 +5689,129 @@ export default function AppDelivery() {
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
                 <Text strong style={{ fontSize: 13.5 }}>📝 人工复核确认</Text>
                 {modalSavedRev ? (
-                  <Tag color={modalSavedRev.verdict === "scratch" ? "success" : modalSavedRev.verdict === "unsure" ? "processing" : "error"} style={{ margin: 0, fontWeight: 700 }}>
-                    {modalSavedRev.verdict === "scratch" ? "✓ 已确认：抓挠" : modalSavedRev.verdict === "unsure" ? "? 已标记：不确定" : "✗ 已确认：非抓挠"}
+                  <Tag color={VERDICT_META[modalSavedRev.verdict]?.tagColor ?? "processing"} style={{ margin: 0, fontWeight: 700 }}>
+                    {VERDICT_META[modalSavedRev.verdict]?.full ?? modalSavedRev.verdict}
                   </Tag>
                 ) : (
                   <Tag color="warning" style={{ margin: 0 }}>⏳ 待确认</Tag>
                 )}
               </div>
 
-              {modalDogStat && (
-                <div
-                  style={{
-                    fontSize: 12,
-                    padding: "5px 8px",
-                    borderRadius: 6,
-                    background: modalDogStat.done ? "rgba(82,196,26,0.16)" : "rgba(255,255,255,0.04)",
-                    border: `1px solid ${modalDogStat.done ? "rgba(82,196,26,0.5)" : token.colorBorderSecondary}`,
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                  }}
-                >
-                  <span>
-                    {vidModal.dog?.dog_name} 进度：
-                    <b style={{ marginLeft: 4, color: modalDogStat.done ? "#73d13d" : "#ffd666" }}>
-                      {modalDogStat.reviewedScratches} / {modalDogStat.totalScratches}
-                    </b>
-                  </span>
-                  <span style={{ fontSize: 11, color: token.colorTextSecondary }}>
-                    {modalDogStat.done ? "🏅 本犬已全确认" : `真${modalDogStat.trueScratches} · 非${modalDogStat.falseScratches}${modalDogStat.unsureScratches > 0 ? ` · 不确定${modalDogStat.unsureScratches}` : ""}`}
-                  </span>
-                </div>
-              )}
+              {modalDogStat && (() => {
+                const isScEv = (vidModal.ev?.class_id ?? 3) === 3 && clsFilter === 3;
+                if (isScEv) {
+                  return (
+                    <div
+                      style={{
+                        fontSize: 12,
+                        padding: "5px 8px",
+                        borderRadius: 6,
+                        background: modalDogStat.done ? "rgba(82,196,26,0.16)" : "rgba(255,255,255,0.04)",
+                        border: `1px solid ${modalDogStat.done ? "rgba(82,196,26,0.5)" : token.colorBorderSecondary}`,
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                      }}
+                    >
+                      <span>
+                        {vidModal.dog?.dog_name} 抓挠进度：
+                        <b style={{ marginLeft: 4, color: modalDogStat.done ? "#73d13d" : "#ffd666" }}>
+                          {modalDogStat.reviewedScratches} / {modalDogStat.totalScratches}
+                        </b>
+                      </span>
+                      <span style={{ fontSize: 11, color: token.colorTextSecondary }}>
+                        {modalDogStat.done ? "🏅 本犬抓挠已全确认" : `真${modalDogStat.trueScratches} · 非${modalDogStat.falseScratches}${modalDogStat.unsureScratches > 0 ? ` · 不确定${modalDogStat.unsureScratches}` : ""}`}
+                      </span>
+                    </div>
+                  );
+                }
+                const listItems = vidModal.list.length > 0 ? vidModal.list : (vidModal.dog?.events ?? []);
+                const dItems = dogReviewsMap.get(modalDogStat.dKey) ?? [];
+                let revN = 0;
+                const vCount: Record<string, number> = {};
+                for (const e of listItems) {
+                  const m = matchEventReview(e, dItems);
+                  if (m) {
+                    revN++;
+                    vCount[m.verdict] = (vCount[m.verdict] ?? 0) + 1;
+                  }
+                }
+                const totN = listItems.length;
+                const allDone = totN > 0 && revN >= totN;
+                const scopeLbl = clsFilter === SLEEP_FILTER ? "睡眠" : clsFilter === 1 ? "静止" : clsFilter === 2 ? "活动" : clsFilter === 0 ? "未佩戴" : clsFilter === -1 ? "全部" : (vidModal.ev?.class_name ?? "当前列表");
+                const breakdown = modalVerdictOpts
+                  .filter((vk) => (vCount[vk] ?? 0) > 0)
+                  .map((vk) => `${VERDICT_META[vk].label}${vCount[vk]}`)
+                  .join(" · ");
+                return (
+                  <div
+                    style={{
+                      fontSize: 12,
+                      padding: "5px 8px",
+                      borderRadius: 6,
+                      background: allDone ? "rgba(82,196,26,0.16)" : "rgba(255,255,255,0.04)",
+                      border: `1px solid ${allDone ? "rgba(82,196,26,0.5)" : token.colorBorderSecondary}`,
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                    }}
+                  >
+                    <span>
+                      {vidModal.dog?.dog_name} {scopeLbl}进度：
+                      <b style={{ marginLeft: 4, color: allDone ? "#73d13d" : "#ffd666" }}>
+                        {revN} / {totN}
+                      </b>
+                    </span>
+                    <span style={{ fontSize: 11, color: token.colorTextSecondary }}>
+                      {allDone ? `🏅 本犬${scopeLbl}已全核` : (breakdown || `待核 ${Math.max(0, totN - revN)} 条`)}
+                    </span>
+                  </div>
+                );
+              })()}
 
               <div>
                 <div style={{ fontSize: 12, color: token.colorTextSecondary, marginBottom: 6 }}>
-                  1. 选择结论（点击即保存，快捷键 <Tag style={{ margin: 0, fontSize: 11 }}>1</Tag> 抓挠 / <Tag style={{ margin: 0, fontSize: 11 }}>2</Tag> 非抓挠 / <Tag style={{ margin: 0, fontSize: 11 }}>3</Tag> 不确定）：
+                  1. 选择结论（点击即保存，快捷键{" "}
+                  {modalVerdictOpts.map((vk, idx) => (
+                    <span key={vk}>
+                      {idx > 0 ? " / " : ""}
+                      <Tag style={{ margin: 0, fontSize: 11 }}>{idx + 1}</Tag> {VERDICT_META[vk].label}
+                    </span>
+                  ))}
+                  ）：
                 </div>
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 6 }}>
-                  <Button
-                    size="middle"
-                    loading={revSaving && revVerdict === "scratch"}
-                    icon={<CheckCircleFilled />}
-                    style={
-                      revVerdict === "scratch"
-                        ? { background: "#389e0d", borderColor: "#52c41a", color: "#fff", fontWeight: 700, height: 38, padding: "0 6px" }
-                        : { borderColor: "rgba(82,196,26,0.55)", color: "#73d13d", height: 38, padding: "0 6px" }
-                    }
-                    onClick={() => {
-                      const pool = getTagPoolFor("scratch");
-                      const keep = revTags.filter((t) => pool.includes(t));
-                      setRevVerdict("scratch");
-                      setRevTags(keep);
-                      void saveModalReview("scratch", keep, revNote, false);
-                    }}
-                  >
-                    抓挠
-                  </Button>
-                  <Button
-                    size="middle"
-                    loading={revSaving && revVerdict === "not_scratch"}
-                    icon={<CloseCircleFilled />}
-                    style={
-                      revVerdict === "not_scratch"
-                        ? { background: "#cf1322", borderColor: "#ff4d4f", color: "#fff", fontWeight: 700, height: 38, padding: "0 6px" }
-                        : { borderColor: "rgba(255,77,79,0.55)", color: "#ff7875", height: 38, padding: "0 6px" }
-                    }
-                    onClick={() => {
-                      const pool = getTagPoolFor("not_scratch");
-                      const keep = revTags.filter((t) => pool.includes(t));
-                      setRevVerdict("not_scratch");
-                      setRevTags(keep);
-                      void saveModalReview("not_scratch", keep, revNote, false);
-                    }}
-                  >
-                    非抓挠
-                  </Button>
-                  <Button
-                    size="middle"
-                    loading={revSaving && revVerdict === "unsure"}
-                    icon={<QuestionCircleFilled />}
-                    style={
-                      revVerdict === "unsure"
-                        ? { background: "#0958d9", borderColor: "#4096ff", color: "#fff", fontWeight: 700, height: 38, padding: "0 6px" }
-                        : { borderColor: "rgba(22,119,255,0.55)", color: "#69b1ff", height: 38, padding: "0 6px" }
-                    }
-                    onClick={() => {
-                      const pool = getTagPoolFor("unsure");
-                      const keep = revTags.filter((t) => pool.includes(t));
-                      setRevVerdict("unsure");
-                      setRevTags(keep);
-                      void saveModalReview("unsure", keep, revNote, false);
-                    }}
-                  >
-                    不确定
-                  </Button>
+                  {modalVerdictOpts.map((vk) => {
+                    const vm = VERDICT_META[vk];
+                    const active = revVerdict === vk;
+                    const icon = vm.kind === "unsure"
+                      ? <QuestionCircleFilled />
+                      : vm.kind === "neg"
+                        ? <CloseCircleFilled />
+                        : <CheckCircleFilled />;
+                    return (
+                      <Button
+                        key={vk}
+                        size="middle"
+                        loading={revSaving && active}
+                        icon={icon}
+                        style={
+                          active
+                            ? { background: vm.activeBg, borderColor: vm.activeBorder, color: "#fff", fontWeight: 700, height: 38, padding: "0 6px" }
+                            : { borderColor: vm.idleBorder, color: vm.idleText, height: 38, padding: "0 6px" }
+                        }
+                        onClick={() => {
+                          const pool = getTagPoolFor(vk, vidModal.ev);
+                          const keep = revTags.filter((t) => pool.includes(t));
+                          setRevVerdict(vk);
+                          setRevTags(keep);
+                          void saveModalReview(vk, keep, revNote, false);
+                        }}
+                      >
+                        {vm.label}
+                      </Button>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -5313,7 +5823,12 @@ export default function AppDelivery() {
                   {quickTagPool.map((tg) => {
                     const on = revTags.includes(tg);
                     const isCustom = curCustomSet.has(tg);
-                    const autoVerdict: "scratch" | "not_scratch" | "unsure" = revVerdict || (SCRATCH_QUICK_TAGS.includes(tg) ? "scratch" : UNSURE_QUICK_TAGS.includes(tg) ? "unsure" : "not_scratch");
+                    const autoVerdict: ReviewVerdict = revVerdict || (() => {
+                      for (const vk of modalVerdictOpts) {
+                        if ((BUILTIN_TAGS_BY_VERDICT[vk] ?? []).includes(tg)) return vk;
+                      }
+                      return curVerdictKey;
+                    })();
                     return (
                       <Tag
                         key={tg}
@@ -5323,7 +5838,7 @@ export default function AppDelivery() {
                           e.stopPropagation();
                           void handleRemoveCustomTag(curVerdictKey, tg);
                         }}
-                        color={on ? (autoVerdict === "scratch" ? "success" : autoVerdict === "unsure" ? "processing" : "volcano") : undefined}
+                        color={on ? (VERDICT_META[autoVerdict]?.tagColor ?? "processing") : undefined}
                         style={{
                           margin: 0,
                           cursor: "pointer",
@@ -5422,7 +5937,13 @@ export default function AppDelivery() {
                       void saveModalReview(revVerdict, revTags, revNote, false);
                     }
                   }}
-                  placeholder="例如：前面9s蹲坐摇头张望，后面4s才是真抓挠；或抱着狗狗拍它、趴着蹭垫子等复杂情况..."
+                  placeholder={
+                    (vidModal.ev?.class_id ?? 3) === 1
+                      ? "例如：前2分钟趴着睁眼张望，后面才闭眼熟睡；或呼吸平稳偶有抽动..."
+                      : (vidModal.ev?.class_id ?? 3) === 2
+                        ? "例如：正在走动进食，中间夹杂了2s后腿抓挠但未单独切出..."
+                        : "例如：前面9s蹲坐摇头张望，后面4s才是真抓挠；或抱着狗狗拍它、趴着蹭垫子等复杂情况..."
+                  }
                   style={{ fontSize: 12.5 }}
                 />
               </div>
@@ -5437,7 +5958,7 @@ export default function AppDelivery() {
                 icon={<StepForwardOutlined />}
                 onClick={() => {
                   if (!revVerdict) {
-                    message.warning("请先选择「抓挠」、「非抓挠」或「不确定」");
+                    message.warning(`请先选择「${modalVerdictOpts.map((k) => VERDICT_META[k].label).join("」、「")}」`);
                     return;
                   }
                   void saveModalReview(revVerdict, revTags, revNote, true);

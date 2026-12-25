@@ -859,6 +859,7 @@ def _mutate_date_reviews_sync(date_str: str, mutator) -> dict:
             tmp_fp = REVIEWS_DIR / f".{date_str}.{os.getpid()}.{int(time.time()*1000)}.tmp"
             tmp_fp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
             tmp_fp.replace(fp)
+            _REVIEWS_SUMMARY_CACHE.clear()
             return cur
         finally:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
@@ -923,7 +924,7 @@ class ReviewUpsertIn(BaseModel):
     pred_confidence: float = 0.0
     seq: int = 0
     model: str = ""
-    verdict: str = Field("", pattern="^(scratch|not_scratch|unsure|)$")  # 空字符串表示撤销确认
+    verdict: str = Field("", pattern="^(scratch|not_scratch|rest|sleep|active|not_active|unworn|worn|unsure|)$")  # 空字符串表示撤销确认
     tags: list[str] = []
     note: str = ""
 
@@ -1108,22 +1109,48 @@ def _compute_reviews_summary_sync(model: str, gap_mode: str, slice_checkpoints: 
         for dkey, d_payload in dogs_map.items():
             site, dn = dkey.split("::", 1)
             d_revs = by_dog_items.get((site, dn), [])
-            sc_evs = [e for e in (d_payload.get("events") or []) if e.get("class_id") == 3]
-            tot_sc = len(sc_evs)
-            rev_sc = 0
+            revs_by_cls: dict[int, list[dict]] = {0: [], 1: [], 2: [], 3: []}
+            for it in d_revs:
+                ic = int(it.get("pred_class_id") if it.get("pred_class_id") is not None else 3)
+                revs_by_cls.setdefault(ic, []).append(it)
+            tot_c = {0: 0, 1: 0, 2: 0, 3: 0}
+            rev_c = {0: 0, 1: 0, 2: 0, 3: 0}
+            tot_sleep = 0
+            rev_sleep = 0
+            tot_all = 0
+            rev_all = 0
             true_sc = 0
             false_sc = 0
             unsure_sc = 0
-            for e in sc_evs:
-                m = _match_event_review(e, d_revs)
-                if m and m.get("verdict"):
-                    rev_sc += 1
-                    if m["verdict"] == "scratch":
-                        true_sc += 1
-                    elif m["verdict"] == "not_scratch":
-                        false_sc += 1
-                    elif m["verdict"] == "unsure":
-                        unsure_sc += 1
+            for e in (d_payload.get("events") or []):
+                ec_raw = e.get("class_id")
+                if ec_raw is None:
+                    continue
+                ec = int(ec_raw)
+                if ec not in (0, 1, 2, 3):
+                    continue
+                is_slp = bool(e.get("sleep"))
+                tot_all += 1
+                tot_c[ec] += 1
+                if is_slp:
+                    tot_sleep += 1
+                cand = revs_by_cls.get(ec)
+                if cand:
+                    m = _match_event_review(e, cand)
+                    if m and m.get("verdict"):
+                        rev_all += 1
+                        rev_c[ec] += 1
+                        if is_slp:
+                            rev_sleep += 1
+                        if ec == 3:
+                            if m["verdict"] == "scratch":
+                                true_sc += 1
+                            elif m["verdict"] == "not_scratch":
+                                false_sc += 1
+                            elif m["verdict"] == "unsure":
+                                unsure_sc += 1
+            tot_sc = tot_c[3]
+            rev_sc = rev_c[3]
             explicit_done = bool(dogs_done_dict.get(dkey) or dogs_done_dict.get(f"{dkey}::{model}"))
             is_done = (rev_sc >= tot_sc and tot_sc > 0) or explicit_done
             per_dog_stat[dkey] = {
@@ -1136,26 +1163,47 @@ def _compute_reviews_summary_sync(model: str, gap_mode: str, slice_checkpoints: 
                 "unsure_scratches": unsure_sc,
                 "explicit_done": explicit_done,
                 "done": is_done,
+                "by_cls": {
+                    "all": [tot_all, rev_all],
+                    "0": [tot_c[0], rev_c[0]],
+                    "1": [tot_c[1], rev_c[1]],
+                    "2": [tot_c[2], rev_c[2]],
+                    "3": [tot_sc, rev_sc],
+                    "sleep": [tot_sleep, rev_sleep],
+                },
             }
 
         # 即便某只狗在当前模型尚未缓存，只要有复核记录或手动完成记录也一并带上计数
         for (site, dn), d_revs in by_dog_items.items():
             dkey = f"{site}::{dn}"
             if dkey not in per_dog_stat:
-                t_c = sum(1 for x in d_revs if x.get("verdict") == "scratch")
-                f_c = sum(1 for x in d_revs if x.get("verdict") == "not_scratch")
-                u_c = sum(1 for x in d_revs if x.get("verdict") == "unsure")
+                sc_revs = [x for x in d_revs if int(x.get("pred_class_id") if x.get("pred_class_id") is not None else 3) == 3]
+                t_c = sum(1 for x in sc_revs if x.get("verdict") == "scratch")
+                f_c = sum(1 for x in sc_revs if x.get("verdict") == "not_scratch")
+                u_c = sum(1 for x in sc_revs if x.get("verdict") == "unsure")
                 ed = bool(dogs_done_dict.get(dkey) or dogs_done_dict.get(f"{dkey}::{model}"))
+                c0 = sum(1 for x in d_revs if int(x.get("pred_class_id") if x.get("pred_class_id") is not None else 3) == 0)
+                c1 = sum(1 for x in d_revs if int(x.get("pred_class_id") if x.get("pred_class_id") is not None else 3) == 1)
+                c2 = sum(1 for x in d_revs if int(x.get("pred_class_id") if x.get("pred_class_id") is not None else 3) == 2)
+                cslp = sum(1 for x in d_revs if x.get("verdict") == "sleep")
                 per_dog_stat[dkey] = {
                     "site": site,
                     "dog_name": dn,
-                    "total_scratches": len(d_revs),
-                    "reviewed_scratches": len(d_revs),
+                    "total_scratches": len(sc_revs),
+                    "reviewed_scratches": len(sc_revs),
                     "true_scratches": t_c,
                     "false_scratches": f_c,
                     "unsure_scratches": u_c,
                     "explicit_done": ed,
                     "done": ed,
+                    "by_cls": {
+                        "all": [len(d_revs), len(d_revs)],
+                        "0": [c0, c0],
+                        "1": [c1, c1],
+                        "2": [c2, c2],
+                        "3": [len(sc_revs), len(sc_revs)],
+                        "sleep": [cslp, cslp],
+                    },
                 }
 
         by_date[date_str] = {
@@ -1310,16 +1358,19 @@ async def get_pending_by_model():
 _CUSTOM_TAGS_FILE = REVIEWS_DIR / "_custom_tags.json"
 
 
+_ALL_VERDICT_KEYS = ("scratch", "not_scratch", "rest", "sleep", "active", "not_active", "unworn", "worn", "unsure")
+
+
 def _load_custom_tags_sync() -> dict:
     import json
     REVIEWS_DIR.mkdir(parents=True, exist_ok=True)
-    base = {"scratch": [], "not_scratch": [], "unsure": []}
+    base = {k: [] for k in _ALL_VERDICT_KEYS}
     if not _CUSTOM_TAGS_FILE.is_file():
         return base
     try:
         d = json.loads(_CUSTOM_TAGS_FILE.read_text(encoding="utf-8"))
         if isinstance(d, dict):
-            for k in ("scratch", "not_scratch", "unsure"):
+            for k in _ALL_VERDICT_KEYS:
                 arr = d.get(k)
                 if isinstance(arr, list):
                     base[k] = [str(x).strip() for x in arr if str(x).strip()]
@@ -1355,7 +1406,7 @@ def _mutate_custom_tags_sync(verdict: str, tag: str, action: str) -> dict:
 
 
 class CustomTagIn(BaseModel):
-    verdict: str = Field(..., pattern="^(scratch|not_scratch|unsure)$")
+    verdict: str = Field(..., pattern="^(scratch|not_scratch|rest|sleep|active|not_active|unworn|worn|unsure)$")
     tag: str
     action: str = Field("add", pattern="^(add|remove)$")
 
