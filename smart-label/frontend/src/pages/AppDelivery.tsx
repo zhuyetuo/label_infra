@@ -7,6 +7,7 @@ import { CalendarOutlined, CheckCircleFilled, CheckCircleOutlined, CloseCircleFi
 import request, { errMsg } from "@/utils/request";
 import { useAuthStore } from "@/stores/authStore";
 import DeliveryImuWave, { ImuTag, loadImuWindow } from "@/components/DeliveryImuWave";
+import ItchAnalyticsPanel from "@/components/ItchAnalyticsPanel";
 
 interface LocateCam {
   video_url: string; filename: string; camera: string; label?: string; imu: string;
@@ -597,7 +598,7 @@ export default function AppDelivery() {
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
 
   // 热力日历视图模式：按月 | 全部
-  const [calMode, setCalMode] = useState<"month" | "all" | "accuracy">("month");
+  const [calMode, setCalMode] = useState<"month" | "all" | "accuracy" | "itch">("month");
   const [activeMonth, setActiveMonth] = useState<string>("");
 
   // 批量推理 & 批量导出状态
@@ -2194,11 +2195,12 @@ export default function AppDelivery() {
             <Segmented
               size="small"
               value={calMode}
-              onChange={(v) => setCalMode(v as "month" | "all" | "accuracy")}
+              onChange={(v) => setCalMode(v as "month" | "all" | "accuracy" | "itch")}
               options={[
                 { label: "按月", value: "month" },
                 { label: `全部 (${visibleDays.length}天)`, value: "all" },
                 { label: "准确率", value: "accuracy" },
+                { label: "瘙痒分析", value: "itch" },
               ]}
             />
             <Segmented size="small" value={siteFilter} onChange={(v) => handleSiteChange(String(v))} options={siteOptions} />
@@ -2381,6 +2383,11 @@ export default function AppDelivery() {
             {calMode === "accuracy" && (
               <Text type="secondary" style={{ fontSize: 12 }}>
                 准确率 = 真抓挠 ÷ (真抓挠 + 误报)，不含「不确定」片段；点击任意日期行可跳转查看明细
+              </Text>
+            )}
+            {calMode === "itch" && (
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                基于全部已缓存日期汇总每犬每日抓挠次数、时长、频次与个体/群体基线（点击数据点或「看明细」可跳回当日视频）
               </Text>
             )}
           </Space>
@@ -2635,6 +2642,21 @@ export default function AppDelivery() {
             );
           };
 
+          if (calMode === "itch") {
+            return (
+              <ItchAnalyticsPanel
+                model={edgeModel}
+                siteFilter={siteFilter}
+                onJumpDayDog={(dt, dogKey) => {
+                  const card = calData.byDate.get(dt);
+                  setCalMode("month");
+                  setActiveMonth(dt.slice(0, 7));
+                  setActiveDog(dogKey);
+                  if (card) pickDay(card);
+                }}
+              />
+            );
+          }
           if (calMode === "accuracy") {
             const FALLBACK_SIZE: Record<string, string> = {
               bibi: "小", 小满: "小",

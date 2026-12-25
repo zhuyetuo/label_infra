@@ -1753,3 +1753,174 @@ async def run_auto_daily_now(body: AutoDailyRunIn | None = None):
     asyncio.create_task(svc.run_auto_daily_all_models(target_date=t_date, dates=t_dates, trigger="manual"))
     await asyncio.sleep(0.05)
     return ok(_auto_daily_payload())
+
+
+# ---------------------------------------------------------------- 瘙痒数据分析（每日/每犬指标 + 个体与群体基线）
+_ITCH_ANALYTICS_CACHE: dict[tuple[str, str, bool], tuple[float, dict]] = {}
+_ITCH_ANALYTICS_REFRESHING: set[tuple[str, str, bool]] = set()
+_POP_HEALTHY_RATE_PER_H = 0.65  # 对齐 algo_service skin_pop_healthy_rate
+
+
+def _quantile(vals: list[float], q: float) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    pos = (len(s) - 1) * q
+    lo = int(pos)
+    hi = min(lo + 1, len(s) - 1)
+    frac = pos - lo
+    return round(s[lo] * (1.0 - frac) + s[hi] * frac, 3)
+
+
+def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", slice_checkpoints: bool = True) -> dict:
+    import os
+    from datetime import datetime as _dt
+    cfg_suffix = f"{model}_{gap_mode}_{'ckpt' if slice_checkpoints else 'raw'}_{svc.POST_VER}"
+    suf = f"_{cfg_suffix}.json"
+    rows: list[dict] = []
+    try:
+        fnames = sorted(fn for fn in os.listdir(svc.CACHE_DIR) if fn.endswith(suf))
+    except OSError:
+        fnames = []
+
+    for fn in fnames:
+        ds = fn[:10]
+        if not _DATE_STR_RE.match(ds):
+            continue
+        rest = fn[11:-len(suf)]
+        site = rest
+        fp = svc.CACHE_DIR / fn
+        try:
+            dp = svc._load_json_cached(fp)
+        except Exception:
+            continue
+        for dog in (dp.get("dogs") or []):
+            dn = str(dog.get("dog_name") or "").strip()
+            if not dn:
+                continue
+            d_site = str(dog.get("site") or site)
+            summ = dog.get("summary") or {}
+            cov = dog.get("coverage") or {}
+            sc_events = [e for e in (dog.get("events") or []) if int(e.get("class_id", -1)) == 3]
+            sc_cnt = len(sc_events)
+            sc_dur = round(sum(float(e.get("duration_s") or 0.0) for e in sc_events), 1)
+            max_dur = round(max((float(e.get("duration_s") or 0.0) for e in sc_events), default=0.0), 1)
+            night_cnt = 0
+            for e in sc_events:
+                ts = e.get("start_ts")
+                if ts:
+                    try:
+                        hr = _dt.fromtimestamp(float(ts), _TZ_CN).hour
+                        if hr >= 22 or hr < 6:
+                            night_cnt += 1
+                    except Exception:
+                        pass
+            notworn_s = float(summ.get("notworn_s") or 0.0)
+            covered_s = float(cov.get("raw_covered_s") or 0.0)
+            if covered_s <= 0:
+                covered_s = sum(float(e.get("duration_s") or 0.0) for e in (dog.get("events") or []))
+            wear_s = max(0.0, covered_s - notworn_s)
+            wear_h = round(wear_s / 3600.0, 2)
+            rate_h = round(sc_cnt / wear_h, 3) if wear_h >= 1.0 else None
+            rows.append({
+                "date": ds,
+                "site": d_site,
+                "dog_name": dn,
+                "dog_key": f"{d_site}::{dn}",
+                "scratch_count": sc_cnt,
+                "scratch_duration_s": sc_dur,
+                "max_scratch_duration_s": max_dur,
+                "night_count": night_cnt,
+                "wear_hours": wear_h,
+                "rate_per_hour": rate_h,
+            })
+
+    # 群体基线（基于有效佩戴 >= 4h 的狗天）
+    valid_rates = [r["rate_per_hour"] for r in rows if r["rate_per_hour"] is not None and r["wear_hours"] >= 4.0]
+    group_baseline = {
+        "healthy_ref_rate_per_hour": _POP_HEALTHY_RATE_PER_H,
+        "cohort_median_rate_per_hour": _quantile(valid_rates, 0.5),
+        "cohort_mean_rate_per_hour": round(sum(valid_rates) / len(valid_rates), 3) if valid_rates else 0.0,
+        "cohort_p75_rate_per_hour": _quantile(valid_rates, 0.75),
+        "valid_dog_days": len(valid_rates),
+    }
+
+    # 每只狗个体基线
+    by_dog: dict[str, list[dict]] = {}
+    for r in rows:
+        by_dog.setdefault(r["dog_key"], []).append(r)
+
+    dog_baselines: list[dict] = []
+    for dkey, dlist in sorted(by_dog.items()):
+        dlist.sort(key=lambda x: x["date"])
+        drates = [x["rate_per_hour"] for x in dlist if x["rate_per_hour"] is not None and x["wear_hours"] >= 4.0]
+        med_r = _quantile(drates, 0.5)
+        mean_r = round(sum(drates) / len(drates), 3) if drates else 0.0
+        valid_days = [x for x in dlist if x["wear_hours"] >= 4.0] or dlist
+        avg_cnt = round(sum(x["scratch_count"] for x in valid_days) / len(valid_days), 1)
+        avg_dur = round(sum(x["scratch_duration_s"] for x in valid_days) / len(valid_days), 1)
+        max_single = round(max((x["max_scratch_duration_s"] for x in dlist), default=0.0), 1)
+        latest = valid_days[-1]
+        lat_rate = latest["rate_per_hour"] if latest["rate_per_hour"] is not None else 0.0
+        dog_baselines.append({
+            "dog_key": dkey,
+            "site": dlist[0]["site"],
+            "dog_name": dlist[0]["dog_name"],
+            "days": len(dlist),
+            "valid_days": len(drates),
+            "median_rate_per_hour": med_r,
+            "mean_rate_per_hour": mean_r,
+            "avg_daily_count": avg_cnt,
+            "avg_daily_duration_s": avg_dur,
+            "max_single_duration_s": max_single,
+            "latest_date": latest["date"],
+            "latest_count": latest["scratch_count"],
+            "latest_duration_s": latest["scratch_duration_s"],
+            "latest_rate_per_hour": lat_rate,
+            "ratio_vs_self": round(lat_rate / med_r, 2) if med_r > 0.05 else None,
+            "ratio_vs_group": round(lat_rate / _POP_HEALTHY_RATE_PER_H, 2),
+        })
+    dog_baselines.sort(key=lambda x: x["median_rate_per_hour"], reverse=True)
+    return {
+        "model": model,
+        "group_baseline": group_baseline,
+        "dog_baselines": dog_baselines,
+        "daily_rows": rows,
+    }
+
+
+async def _refresh_itch_analytics_bg(ck: tuple[str, str, bool]) -> None:
+    import asyncio, time as _t
+    try:
+        out = await asyncio.to_thread(_compute_itch_analytics_sync, ck[0], ck[1], ck[2])
+        _ITCH_ANALYTICS_CACHE[ck] = (_t.monotonic(), out)
+    except Exception:
+        pass
+    finally:
+        _ITCH_ANALYTICS_REFRESHING.discard(ck)
+
+
+@router.get("/itch-analytics")
+async def get_itch_analytics(
+    model: str = Query("srv:edge_m2m_16s_3ax_ssl_best@viterbi_strict"),
+    gap_mode: str = Query("bridge_short"),
+    slice_checkpoints: bool = Query(True),
+):
+    import asyncio, time as _t
+    ck = (model, gap_mode, bool(slice_checkpoints))
+    now_m = _t.monotonic()
+    hit = _ITCH_ANALYTICS_CACHE.get(ck)
+    if hit:
+        age = now_m - hit[0]
+        if age < 180.0:
+            return ok(hit[1])
+        if age < 900.0:
+            if ck not in _ITCH_ANALYTICS_REFRESHING:
+                _ITCH_ANALYTICS_REFRESHING.add(ck)
+                asyncio.create_task(_refresh_itch_analytics_bg(ck))
+            return ok(hit[1])
+    out = await asyncio.to_thread(_compute_itch_analytics_sync, model, gap_mode, bool(slice_checkpoints))
+    if len(_ITCH_ANALYTICS_CACHE) > 24:
+        _ITCH_ANALYTICS_CACHE.clear()
+    _ITCH_ANALYTICS_CACHE[ck] = (_t.monotonic(), out)
+    return ok(out)
