@@ -869,8 +869,27 @@ export default function ItchAnalyticsPanel({
                   • <b>W③ 偏高 114~315s/天</b> ÷ 7.2s ≈ <b>16~43.8 次/天</b> ÷ 24h ≈ <b>0.65~1.82 次/h</b> → <b>C1</b><br />
                   • <b>W④ 重度 &gt;315s/天</b> ÷ 7.2s ≈ <b>&gt;43.8 次/天</b> ÷ 24h ≈ <b>&gt;1.82 次/h</b> → <b>C2</b>
                 </div>
-                <div style={{ fontSize: 11, opacity: 0.75 }}>
+                <div style={{ fontSize: 11, opacity: 0.75, marginBottom: 8 }}>
                   注：当日佩戴不满 24h 时，按 <code>Whistle 24h折算秒数 = 实测抓挠总秒数 × (24h ÷ 有效佩戴小时)</code> 对标 Whistle 原生每日总秒数。
+                </div>
+                <div style={{ borderTop: `1px dashed ${pal.border}`, paddingTop: 6, fontSize: 11.5 }}>
+                  <div style={{ fontWeight: 700, marginBottom: 3, color: pal.blue }}>③ Whistle 原始论文直达</div>
+                  <div>
+                    • <b>4档每日抓挠秒数临床分级</b>（Carson et al., <i>Front. Vet. Sci.</i> 2023）：{" "}
+                    <a href="https://pmc.ncbi.nlm.nih.gov/articles/PMC10445133/" target="_blank" rel="noopener noreferrer" style={{ color: pal.blue, fontWeight: 600 }}>
+                      PMC10445133 全文 ↗
+                    </a>
+                    {" ｜ "}
+                    <a href="https://doi.org/10.3389/fvets.2023.1123266" target="_blank" rel="noopener noreferrer" style={{ color: pal.blue }}>
+                      DOI ↗
+                    </a>
+                  </div>
+                  <div>
+                    • <b>Whistle 单项圈 50Hz 抓挠识别算法验证</b>（Chambers et al., <i>Animals</i> 2021）：{" "}
+                    <a href="https://pmc.ncbi.nlm.nih.gov/articles/PMC8228965/" target="_blank" rel="noopener noreferrer" style={{ color: pal.blue, fontWeight: 600 }}>
+                      PMC8228965 全文 ↗
+                    </a>
+                  </div>
                 </div>
               </div>
             }
@@ -989,8 +1008,70 @@ export default function ItchAnalyticsPanel({
                 }}
               >
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5, marginBottom: 4, gap: 6, flexWrap: "nowrap", whiteSpace: "nowrap", overflow: "hidden" }}>
-                  <span>
-                    <b>尺子① Whistle 原生总时长定位</b>
+                  <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>
+                    <b>尺子① </b>
+                    <Popover
+                      trigger={["hover"]}
+                      placement="bottomLeft"
+                      overlayStyle={{ maxWidth: 460 }}
+                      content={
+                        <div style={{ fontSize: 12, lineHeight: 1.65 }}>
+                          <div style={{ fontWeight: 700, marginBottom: 4, color: pal.blue }}>
+                            📄 Whistle FIT® 每日抓挠总秒数 4 档分级论文出处
+                          </div>
+                          <div style={{ marginBottom: 6 }}>
+                            <b>1. 临床 4 档时长分级与瘙痒预警</b>（Carson et al., <i>Frontiers in Veterinary Science</i>, 2023）<br />
+                            <a href="https://pmc.ncbi.nlm.nih.gov/articles/PMC10445133/" target="_blank" rel="noopener noreferrer" style={{ color: pal.blue, fontWeight: 600 }}>
+                              打开 PMC10445133 免费全文 ↗
+                            </a>
+                            {" ｜ "}
+                            <a href="https://doi.org/10.3389/fvets.2023.1123266" target="_blank" rel="noopener noreferrer" style={{ color: pal.blue }}>
+                              Frontiers DOI: 10.3389/fvets.2023.1123266 ↗
+                            </a>
+                          </div>
+                          <div>
+                            <b>2. Whistle 项圈 3轴 50Hz 抓挠深度学习识别验证</b>（Chambers et al., <i>Animals</i> 11:1549, 2021）<br />
+                            <a href="https://pmc.ncbi.nlm.nih.gov/articles/PMC8228965/" target="_blank" rel="noopener noreferrer" style={{ color: pal.blue, fontWeight: 600 }}>
+                              打开 PMC8228965 免费全文 ↗
+                            </a>
+                          </div>
+                        </div>
+                      }
+                    >
+                      <a
+                        href="https://pmc.ncbi.nlm.nih.gov/articles/PMC10445133/"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        style={{
+                          color: pal.textTitle,
+                          fontWeight: 700,
+                          textDecoration: "underline",
+                          textDecorationStyle: "dotted",
+                          textUnderlineOffset: 3,
+                        }}
+                      >
+                        Whistle 原生总时长定位
+                      </a>
+                      <a
+                        href="https://pmc.ncbi.nlm.nih.gov/articles/PMC10445133/"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        style={{
+                          marginLeft: 5,
+                          padding: "0 5px",
+                          borderRadius: 4,
+                          fontSize: 10.5,
+                          fontWeight: 600,
+                          color: pal.blue,
+                          border: `1px solid ${pal.blue}55`,
+                          background: `${pal.blue}14`,
+                          textDecoration: "none",
+                          verticalAlign: "baseline",
+                        }}
+                      >
+                        论文↗
+                      </a>
+                    </Popover>
                     {focusRow && (
                       <span style={{ marginLeft: 6, opacity: 0.9 }}>
                         （{focusRow.date.slice(5)}：实测 <b style={{ color: pal.amber }}>{Math.round(focusRow.scratch_duration_s)}s</b>
