@@ -383,6 +383,8 @@ async def list_slots(_user=Depends(get_current_user)):
         "total": len(slots),
         "completed": sum(1 for s in slots if s.get("completed")),
         "pending": sum(1 for s in slots if not s.get("completed")),
+        "unstarted": sum(1 for s in slots if not s.get("completed") and not (s.get("segments") or [])),
+        "dogs_covered": len({s.get("dog_name") for s in slots if s.get("dog_name")}),
         "segments_total": sum(len(s.get("segments") or []) for s in slots),
     }
     return ok({"slots": slots, "summary": summary})
@@ -835,97 +837,611 @@ async def delete_slot(slot_id: str, _user=Depends(get_current_user)):
     return ok({"deleted": slot_id})
 
 
+_STRATEGY_LABELS: dict[str, str] = {
+    "ai_scratch": "抓挠邻近",
+    "single_day_dogs": "单日全犬",
+    "per_dog_month": "全月配额",
+    "zero_scratch_act": "零检盲区",
+    "active_random": "活跃随机",
+}
+
+_RAW_IMU_RE = re.compile(r"multicam_(\d{8})_(\d{2})(\d{4})(\d{3})_.*imu(\d+)_raw\.csv$", re.I)
+_RAW_MP4_RE = re.compile(r"multicam_(\d{8})_(\d{2})(\d{4})(\d{3})_(cam\d+)(?:_imu\d+)?_raw\.mp4$", re.I)
+
+
+async def _query_dog_sizes_and_bad_videos(db: AsyncSession, month: str) -> tuple[dict[str, str], set[str]]:
+    dog_rows = (await db.execute(text("SELECT name, size FROM dogs"))).all()
+    dog_size = {str(r[0]).strip(): str(r[1] or "?").strip() for r in dog_rows}
+
+    ym_parts = month.split("-")
+    like_prefix = f"%data_raw/{int(ym_parts[0])}_{int(ym_parts[1])}_%" if len(ym_parts) == 2 and ym_parts[0].isdigit() and ym_parts[1].isdigit() else "%data_raw/%"
+    bad_rows = (await db.execute(text(
+        "SELECT path FROM video_checks WHERE (verdict != 'ok' OR duration_sec < 1800) AND path LIKE :lp"
+    ), {"lp": like_prefix})).all()
+    bad_names = {Path(str(r[0])).name for r in bad_rows if r[0]}
+    return dog_size, bad_names
+
+
+def _scan_day_media_hours(date_str: str, site: str, bad_names: set[str]) -> tuple[set[tuple[int, int]], set[tuple[int, int]]]:
+    """扫描单日原始目录，返回具备完整录像 (>=18MB) 的 (cam_num, hour) 与具备原始波形 (>=80KB) 的 (imu_num, hour)。"""
+    dpath = svc._day_dir_for(date_str, site)
+    cam_hrs: set[tuple[int, int]] = set()
+    imu_hrs: set[tuple[int, int]] = set()
+    if not dpath or not dpath.exists():
+        return cam_hrs, imu_hrs
+    try:
+        import os
+        with os.scandir(dpath) as it:
+            for entry in it:
+                nm = entry.name
+                nl = nm.lower()
+                if nl.endswith("_raw.mp4"):
+                    if nm in bad_names:
+                        continue
+                    mv = _RAW_MP4_RE.search(nm)
+                    if not mv:
+                        continue
+                    try:
+                        sz = entry.stat().st_size
+                    except Exception:
+                        continue
+                    # 排除黑屏断联占位（~4.6MB/h）与空壳损坏文件
+                    if sz < 18_000_000:
+                        continue
+                    hr = int(mv.group(2))
+                    mm = int(mv.group(3)[:2])
+                    cnum_s = mv.group(5)[3:]
+                    if not cnum_s.isdigit():
+                        continue
+                    cnum = int(cnum_s)
+                    if mm <= 30:
+                        cam_hrs.add((cnum, hr))
+                    if mm >= 35 and hr + 1 < 24:
+                        cam_hrs.add((cnum, hr + 1))
+                elif nl.endswith("_raw.csv"):
+                    mi = _RAW_IMU_RE.search(nm)
+                    if not mi:
+                        continue
+                    try:
+                        sz = entry.stat().st_size
+                    except Exception:
+                        continue
+                    if sz < 80_000:
+                        continue
+                    hr = int(mi.group(2))
+                    mm = int(mi.group(3)[:2])
+                    inum = int(mi.group(5))
+                    if mm <= 30:
+                        imu_hrs.add((inum, hr))
+                    if mm >= 35 and hr + 1 < 24:
+                        imu_hrs.add((inum, hr + 1))
+    except Exception:
+        pass
+    return cam_hrs, imu_hrs
+
+
+def _build_month_pool_sync(month: str, bad_names: set[str], dog_size: dict[str, str]) -> list[dict[str, Any]]:
+    """构建指定月份全部正采可播候选小时池（带磁盘缓存，二次读取 <5ms）。"""
+    files = sorted(_CACHE_DIR.glob(f"{month}-*_srv:edge_m2m_16s_3ax_ssl_best@viterbi_strict_bridge_short*.json"))
+    sig = f"v3:{month}:{len(files)}:{max((int(f.stat().st_mtime_ns) for f in files), default=0)}:{len(bad_names)}"
+    pool_cache = _META_DIR / f"sample_pool_v3_{month}.json"
+    if pool_cache.is_file():
+        try:
+            cached = json.loads(pool_cache.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and cached.get("sig") == sig and isinstance(cached.get("items"), list):
+                items = cached["items"]
+                for it in items:
+                    it["size"] = dog_size.get(it["dog_name"], it.get("size") or "?")
+                return items
+        except Exception:
+            pass
+
+    raw_pool: list[dict[str, Any]] = []
+    media_cache: dict[tuple[str, str], tuple[set[tuple[int, int]], set[tuple[int, int]]]] = {}
+
+    for fp in files:
+        try:
+            d = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        dt, site = d.get("date"), d.get("site")
+        if not dt or not site:
+            continue
+        if (dt, site) not in media_cache:
+            media_cache[(dt, site)] = _scan_day_media_hours(dt, site, bad_names)
+        cam_hrs, imu_hrs = media_cache[(dt, site)]
+        if not cam_hrs or not imu_hrs:
+            continue
+
+        for dog in (d.get("dogs") or []):
+            name = dog.get("dog_name")
+            if not name:
+                continue
+            evs = dog.get("events") or []
+            if not evs:
+                continue
+
+            # 统计每小时各行为时长、抓挠次数与佩戴的 IMU 编号
+            hr_worn: dict[int, float] = {}
+            hr_act: dict[int, float] = {}
+            hr_sc_cnt: dict[int, int] = {}
+            hr_sc_s: dict[int, float] = {}
+            hr_imus: dict[int, set[int]] = {}
+            day_imus: set[int] = set()
+
+            for e in evs:
+                ts = e.get("start_ts")
+                if not ts:
+                    continue
+                cid = e.get("class_id")
+                dur = float(e.get("duration_s") or 0.0)
+                hr = datetime.fromtimestamp(float(ts), _TZ_CN).hour
+                si = e.get("source_imu")
+                if si:
+                    for m_i in _IMU_ROOM_RE.findall(si):
+                        inum = int(m_i)
+                        day_imus.add(inum)
+                        hr_imus.setdefault(hr, set()).add(inum)
+                if cid in (1, 2, 3):
+                    hr_worn[hr] = hr_worn.get(hr, 0.0) + dur
+                if cid in (2, 3):
+                    hr_act[hr] = hr_act.get(hr, 0.0) + dur
+                if cid == 3:
+                    hr_sc_cnt[hr] = hr_sc_cnt.get(hr, 0) + 1
+                    hr_sc_s[hr] = hr_sc_s.get(hr, 0.0) + dur
+
+            for hr, worn_s in sorted(hr_worn.items()):
+                # 至少半小时有效佩戴数据
+                if worn_s < 1800:
+                    continue
+                imus_here = hr_imus.get(hr) or day_imus
+                if not imus_here or not any((inum, hr) in imu_hrs for inum in imus_here):
+                    continue
+                # 校验对应房间/场地摄像头录像存在且非断联黑屏
+                if site == "yingpeng":
+                    cam_ok = any((c, hr) in cam_hrs for c in (1, 2, 3))
+                else:
+                    rooms = {_imu_to_room(f"IMU{inum}") for inum in imus_here}
+                    rooms.discard(None)
+                    if rooms:
+                        # 室内 1..3 在 pc1，4..6 在 pc2（兼容单机内部 USB 序号映射兑换）
+                        cam_ok = False
+                        for rm in rooms:
+                            grp = (1, 2, 3) if rm in (1, 2, 3) else (4, 5, 6)
+                            if (rm, hr) in cam_hrs or sum(1 for c in grp if (c, hr) in cam_hrs) >= 2:
+                                cam_ok = True
+                                break
+                    else:
+                        cam_ok = any(h == hr for (_c, h) in cam_hrs)
+                if not cam_ok:
+                    continue
+
+                raw_pool.append({
+                    "id": f"{dt}_{site}_{name}_{hr:02d}",
+                    "date": dt,
+                    "site": site,
+                    "dog_name": name,
+                    "size": dog_size.get(name, "?"),
+                    "hour": hr,
+                    "worn_s": round(worn_s, 1),
+                    "act_s": round(hr_act.get(hr, 0.0), 1),
+                    "ai_scratch_cnt": int(hr_sc_cnt.get(hr, 0)),
+                    "ai_scratch_s": round(hr_sc_s.get(hr, 0.0), 1),
+                })
+
+    try:
+        _META_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = pool_cache.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"sig": sig, "items": raw_pool}, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(pool_cache)
+    except Exception:
+        pass
+    return raw_pool
+
+
+@router.get("/sample-pool-stats")
+async def get_sample_pool_stats(
+    month: str = Query(default="2026-12"),
+    db: AsyncSession = Depends(get_db),
+    _user=Depends(get_current_user),
+):
+    """获取当月盲标候选池全维统计（各犬可抽小时数、各日期在采犬数、AI抓挠时段分布），供多策略随机抽样面板实时预览。"""
+    dog_size, bad_names = await _query_dog_sizes_and_bad_videos(db, month)
+
+    def _stats_sync():
+        pool = _build_month_pool_sync(month, bad_names, dog_size)
+        slots = _load_slots_sync()
+        existing_ids = {s["id"] for s in slots}
+        month_slots = [s for s in slots if str(s.get("date") or "").startswith(month)]
+
+        by_dog_existing: dict[str, list[dict[str, Any]]] = {}
+        for s in month_slots:
+            by_dog_existing.setdefault(s.get("dog_name", ""), []).append(s)
+
+        avail = [it for it in pool if it["id"] not in existing_ids]
+        all_dates = sorted({it["date"] for it in pool})
+        recent_cutoff = all_dates[-7] if len(all_dates) >= 7 else (all_dates[0] if all_dates else "")
+
+        dog_map: dict[str, dict[str, Any]] = {}
+        for it in pool:
+            nm = it["dog_name"]
+            rec = dog_map.get(nm)
+            if rec is None:
+                ex = by_dog_existing.get(nm, [])
+                rec = {
+                    "dog_name": nm,
+                    "site": it["site"],
+                    "size": it.get("size") or dog_size.get(nm, "?"),
+                    "dates": set(),
+                    "recent_hours": 0,
+                    "valid_hours": 0,
+                    "avail_hours": 0,
+                    "scratch_ge1_hours": 0,
+                    "scratch_ge2_hours": 0,
+                    "zero_scratch_act_hours": 0,
+                    "existing_total": len(ex),
+                    "existing_done": sum(1 for x in ex if x.get("completed")),
+                }
+                dog_map[nm] = rec
+            rec["dates"].add(it["date"])
+            rec["valid_hours"] += 1
+            if recent_cutoff and it["date"] >= recent_cutoff:
+                rec["recent_hours"] += 1
+            if it["id"] not in existing_ids:
+                rec["avail_hours"] += 1
+                if it["ai_scratch_cnt"] >= 1:
+                    rec["scratch_ge1_hours"] += 1
+                if it["ai_scratch_cnt"] >= 2:
+                    rec["scratch_ge2_hours"] += 1
+                if it["ai_scratch_cnt"] == 0 and it["act_s"] >= 600:
+                    rec["zero_scratch_act_hours"] += 1
+
+        dogs_list = []
+        for rec in dog_map.values():
+            dts = sorted(rec.pop("dates"))
+            rec["active_days"] = len(dts)
+            rec["last_date"] = dts[-1] if dts else ""
+            dogs_list.append(rec)
+
+        # 选出近 7 天仍活跃的主力犬（最多 10 只：狗场 6 间 + 影棚 4 只）作为默认 10 犬集合
+        ranked_recent = sorted(dogs_list, key=lambda x: (-x["recent_hours"], -x["active_days"], x["site"], x["dog_name"]))
+        main10_names = {x["dog_name"] for x in ranked_recent[:10] if x["recent_hours"] > 0} or {x["dog_name"] for x in ranked_recent[:10]}
+        for rec in dogs_list:
+            rec["is_main10"] = rec["dog_name"] in main10_names
+        dogs_list.sort(key=lambda x: (0 if x["is_main10"] else 1, x["site"], -x["active_days"], x["dog_name"]))
+
+        date_map: dict[str, dict[str, Any]] = {}
+        for it in pool:
+            dt = it["date"]
+            dr = date_map.get(dt)
+            if dr is None:
+                dr = {"date": dt, "dogs": set(), "sites": set(), "valid_hours": 0, "avail_hours": 0, "scratch_hours": 0}
+                date_map[dt] = dr
+            dr["dogs"].add(it["dog_name"])
+            dr["sites"].add(it["site"])
+            dr["valid_hours"] += 1
+            if it["id"] not in existing_ids:
+                dr["avail_hours"] += 1
+                if it["ai_scratch_cnt"] >= 1:
+                    dr["scratch_hours"] += 1
+
+        dates_list = []
+        for dr in sorted(date_map.values(), key=lambda x: x["date"], reverse=True):
+            dset = sorted(dr.pop("dogs"))
+            sset = sorted(dr.pop("sites"))
+            dr["dog_count"] = len(dset)
+            dr["dog_names"] = dset
+            dr["sites"] = sset
+            dates_list.append(dr)
+
+        return {
+            "month": month,
+            "total_pool_hours": len(pool),
+            "avail_hours": len(avail),
+            "scratch_ge1_hours": sum(1 for x in avail if x["ai_scratch_cnt"] >= 1),
+            "scratch_ge2_hours": sum(1 for x in avail if x["ai_scratch_cnt"] >= 2),
+            "scratch_ge3_hours": sum(1 for x in avail if x["ai_scratch_cnt"] >= 3),
+            "zero_scratch_act_hours": sum(1 for x in avail if x["ai_scratch_cnt"] == 0 and x["act_s"] >= 600),
+            "night_hours": sum(1 for x in avail if x["hour"] >= 22 or x["hour"] < 8),
+            "dogs": dogs_list,
+            "dates": dates_list,
+        }
+
+    data = await asyncio.to_thread(_stats_sync)
+    return ok(data)
+
+
+class ClearUnstartedIn(BaseModel):
+    month: str | None = None
+    date: str | None = None
+
+
+@router.post("/slots/clear-unstarted")
+async def clear_unstarted_slots(body: ClearUnstartedIn, _user=Depends(get_current_user)):
+    """安全清空尚未标注任何片段的待盲标任务（已完标或已标 ≥1 段的数据绝不删除）。"""
+    def _clear():
+        slots = _load_slots_sync()
+        kept = []
+        removed = 0
+        for s in slots:
+            has_work = bool(s.get("completed")) or len(s.get("segments") or []) > 0
+            match_scope = True
+            if body.date and s.get("date") != body.date:
+                match_scope = False
+            elif body.month and not str(s.get("date") or "").startswith(body.month):
+                match_scope = False
+            if not has_work and match_scope:
+                removed += 1
+            else:
+                kept.append(s)
+        if removed > 0:
+            _save_slots_sync(kept)
+        return removed
+
+    removed_cnt = await asyncio.to_thread(_clear)
+    return ok({"removed_count": removed_cnt})
+
+
+def _match_day_part(hr: int, day_part: str) -> bool:
+    if day_part == "day":
+        return 8 <= hr <= 21
+    if day_part == "night":
+        return hr >= 22 or hr < 8
+    return True
+
+
+def _pick_for_dog_with_mix(items: list[dict[str, Any]], k: int, mix_mode: str, spread_dates: bool = True) -> list[dict[str, Any]]:
+    """为单只狗按策略抽取 k 个时段；spread_dates=True 时优先分散到不同日期避免扎堆同一天。"""
+    if k <= 0 or not items:
+        return []
+
+    def _diverse_take(pool_sub: list[dict[str, Any]], n: int, used_ids: set[str], used_dates: set[str]) -> list[dict[str, Any]]:
+        rem = [x for x in pool_sub if x["id"] not in used_ids]
+        random.shuffle(rem)
+        if not spread_dates:
+            picked = rem[:n]
+            for p in picked:
+                used_ids.add(p["id"])
+            return picked
+        out: list[dict[str, Any]] = []
+        # 第一轮：优先挑尚未抽过日期的时段
+        for x in rem:
+            if len(out) >= n:
+                break
+            if x["date"] not in used_dates:
+                out.append(x)
+                used_ids.add(x["id"])
+                used_dates.add(x["date"])
+        # 第二轮：若日期不够再从剩余随机补齐
+        if len(out) < n:
+            for x in rem:
+                if len(out) >= n:
+                    break
+                if x["id"] not in used_ids:
+                    out.append(x)
+                    used_ids.add(x["id"])
+        return out
+
+    used_ids: set[str] = set()
+    used_dates: set[str] = set()
+    with_sc = [x for x in items if x["ai_scratch_cnt"] >= 1]
+    active_other = [x for x in items if x["ai_scratch_cnt"] == 0 and x["act_s"] >= 450]
+    rest_other = [x for x in items if x["ai_scratch_cnt"] == 0 and x["act_s"] < 450]
+
+    if mix_mode == "ai_scratch":
+        res = _diverse_take(with_sc, k, used_ids, used_dates)
+        if len(res) < k:
+            res += _diverse_take(active_other + rest_other, k - len(res), used_ids, used_dates)
+        return res
+
+    if mix_mode == "stratified":
+        # 均衡分层：约一半（向上取整）抽含 AI 抓挠时段（查簇状邻近漏检），另一半抽无抓挠活跃时段（查纯漏检盲区）
+        n_sc = (k + 1) // 2
+        res = _diverse_take(with_sc, n_sc, used_ids, used_dates)
+        if len(res) < k:
+            res += _diverse_take(active_other, k - len(res), used_ids, used_dates)
+        if len(res) < k:
+            res += _diverse_take(with_sc + rest_other, k - len(res), used_ids, used_dates)
+        return res
+
+    # unbiased: 纯随机（优先保证佩戴且非纯死静 act_s >= 300，不足再兜底全部正采时段）
+    prim = [x for x in items if x["act_s"] >= 300]
+    res = _diverse_take(prim, k, used_ids, used_dates)
+    if len(res) < k:
+        res += _diverse_take(items, k - len(res), used_ids, used_dates)
+    return res
+
+
+def _stratified_round_robin_by_dog(cands: list[dict[str, Any]], k: int) -> list[dict[str, Any]]:
+    """按狗狗轮转均匀抽取 k 条，避免随机全落到同一只高频抓挠狗身上。"""
+    if k <= 0 or not cands:
+        return []
+    by_dog: dict[str, list[dict[str, Any]]] = {}
+    for x in cands:
+        by_dog.setdefault(x["dog_name"], []).append(x)
+    dog_keys = list(by_dog.keys())
+    random.shuffle(dog_keys)
+    for dk in dog_keys:
+        random.shuffle(by_dog[dk])
+    chosen: list[dict[str, Any]] = []
+    idx = 0
+    while len(chosen) < k:
+        progressed = False
+        for dk in dog_keys:
+            arr = by_dog[dk]
+            if idx < len(arr):
+                chosen.append(arr[idx])
+                progressed = True
+                if len(chosen) >= k:
+                    break
+        if not progressed:
+            break
+        idx += 1
+    return chosen
+
+
 class SampleSlotsIn(BaseModel):
-    count: int = Field(default=3, ge=1, le=5)
+    strategy: str = Field(default="active_random")
+    month: str = Field(default="2026-12")
+    count: int = Field(default=3, ge=1, le=80)
+    hours_per_dog: int = Field(default=3, ge=1, le=8)
+    quota_mode: str = Field(default="top_up")          # "top_up" (补齐至每狗 N 小时) | "add" (每狗新增 N 小时)
+    dog_mix_mode: str = Field(default="stratified")    # "stratified" | "ai_scratch" | "unbiased"
+    min_ai_scratches: int = Field(default=2, ge=1, le=30)
+    target_date: str | None = Field(default=None)      # single_day_dogs 指定某天；空=自动挑满编日
+    site: str = Field(default="all")                   # "all" | "bolangwang" | "yingpeng"
+    dogs: list[str] = Field(default_factory=list)
+    day_part: str = Field(default="all")               # "all" | "day" | "night"
 
 
 @router.post("/slots/sample")
 async def sample_new_slots(body: SampleSlotsIn, db: AsyncSession = Depends(get_db), _user=Depends(get_current_user)):
-    """从已有正常录像 (video_checks='ok') 的高活跃白天时段里随机抽取新盲标任务。"""
-    dog_rows = (await db.execute(text("SELECT name, size FROM dogs"))).all()
-    dog_size = {str(r[0]).strip(): str(r[1] or "?").strip() for r in dog_rows}
-
-    vc_rows = (await db.execute(text(
-        "SELECT path, duration_sec FROM video_checks WHERE verdict='ok' AND path LIKE '%2026_12_%' AND duration_sec >= 2400"
-    ))).all()
-    pat = re.compile(r"data_raw/(\d{4})_(\d{1,2})_(\d{1,2})_([a-z]+)/multicam_(\d{8})_(\d{2})\d+_(cam\d+)(?:_imu\d+)?_raw\.mp4")
-    ok_hours: set[tuple[str, str, int]] = set()
-    for p, _dur in vc_rows:
-        m = pat.search(str(p))
-        if not m:
-            continue
-        dt = f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
-        ok_hours.add((dt, m.group(4), int(m.group(6))))
+    """多策略智能随机抽样：支持 AI抓挠邻近抽样、单日全犬抽样、全月10犬配额抽样、零抓挠活跃盲区抽样、常规无偏随机。"""
+    dog_size, bad_names = await _query_dog_sizes_and_bad_videos(db, body.month)
 
     def _pick():
         slots = _load_slots_sync()
         existing = {s["id"] for s in slots}
-        files = sorted(_CACHE_DIR.glob("2026-12-*_srv:edge_m2m_16s_3ax_ssl_best@viterbi_strict_bridge_short*.json"))
-        sig = f"{len(files)}:{max((int(f.stat().st_mtime_ns) for f in files), default=0)}"
-        pool_cache = _META_DIR / "sample_pool_cache.json"
-        raw_pool: list[dict[str, Any]] | None = None
-        if pool_cache.is_file():
-            try:
-                cached = json.loads(pool_cache.read_text(encoding="utf-8"))
-                if isinstance(cached, dict) and cached.get("sig") == sig and isinstance(cached.get("items"), list):
-                    raw_pool = cached["items"]
-            except Exception:
-                raw_pool = None
+        pool = _build_month_pool_sync(body.month, bad_names, dog_size)
 
-        if raw_pool is None:
-            raw_pool = []
-            for fp in files:
-                try:
-                    d = json.loads(fp.read_text(encoding="utf-8"))
-                except Exception:
-                    continue
-                dt, site = d.get("date"), d.get("site")
-                for dog in (d.get("dogs") or []):
-                    name = dog.get("dog_name")
-                    by_hr: dict[int, float] = {}
-                    for e in (dog.get("events") or []):
-                        ts = e.get("start_ts")
-                        if not ts:
-                            continue
-                        hr = datetime.fromtimestamp(ts, _TZ_CN).hour
-                        if 8 <= hr <= 21 and e.get("class_id") in (2, 3):
-                            by_hr[hr] = by_hr.get(hr, 0.0) + float(e.get("duration_s") or 0)
-                    for hr, act_s in by_hr.items():
-                        if act_s >= 900:
-                            raw_pool.append({
-                                "id": f"{dt}_{site}_{name}_{hr:02d}",
-                                "date": dt, "site": site, "dog_name": name, "hour": hr,
-                            })
-            try:
-                _META_DIR.mkdir(parents=True, exist_ok=True)
-                tmp = pool_cache.with_suffix(".tmp")
-                tmp.write_text(json.dumps({"sig": sig, "items": raw_pool}, ensure_ascii=False), encoding="utf-8")
-                tmp.replace(pool_cache)
-            except Exception:
-                pass
-
-        cands = []
-        for it in raw_pool:
-            sid = it["id"]
-            if sid in existing or (it["date"], it["site"], it["hour"]) not in ok_hours:
+        # 基础过滤（去重 + 场地 + 白天/夜间 + 指定犬只）
+        dog_filter = {x.strip() for x in (body.dogs or []) if x and x.strip()}
+        avail = []
+        for it in pool:
+            if it["id"] in existing:
                 continue
-            cands.append({
-                "id": sid, "date": it["date"], "site": it["site"],
-                "dog_name": it["dog_name"], "size": dog_size.get(it["dog_name"], "?"), "hour": it["hour"],
-            })
-        random.shuffle(cands)
-        chosen = cands[:body.count]
-        now = datetime.now(_TZ_CN).isoformat(timespec="seconds")
-        for c in chosen:
-            slots.append({
-                **c, "completed": False, "completed_by": None, "completed_at": None,
-                "segments": [], "created_at": now,
-            })
-        _save_slots_sync(slots)
-        return chosen
+            if body.site not in ("", "all") and it["site"] != body.site:
+                continue
+            if not _match_day_part(int(it["hour"]), body.day_part):
+                continue
+            if dog_filter and it["dog_name"] not in dog_filter:
+                continue
+            avail.append(it)
 
-    added = await asyncio.to_thread(_pick)
-    return ok({"added": added, "added_count": len(added)})
+        strategy = (body.strategy or "active_random").strip()
+        label = _STRATEGY_LABELS.get(strategy, "随机抽样")
+        chosen_raw: list[dict[str, Any]] = []
+        picked_date_info: str | None = None
+
+        if strategy == "ai_scratch":
+            min_sc = max(1, int(body.min_ai_scratches))
+            sub = [x for x in avail if x["ai_scratch_cnt"] >= min_sc]
+            chosen_raw = _stratified_round_robin_by_dog(sub, body.count)
+            label = f"抓挠邻近(≥{min_sc})"
+
+        elif strategy == "zero_scratch_act":
+            sub = [x for x in avail if x["ai_scratch_cnt"] == 0 and x["act_s"] >= 600]
+            chosen_raw = _stratified_round_robin_by_dog(sub, body.count)
+            label = "零检盲区"
+
+        elif strategy == "single_day_dogs":
+            t_date = (body.target_date or "").strip()
+            if not t_date or t_date == "auto":
+                # 自动从在采狗数最多（前 20% 高覆盖日）里随机挑一天
+                by_dt: dict[str, set[str]] = {}
+                by_dt_cnt: dict[str, int] = {}
+                for x in avail:
+                    by_dt.setdefault(x["date"], set()).add(x["dog_name"])
+                    by_dt_cnt[x["date"]] = by_dt_cnt.get(x["date"], 0) + 1
+                if by_dt:
+                    max_dogs = max(len(v) for v in by_dt.values())
+                    rich_days = [
+                        dt for dt, dset in by_dt.items()
+                        if len(dset) >= max(1, max_dogs - 1) and by_dt_cnt[dt] >= len(dset) * min(2, body.hours_per_dog)
+                    ] or [dt for dt, dset in by_dt.items() if len(dset) == max_dogs]
+                    t_date = random.choice(rich_days)
+            picked_date_info = t_date
+            if t_date:
+                day_items = [x for x in avail if x["date"] == t_date]
+                by_dog: dict[str, list[dict[str, Any]]] = {}
+                for x in day_items:
+                    by_dog.setdefault(x["dog_name"], []).append(x)
+                for _dog_nm, d_items in sorted(by_dog.items()):
+                    chosen_raw.extend(_pick_for_dog_with_mix(d_items, body.hours_per_dog, body.dog_mix_mode, spread_dates=False))
+            label = f"单日全犬({body.hours_per_dog}h/犬)"
+
+        elif strategy == "per_dog_month":
+            # 若前端未显式传 dogs，则自动取近 7 天活跃的主力 10 只狗
+            target_dogs = set(dog_filter)
+            if not target_dogs:
+                all_dates = sorted({x["date"] for x in pool})
+                cutoff = all_dates[-7] if len(all_dates) >= 7 else (all_dates[0] if all_dates else "")
+                rec_cnt: dict[str, int] = {}
+                tot_cnt: dict[str, int] = {}
+                for x in pool:
+                    if body.site not in ("", "all") and x["site"] != body.site:
+                        continue
+                    nm = x["dog_name"]
+                    tot_cnt[nm] = tot_cnt.get(nm, 0) + 1
+                    if cutoff and x["date"] >= cutoff:
+                        rec_cnt[nm] = rec_cnt.get(nm, 0) + 1
+                ranked = sorted(tot_cnt.keys(), key=lambda nm: (-rec_cnt.get(nm, 0), -tot_cnt.get(nm, 0), nm))
+                target_dogs = {nm for nm in ranked[:10] if rec_cnt.get(nm, 0) > 0} or set(ranked[:10])
+
+            existing_by_dog: dict[str, int] = {}
+            for s in slots:
+                if str(s.get("date") or "").startswith(body.month):
+                    nm = s.get("dog_name", "")
+                    existing_by_dog[nm] = existing_by_dog.get(nm, 0) + 1
+
+            by_dog_avail: dict[str, list[dict[str, Any]]] = {}
+            for x in avail:
+                if x["dog_name"] in target_dogs:
+                    by_dog_avail.setdefault(x["dog_name"], []).append(x)
+
+            for nm in sorted(target_dogs):
+                need = max(0, body.hours_per_dog - existing_by_dog.get(nm, 0)) if body.quota_mode == "top_up" else body.hours_per_dog
+                if need <= 0:
+                    continue
+                chosen_raw.extend(_pick_for_dog_with_mix(by_dog_avail.get(nm, []), need, body.dog_mix_mode, spread_dates=True))
+            label = f"全月配额({body.hours_per_dog}h/犬)"
+
+        else:
+            # active_random (无偏基线：白天默认 act_s>=900；夜间睡眠模式允许睡眠/微动 worn_s>=2400)
+            if body.day_part == "night":
+                sub = [x for x in avail if x["worn_s"] >= 2400]
+                label = "夜间随机"
+            else:
+                # 兼容原 "再随机抽 3 小时" 按钮：若未显式指定 day_part=="all"，保持高活跃 >=900s
+                sub = [x for x in avail if x["act_s"] >= 900]
+                if len(sub) < body.count:
+                    sub = [x for x in avail if x["act_s"] >= 300]
+                label = "活跃随机"
+            chosen_raw = _stratified_round_robin_by_dog(sub, body.count)
+
+        now = datetime.now(_TZ_CN).isoformat(timespec="seconds")
+        added_slots = []
+        for it in chosen_raw:
+            item = {
+                "id": it["id"],
+                "date": it["date"],
+                "site": it["site"],
+                "dog_name": it["dog_name"],
+                "size": dog_size.get(it["dog_name"], it.get("size") or "?"),
+                "hour": int(it["hour"]),
+                "sample_mode": strategy,
+                "sample_label": label,
+                "completed": False,
+                "completed_by": None,
+                "completed_at": None,
+                "segments": [],
+                "created_at": now,
+            }
+            slots.append(item)
+            added_slots.append(item)
+        if added_slots:
+            _save_slots_sync(slots)
+        return {
+            "added": added_slots,
+            "added_count": len(added_slots),
+            "strategy": strategy,
+            "sample_label": label,
+            "picked_date": picked_date_info,
+            "dogs_added": len({x["dog_name"] for x in added_slots}),
+        }
+
+    res = await asyncio.to_thread(_pick)
+    return ok(res)
 
 
 def _eval_sync(slots: list[dict[str, Any]], include_partial: bool) -> dict[str, Any]:

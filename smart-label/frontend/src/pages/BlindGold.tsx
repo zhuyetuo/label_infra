@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Alert, Button, Card, Empty, Modal, Popconfirm, Segmented, Space, Table, Tag, Tooltip, Typography, message, theme,
+  Alert, Button, Card, Empty, InputNumber, Modal, Popconfirm, Segmented, Select, Space, Table, Tag, Tooltip, Typography, message, theme,
 } from "antd";
 import {
   ArrowLeftOutlined, BarChartOutlined, CheckCircleOutlined, DeleteOutlined,
@@ -29,7 +29,50 @@ interface BlindSlot {
   completed: boolean;
   completed_by?: string | null;
   completed_at?: string | null;
+  sample_mode?: string;
+  sample_label?: string;
   segments: BlindSegment[];
+}
+
+type SampleStrategy = "ai_scratch" | "single_day_dogs" | "per_dog_month" | "zero_scratch_act" | "active_random";
+
+interface PoolDogStat {
+  dog_name: string;
+  site: string;
+  size: string;
+  active_days: number;
+  last_date: string;
+  is_main10: boolean;
+  valid_hours: number;
+  avail_hours: number;
+  scratch_ge1_hours: number;
+  scratch_ge2_hours: number;
+  zero_scratch_act_hours: number;
+  existing_total: number;
+  existing_done: number;
+}
+
+interface PoolDateStat {
+  date: string;
+  dog_count: number;
+  dog_names: string[];
+  sites: string[];
+  valid_hours: number;
+  avail_hours: number;
+  scratch_hours: number;
+}
+
+interface PoolStatsResp {
+  month: string;
+  total_pool_hours: number;
+  avail_hours: number;
+  scratch_ge1_hours: number;
+  scratch_ge2_hours: number;
+  scratch_ge3_hours: number;
+  zero_scratch_act_hours: number;
+  night_hours: number;
+  dogs: PoolDogStat[];
+  dates: PoolDateStat[];
 }
 
 interface SlotVideo {
@@ -90,11 +133,27 @@ export default function BlindGold() {
   const autoOpenedRef = useRef<string | null>(null);
 
   const [slots, setSlots] = useState<BlindSlot[]>([]);
-  const [summary, setSummary] = useState({ total: 0, completed: 0, pending: 0, segments_total: 0 });
+  const [summary, setSummary] = useState({ total: 0, completed: 0, pending: 0, unstarted: 0, dogs_covered: 0, segments_total: 0 });
   const [loading, setLoading] = useState(false);
   const [month, setMonth] = useState(() => searchParams.get("month") || "2026-12");
   const [selectedDate, setSelectedDate] = useState<string>(() => searchParams.get("date") || "");
+  const [selectedDog, setSelectedDog] = useState<string>("");
   const [sampling, setSampling] = useState(false);
+
+  // 多策略随机抽样弹窗状态
+  const [sampleOpen, setSampleOpen] = useState(false);
+  const [poolLoading, setPoolLoading] = useState(false);
+  const [poolStats, setPoolStats] = useState<PoolStatsResp | null>(null);
+  const [strategy, setStrategy] = useState<SampleStrategy>("ai_scratch");
+  const [sampleCount, setSampleCount] = useState<number>(5);
+  const [minAiScratches, setMinAiScratches] = useState<number>(2);
+  const [hoursPerDog, setHoursPerDog] = useState<number>(3);
+  const [quotaMode, setQuotaMode] = useState<"top_up" | "add">("top_up");
+  const [dogMixMode, setDogMixMode] = useState<"stratified" | "ai_scratch" | "unbiased">("stratified");
+  const [targetDate, setTargetDate] = useState<string>("auto");
+  const [sampleSite, setSampleSite] = useState<"all" | "bolangwang" | "yingpeng">("all");
+  const [dayPart, setDayPart] = useState<"all" | "day" | "night">("all");
+  const [pickedDogs, setPickedDogs] = useState<string[]>([]);
 
   // 盲标播放器弹窗
   const [openSlot, setOpenSlot] = useState<BlindSlot | null>(null);
@@ -179,7 +238,7 @@ export default function BlindGold() {
     try {
       const r = await request.get<never, { slots: BlindSlot[]; summary: typeof summary }>("/blind-gold/slots");
       setSlots(r.slots || []);
-      setSummary(r.summary || { total: 0, completed: 0, pending: 0, segments_total: 0 });
+      setSummary(r.summary || { total: 0, completed: 0, pending: 0, unstarted: 0, dogs_covered: 0, segments_total: 0 });
     } catch {
       message.error("加载盲标黄金集失败");
     } finally {
@@ -220,16 +279,84 @@ export default function BlindGold() {
     setSelectedDate("");
   };
 
-  const sampleBatch = async () => {
+  const loadPoolStats = useCallback(async (targetMonth: string) => {
+    setPoolLoading(true);
+    try {
+      const r = await request.get<never, PoolStatsResp>(`/blind-gold/sample-pool-stats?month=${encodeURIComponent(targetMonth)}`);
+      setPoolStats(r);
+      setPickedDogs((prev) => {
+        const validSet = new Set((r.dogs || []).map((d) => d.dog_name));
+        const kept = prev.filter((nm) => validSet.has(nm));
+        if (kept.length > 0) return kept;
+        const main10 = (r.dogs || []).filter((d) => d.is_main10).map((d) => d.dog_name);
+        return main10.length > 0 ? main10 : (r.dogs || []).map((d) => d.dog_name);
+      });
+    } catch {
+      message.error("加载当月可抽样数据池失败");
+    } finally {
+      setPoolLoading(false);
+    }
+  }, []);
+
+  const openSampleModal = () => {
+    setSampleOpen(true);
+    void loadPoolStats(month);
+  };
+
+  const submitSample = async () => {
+    if (strategy === "per_dog_month" && pickedDogs.length === 0) {
+      message.warning("请至少勾选 1 只狗狗");
+      return;
+    }
     setSampling(true);
     try {
-      const r = await request.post<never, { added_count: number }>("/blind-gold/slots/sample", { count: 3 });
-      message.success(r.added_count > 0 ? `已随机抽取 ${r.added_count} 个新盲标时段` : "暂无新的未抽取高活跃时段");
+      const payload = {
+        strategy,
+        month,
+        count: sampleCount,
+        hours_per_dog: hoursPerDog,
+        quota_mode: quotaMode,
+        dog_mix_mode: dogMixMode,
+        min_ai_scratches: minAiScratches,
+        target_date: strategy === "single_day_dogs" ? targetDate : null,
+        site: sampleSite,
+        dogs: strategy === "per_dog_month" ? pickedDogs : [],
+        day_part: dayPart,
+      };
+      const r = await request.post<never, {
+        added_count: number;
+        sample_label?: string;
+        picked_date?: string | null;
+        dogs_added?: number;
+      }>("/blind-gold/slots/sample", payload);
+      if (r.added_count > 0) {
+        const extra = r.picked_date ? `（日期 ${r.picked_date}，覆盖 ${r.dogs_added || 0} 只狗）` : (r.dogs_added ? `（覆盖 ${r.dogs_added} 只狗）` : "");
+        message.success(`已按「${r.sample_label || "随机抽样"}」新增 ${r.added_count} 小时盲标任务${extra}`);
+        if (strategy === "single_day_dogs" && r.picked_date) {
+          setSelectedDate(r.picked_date);
+        }
+        setSampleOpen(false);
+      } else {
+        message.info("当前筛选条件下暂无新的未抽取时段（可放宽门槛或切换模式）");
+      }
       await loadSlots();
     } catch {
       message.error("随机抽取失败");
     } finally {
       setSampling(false);
+    }
+  };
+
+  const clearUnstartedSlots = async () => {
+    try {
+      const r = await request.post<never, { removed_count: number }>("/blind-gold/slots/clear-unstarted", {
+        month,
+        date: selectedDate || null,
+      });
+      message.success(`已清空 ${r.removed_count} 个未开始标注的待盲标时段`);
+      await loadSlots();
+    } catch {
+      message.error("清空未标任务失败");
     }
   };
 
@@ -307,12 +434,14 @@ export default function BlindGold() {
       setSummary((prev) => {
         const list = slots.map((x) => (x.id === updated.id ? updated : x));
         return {
+          ...prev,
           total: list.length,
           completed: list.filter((x) => x.completed).length,
           pending: list.filter((x) => !x.completed).length,
+          unstarted: list.filter((x) => !x.completed && (!x.segments || x.segments.length === 0)).length,
+          dogs_covered: new Set(list.map((x) => x.dog_name)).size,
           segments_total: list.reduce((a, x) => a + (x.segments?.length || 0), 0),
         };
-        void prev;
       });
       if (completed) {
         message.success("已标记本小时盲标完成！");
@@ -454,7 +583,30 @@ export default function BlindGold() {
     }
   };
 
-  const visibleSlots = selectedDate ? slots.filter((s) => s.date === selectedDate) : slots;
+  const monthSlots = useMemo(() => slots.filter((s) => s.date.startsWith(month)), [slots, month]);
+  const dogCountsInSlots = useMemo(() => {
+    const m = new Map<string, { total: number; done: number; size: string; site: string }>();
+    for (const sl of monthSlots) {
+      const cur = m.get(sl.dog_name) || { total: 0, done: 0, size: sl.size, site: sl.site };
+      cur.total += 1;
+      if (sl.completed) cur.done += 1;
+      m.set(sl.dog_name, cur);
+    }
+    return m;
+  }, [monthSlots]);
+
+  const unstartedInScope = useMemo(() => {
+    const base = selectedDate ? slots.filter((x) => x.date === selectedDate) : monthSlots;
+    return base.filter((x) => !x.completed && (!x.segments || x.segments.length === 0)).length;
+  }, [slots, monthSlots, selectedDate]);
+
+  const visibleSlots = useMemo(() => {
+    return monthSlots.filter((sl) => {
+      if (selectedDate && sl.date !== selectedDate) return false;
+      if (selectedDog && sl.dog_name !== selectedDog) return false;
+      return true;
+    });
+  }, [monthSlots, selectedDate, selectedDog]);
   const activeVid = videos[activeVidIdx] || null;
 
   return (
@@ -468,6 +620,19 @@ export default function BlindGold() {
             <Tag color="gold" style={{ margin: 0 }}>待盲标 {summary.pending}</Tag>
             <Tag color="success" style={{ margin: 0 }}>已完标 {summary.completed}</Tag>
             <Tag color="blue" style={{ margin: 0 }}>已标真抓挠 {summary.segments_total} 段</Tag>
+            <Tooltip
+              title={
+                dogCountsInSlots.size === 0
+                  ? "本月暂未抽取犬只"
+                  : Array.from(dogCountsInSlots.entries())
+                      .map(([nm, v]) => `${nm}: 已完标 ${v.done}/${v.total}h`)
+                      .join(" ｜ ")
+              }
+            >
+              <Tag color="purple" style={{ margin: 0, cursor: "help" }}>
+                覆盖犬只 {dogCountsInSlots.size} 只
+              </Tag>
+            </Tooltip>
           </Space>
         }
         extra={
@@ -475,9 +640,20 @@ export default function BlindGold() {
             <Button size="small" icon={<BarChartOutlined />} type="primary" ghost onClick={() => void runEval()}>
               真 P / R 评测
             </Button>
-            <Button size="small" loading={sampling} onClick={() => void sampleBatch()}>
-              🎲 再随机抽 3 小时
+            <Button size="small" type="primary" loading={sampling} onClick={openSampleModal}>
+              🎲 多策略随机抽样
             </Button>
+            {unstartedInScope > 0 && (
+              <Popconfirm
+                title={`清空${selectedDate ? `${selectedDate}当天` : `${month}本月`}尚未标注的 ${unstartedInScope} 个空时段？`}
+                description="已完成或已标过至少 1 段抓挠的时段会安全保留，不会被删除。"
+                onConfirm={() => void clearUnstartedSlots()}
+              >
+                <Button size="small" danger ghost>
+                  清空未标 ({unstartedInScope})
+                </Button>
+              </Popconfirm>
+            )}
             <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={() => void loadSlots()}>
               刷新
             </Button>
@@ -489,8 +665,22 @@ export default function BlindGold() {
             <Button size="small" icon={<LeftOutlined />} onClick={() => shiftMonth(-1)}>上一月</Button>
             <Tag color="purple" style={{ margin: 0, fontSize: 13, padding: "2px 10px" }}>{month}</Tag>
             <Button size="small" icon={<RightOutlined />} onClick={() => shiftMonth(1)}>下一月</Button>
-            {selectedDate && (
-              <Button size="small" type="link" onClick={() => setSelectedDate("")}>查看全部 ({slots.length})</Button>
+            <Select
+              size="small"
+              allowClear
+              placeholder={`按狗狗筛选 (${dogCountsInSlots.size}只)`}
+              value={selectedDog || undefined}
+              onChange={(v) => setSelectedDog(v || "")}
+              style={{ minWidth: 155 }}
+              options={Array.from(dogCountsInSlots.entries()).map(([nm, v]) => ({
+                value: nm,
+                label: `${nm} (${v.done}/${v.total}h)`,
+              }))}
+            />
+            {(selectedDate || selectedDog) && (
+              <Button size="small" type="link" onClick={() => { setSelectedDate(""); setSelectedDog(""); }}>
+                显示本月全部 ({monthSlots.length})
+              </Button>
             )}
           </Space>
           <Text type="secondary" style={{ fontSize: 12 }}>
@@ -564,11 +754,25 @@ export default function BlindGold() {
           locale={{ emptyText: <Empty description="暂无盲标时段，点击右上角随机抽取" /> }}
           columns={[
             {
-              title: "日期 / 时段", key: "dt", width: 190,
+              title: "日期 / 时段 / 来源", key: "dt", width: 255,
               render: (_: unknown, r) => (
-                <Space size={6}>
+                <Space size={6} wrap>
                   <Text strong>{r.date}</Text>
                   <Tag style={{ margin: 0 }}>{String(r.hour).padStart(2, "0")}:00–{String(r.hour + 1).padStart(2, "0")}:00</Tag>
+                  {r.sample_label && (
+                    <Tag
+                      color={
+                        r.sample_mode === "ai_scratch" ? "volcano"
+                        : r.sample_mode === "per_dog_month" ? "geekblue"
+                        : r.sample_mode === "single_day_dogs" ? "cyan"
+                        : r.sample_mode === "zero_scratch_act" ? "gold"
+                        : "default"
+                      }
+                      style={{ margin: 0, fontSize: 11 }}
+                    >
+                      {r.sample_label}
+                    </Tag>
+                  )}
                 </Space>
               ),
             },
@@ -859,6 +1063,293 @@ export default function BlindGold() {
           >
             本小时已完整看完
           </Button>
+        </div>
+      </Modal>
+
+      {/* 多策略随机抽样弹窗 */}
+      <Modal
+        open={sampleOpen}
+        onCancel={() => setSampleOpen(false)}
+        onOk={() => void submitSample()}
+        confirmLoading={sampling}
+        okText="立即随机抽取"
+        cancelText="取消"
+        width="min(760px, 95vw)"
+        title={`🎲 多策略随机抽样（${month} 正采数据池）`}
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          {/* 5种抽样策略卡片选择 */}
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(215px, 1fr))", gap: 8 }}>
+            {([
+              {
+                key: "ai_scratch" as SampleStrategy,
+                title: "🔥 AI 检出抓挠邻近",
+                desc: "抽 AI 已检出抓挠的小时，高效排查抓挠簇前后遗漏片段",
+                stat: poolStats ? `可抽 ${minAiScratches >= 3 ? poolStats.scratch_ge3_hours : minAiScratches === 2 ? poolStats.scratch_ge2_hours : poolStats.scratch_ge1_hours}h` : "",
+              },
+              {
+                key: "per_dog_month" as SampleStrategy,
+                title: "🐕 全月按犬配额 (10犬×2~5h)",
+                desc: "跨全月对各只狗均匀抽取或补齐 2–5 小时，系统摸底全月漏检",
+                stat: poolStats ? `在采 ${poolStats.dogs.length} 只狗` : "",
+              },
+              {
+                key: "single_day_dogs" as SampleStrategy,
+                title: "📅 单日全犬抽样 (某天每犬2~5h)",
+                desc: "选定某一天（或随机挑满编日），当天全部在采狗每只抽 2–5h",
+                stat: poolStats ? `可选 ${poolStats.dates.length} 天` : "",
+              },
+              {
+                key: "zero_scratch_act" as SampleStrategy,
+                title: "🕵️ AI 零检出但高活跃",
+                desc: "抽 AI 判 0 次抓挠但活动频繁的小时，排查整段全漏盲区",
+                stat: poolStats ? `可抽 ${poolStats.zero_scratch_act_hours}h` : "",
+              },
+              {
+                key: "active_random" as SampleStrategy,
+                title: "🎲 常规无偏随机基线",
+                desc: "不看 AI 预测结果，从正采活跃或夜间睡眠时段纯随机抽取",
+                stat: poolStats ? `总池 ${poolStats.avail_hours}h` : "",
+              },
+            ]).map((item) => {
+              const active = strategy === item.key;
+              return (
+                <div
+                  key={item.key}
+                  onClick={() => setStrategy(item.key)}
+                  style={{
+                    padding: "10px 12px",
+                    borderRadius: 8,
+                    cursor: "pointer",
+                    border: active ? `1.5px solid ${token.colorPrimary}` : `1px solid ${token.colorBorderSecondary}`,
+                    background: active ? token.colorPrimaryBg : token.colorBgElevated,
+                    transition: "all 0.15s",
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+                    <Text strong style={{ fontSize: 13 }}>{item.title}</Text>
+                    {item.stat && <Tag color={active ? "processing" : "default"} style={{ margin: 0, fontSize: 11 }}>{item.stat}</Tag>}
+                  </div>
+                  <div style={{ fontSize: 12, color: token.colorTextSecondary, lineHeight: 1.45 }}>{item.desc}</div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* 公共过滤项：场地 & 昼夜时段 */}
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 14, alignItems: "center", padding: "8px 12px", borderRadius: 8, background: token.colorFillQuaternary }}>
+            <Space size={6}>
+              <Text type="secondary" style={{ fontSize: 12 }}>场地：</Text>
+              <Segmented
+                size="small"
+                value={sampleSite}
+                onChange={(v) => setSampleSite(v as typeof sampleSite)}
+                options={[
+                  { label: "全部场地", value: "all" },
+                  { label: "佛山博朗旺", value: "bolangwang" },
+                  { label: "公司影棚", value: "yingpeng" },
+                ]}
+              />
+            </Space>
+            <Space size={6}>
+              <Text type="secondary" style={{ fontSize: 12 }}>时段范围：</Text>
+              <Segmented
+                size="small"
+                value={dayPart}
+                onChange={(v) => setDayPart(v as typeof dayPart)}
+                options={[
+                  { label: "全天 24h", value: "all" },
+                  { label: "白天 08–22点", value: "day" },
+                  { label: "夜间睡眠 22–08点", value: "night" },
+                ]}
+              />
+            </Space>
+          </div>
+
+          {/* 策略专属参数区 */}
+          {strategy === "ai_scratch" && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 18, alignItems: "center", padding: "10px 12px", borderRadius: 8, border: `1px solid ${token.colorBorderSecondary}` }}>
+              <Space size={8}>
+                <Text style={{ fontSize: 13 }}>单小时 AI 检出抓挠门槛：</Text>
+                <Segmented
+                  size="small"
+                  value={minAiScratches}
+                  onChange={(v) => setMinAiScratches(Number(v))}
+                  options={[
+                    { label: "≥ 1 次/h", value: 1 },
+                    { label: "≥ 2 次/h (推荐)", value: 2 },
+                    { label: "≥ 3 次/h (高频簇)", value: 3 },
+                    { label: "≥ 5 次/h", value: 5 },
+                  ]}
+                />
+              </Space>
+              <Space size={6}>
+                <Text style={{ fontSize: 13 }}>本次抽取：</Text>
+                {[3, 5, 10, 15].map((n) => (
+                  <Button key={n} size="small" type={sampleCount === n ? "primary" : "default"} onClick={() => setSampleCount(n)}>
+                    {n}h
+                  </Button>
+                ))}
+                <InputNumber size="small" min={1} max={60} value={sampleCount} onChange={(v) => setSampleCount(Number(v || 3))} style={{ width: 68 }} />
+                <Text type="secondary" style={{ fontSize: 12 }}>小时（按犬只轮转均匀抽取）</Text>
+              </Space>
+            </div>
+          )}
+
+          {(strategy === "zero_scratch_act" || strategy === "active_random") && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "center", padding: "10px 12px", borderRadius: 8, border: `1px solid ${token.colorBorderSecondary}` }}>
+              <Text style={{ fontSize: 13 }}>本次随机抽取总时长：</Text>
+              {[3, 5, 10, 20].map((n) => (
+                <Button key={n} size="small" type={sampleCount === n ? "primary" : "default"} onClick={() => setSampleCount(n)}>
+                  {n} 小时
+                </Button>
+              ))}
+              <InputNumber size="small" min={1} max={60} value={sampleCount} onChange={(v) => setSampleCount(Number(v || 3))} style={{ width: 72 }} />
+              <Text type="secondary" style={{ fontSize: 12 }}>小时（自动按不同狗狗均匀打散）</Text>
+            </div>
+          )}
+
+          {strategy === "single_day_dogs" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 12, padding: "10px 12px", borderRadius: 8, border: `1px solid ${token.colorBorderSecondary}` }}>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 14, alignItems: "center" }}>
+                <Space size={6}>
+                  <Text style={{ fontSize: 13 }}>目标日期：</Text>
+                  <Select
+                    size="small"
+                    loading={poolLoading}
+                    value={targetDate}
+                    onChange={(v) => setTargetDate(v)}
+                    style={{ minWidth: 310 }}
+                    options={[
+                      { value: "auto", label: "🎲 自动随机挑一天在采犬只最全的日期（推荐）" },
+                      ...(poolStats?.dates || []).map((d) => ({
+                        value: d.date,
+                        label: `${d.date}（在采 ${d.dog_count} 只狗 · 可抽 ${d.avail_hours}h · 含抓挠 ${d.scratch_hours}h）`,
+                      })),
+                    ]}
+                  />
+                </Space>
+                <Space size={6}>
+                  <Text style={{ fontSize: 13 }}>每只狗抽：</Text>
+                  {[2, 3, 4, 5].map((n) => (
+                    <Button key={n} size="small" type={hoursPerDog === n ? "primary" : "default"} onClick={() => setHoursPerDog(n)}>
+                      {n}h
+                    </Button>
+                  ))}
+                </Space>
+              </div>
+              <Space size={8} wrap>
+                <Text type="secondary" style={{ fontSize: 12 }}>各犬时段构成：</Text>
+                <Segmented
+                  size="small"
+                  value={dogMixMode}
+                  onChange={(v) => setDogMixMode(v as typeof dogMixMode)}
+                  options={[
+                    { label: "均衡分层（约一半含AI抓挠 + 一半常规活跃）", value: "stratified" },
+                    { label: "优先含 AI 抓挠时段", value: "ai_scratch" },
+                    { label: "纯随机无偏", value: "unbiased" },
+                  ]}
+                />
+              </Space>
+            </div>
+          )}
+
+          {strategy === "per_dog_month" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10, padding: "10px 12px", borderRadius: 8, border: `1px solid ${token.colorBorderSecondary}` }}>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 14, alignItems: "center" }}>
+                <Space size={6}>
+                  <Text style={{ fontSize: 13 }}>每只狗目标：</Text>
+                  {[2, 3, 4, 5].map((n) => (
+                    <Button key={n} size="small" type={hoursPerDog === n ? "primary" : "default"} onClick={() => setHoursPerDog(n)}>
+                      {n} 小时
+                    </Button>
+                  ))}
+                </Space>
+                <Segmented
+                  size="small"
+                  value={quotaMode}
+                  onChange={(v) => setQuotaMode(v as typeof quotaMode)}
+                  options={[
+                    { label: `补齐至每狗 ${hoursPerDog}h（推荐）`, value: "top_up" },
+                    { label: `每狗再新增 ${hoursPerDog}h`, value: "add" },
+                  ]}
+                />
+              </div>
+
+              <Space size={8} wrap>
+                <Text type="secondary" style={{ fontSize: 12 }}>各犬时段构成：</Text>
+                <Segmented
+                  size="small"
+                  value={dogMixMode}
+                  onChange={(v) => setDogMixMode(v as typeof dogMixMode)}
+                  options={[
+                    { label: "均衡分层（一半含抓挠 + 一半常规活跃）", value: "stratified" },
+                    { label: "优先含 AI 抓挠时段", value: "ai_scratch" },
+                    { label: "纯随机无偏", value: "unbiased" },
+                  ]}
+                />
+              </Space>
+
+              <div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    参与抽样的犬只（已选 <Text strong>{pickedDogs.length}</Text> 只，自动分散到不同日期）：
+                  </Text>
+                  <Space size={6}>
+                    <Button
+                      size="small"
+                      type="link"
+                      style={{ padding: 0, height: "auto", fontSize: 12 }}
+                      onClick={() => setPickedDogs((poolStats?.dogs || []).filter((d) => d.is_main10).map((d) => d.dog_name))}
+                    >
+                      选主力10犬
+                    </Button>
+                    <Button
+                      size="small"
+                      type="link"
+                      style={{ padding: 0, height: "auto", fontSize: 12 }}
+                      onClick={() => setPickedDogs((poolStats?.dogs || []).map((d) => d.dog_name))}
+                    >
+                      全选({poolStats?.dogs.length || 0})
+                    </Button>
+                    <Button
+                      size="small"
+                      type="link"
+                      style={{ padding: 0, height: "auto", fontSize: 12 }}
+                      onClick={() => setPickedDogs([])}
+                    >
+                      清空
+                    </Button>
+                  </Space>
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                  {(poolStats?.dogs || [])
+                    .filter((d) => sampleSite === "all" || d.site === sampleSite)
+                    .map((d) => {
+                      const checked = pickedDogs.includes(d.dog_name);
+                      return (
+                        <Tag
+                          key={d.dog_name}
+                          color={checked ? "processing" : "default"}
+                          style={{ cursor: "pointer", margin: 0, padding: "2px 8px", userSelect: "none", opacity: checked ? 1 : 0.6 }}
+                          onClick={() =>
+                            setPickedDogs((prev) =>
+                              prev.includes(d.dog_name) ? prev.filter((x) => x !== d.dog_name) : [...prev, d.dog_name]
+                            )
+                          }
+                        >
+                          {checked ? "✓ " : ""}{d.dog_name}({d.size}·已抽{d.existing_total}h/可抽{d.avail_hours}h)
+                        </Tag>
+                      );
+                    })}
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div style={{ fontSize: 12, color: token.colorTextSecondary }}>
+            💡 盲标列表中仅标记抽样策略来源，不会剧透该小时内具体抓挠次数与秒级位置；进入盲标弹窗后可随时按需开启「AI 辅助提示」对照查漏。
+          </div>
         </div>
       </Modal>
 
