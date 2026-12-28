@@ -162,12 +162,28 @@ async def locate_video(
         if room is not None:
             break
 
-    # 扫描目录中覆盖该时刻的所有相机视角（每台相机取最贴合的 1 个小时文件）
+    _eff_pre_s = max(CLIP_PRE_S, float(pre_pad_s) + 8.0)
+    _eff_post_s = max(CLIP_POST_S, float(post_pad_s) + 8.0)
+    _win_t0 = float(start_ts) - _eff_pre_s
+    _win_t1 = float(start_ts) + min(float(duration_s), max(60.0, CLIP_MAX_S - _eff_pre_s - _eff_post_s)) + _eff_post_s
+
+    # 扫描目录（含跨零点时的相邻日期目录）中覆盖 [_win_t0, _win_t1] 的全部小时录像文件，支持跨整点无缝续接
     found: list[tuple[float, float, Path, str, str, str]] = []
     import os as _os
-    # scandir 直接拿目录项类型，不对 200+ 个文件逐个 stat（NAS 忙时每个 stat 都可能卡）
-    with _os.scandir(dpath) as it:
-        entries = [Path(e.path) for e in it if e.name.lower().endswith(".mp4") and e.is_file()]
+    _scan_dirs: list[Path] = [dpath]
+    for _edge_ts in (_win_t0 - 15.0, _win_t1 + 15.0):
+        _edge_dt = datetime.fromtimestamp(_edge_ts, _TZ_CN).strftime("%Y-%m-%d")
+        if _edge_dt != date:
+            _edp = svc._day_dir_for(_edge_dt, site)
+            if _edp and _edp not in _scan_dirs:
+                _scan_dirs.append(_edp)
+    entries: list[Path] = []
+    for _sdp in _scan_dirs:
+        try:
+            with _os.scandir(_sdp) as it:
+                entries.extend(Path(e.path) for e in it if e.name.lower().endswith(".mp4") and e.is_file())
+        except Exception:
+            pass
     for f in entries:
         m = _VID_TS_RE.search(f.name)
         if not m or not (m.group(4) or m.group(5)):
@@ -175,7 +191,8 @@ async def locate_video(
         dt = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").replace(tzinfo=_TZ_CN)
         v_start = dt.timestamp() + int(m.group(3)) / 1000.0
         diff = start_ts - v_start
-        if -5.0 <= diff <= 3700.0:
+        # 既包含覆盖 start_ts 的本小时文件，也包含跨整点前后相邻小时的续接文件
+        if (-5.0 <= diff <= 3700.0) or (v_start <= _win_t1 + 5.0 and v_start + 3700.0 >= _win_t0 - 5.0):
             skey = f"multicam_{m.group(1)}_{m.group(2)}{m.group(3)}"
             imu_str = f"IMU{m.group(5)}" if m.group(5) else ""
             # 同场次同 cam 优先保留带 _imu 的配对文件，其次才用未配对的 _camN_raw.mp4
@@ -238,13 +255,24 @@ async def locate_video(
 
     by_cam: dict[str, tuple[float, float, Path, str, str]] = {}
     by_imu: dict[str, tuple[float, float, Path, str, str]] = {}
+    # 按实际房间机位收集所有重叠小时的分段文件，用于跨整点（如 08:56 -> 09:09）无缝拼接
+    _cam_buckets: dict[str, dict[int, tuple[float, float, Path, str, str]]] = {}
     for diff, v_start, f, cam, imu_tag, skey in found:
         real = _real(cam, skey)  # 下面统一按「实际拍的房间」当机位
         entry = (diff, v_start, f, real, imu_tag)
-        if real not in by_cam or diff < by_cam[real][0] or (not by_cam[real][4] and imu_tag):
-            by_cam[real] = entry
-        if imu_tag and (imu_tag not in by_imu or diff < by_imu[imu_tag][0]):
-            by_imu[imu_tag] = entry
+        bkey = int(round(v_start / 10.0))
+        prev_b = _cam_buckets.setdefault(real, {}).get(bkey)
+        if prev_b is None or (not prev_b[4] and imu_tag):
+            _cam_buckets[real][bkey] = entry
+        if -5.0 <= diff <= 3700.0:
+            if real not in by_cam or diff < by_cam[real][0] or (not by_cam[real][4] and imu_tag):
+                by_cam[real] = entry
+            if imu_tag and (imu_tag not in by_imu or diff < by_imu[imu_tag][0]):
+                by_imu[imu_tag] = entry
+
+    timeline_by_cam: dict[str, list[tuple[float, float, Path, str, str]]] = {
+        rc: sorted(bmap.values(), key=lambda x: x[1]) for rc, bmap in _cam_buckets.items()
+    }
 
     if not by_cam:
         raise HTTPException(404, "该时刻未找到对应的原始录像文件（可能未录视频或已清理）")
@@ -269,7 +297,23 @@ async def locate_video(
 
     exp = int(time.time()) + 1800
 
-    # 要用到的机位，先并发查好各自片段起点（事件前 CLIP_PRE_S 秒往前最近的关键帧）
+    # 若事件紧贴整点开头（例如 09:00:08 起，前序参考需回看 08:59:43），尝试将起点前移至上一小时文件尾部并跨整点续接
+    import asyncio as _aio
+    for _rc_key in list(by_cam.keys()):
+        _cur_it = by_cam[_rc_key]
+        if _win_t0 < _cur_it[1] - 0.5:
+            _tline = timeline_by_cam.get(_rc_key) or []
+            _prev_cands = [x for x in _tline if 0.0 < (_cur_it[1] - x[1]) <= 3720.0]
+            if _prev_cands:
+                _prv = _prev_cands[-1]
+                _want_off = max(0.0, _win_t0 - _prv[1])
+                _pkf = await _keyframe_before(_prv[2], _want_off)
+                if _pkf is not None and _pkf >= _want_off - 35.0:
+                    by_cam[_rc_key] = _prv
+                    if hit[2] == _cur_it[2]:
+                        hit = _prv
+
+    # 要用到的机位，先并发查好各自片段起点（事件前 _eff_pre_s 秒往前最近的关键帧）
     use_items: list[tuple[float, float, Path, str, str]] = []
     for it in [hit] + list(by_cam.values()):
         if all(it[2] != u[2] for u in use_items):
@@ -277,9 +321,6 @@ async def locate_video(
     if site == "bolangwang":  # 博朗旺只用本间 + 户外 cam7
         keep = {hit[3], "cam7"}
         use_items = [u for u in use_items if u is hit or u[3] in keep]
-    import asyncio as _aio
-    _eff_pre_s = max(CLIP_PRE_S, float(pre_pad_s) + 8.0)
-    _eff_post_s = max(CLIP_POST_S, float(post_pad_s) + 8.0)
     kf = await _aio.gather(*[
         _keyframe_before(it[2], max(0.0, it[0] - _eff_pre_s)) for it in use_items
     ])
@@ -288,7 +329,7 @@ async def locate_video(
     # 查 video_checks 获取每个小时 MP4 的黑屏/损坏检测状态
     _health_by_rel: dict[str, dict] = {}
     if use_items:
-        _rels = [f"data_raw/{dpath.name}/{it[2].name}" for it in use_items]
+        _rels = [f"data_raw/{it[2].parent.name}/{it[2].name}" for it in use_items]
         try:
             from sqlalchemy import text as _text
             _ph = ",".join(f":r{i}" for i in range(len(_rels)))
@@ -309,15 +350,39 @@ async def locate_video(
 
     def _pack(item: tuple[float, float, Path, str, str]) -> dict:
         diff, _vs, fpath, cam, matched_imu = item
-        rel = f"data_raw/{dpath.name}/{fpath.name}"
+        rel = f"data_raw/{fpath.parent.name}/{fpath.name}"
         base = kf_by_path.get(fpath)
+        stitched_cnt = 1
+        clip_len_val: float | None = None
         if base is not None:
-            # 只发事件前后这一小段（索引放开头），浏览器一次请求 ~1MB 就能播，
-            # 不用再为看几秒去拉整小时文件的索引和好几个 4MB 分段
+            clip_start_ts = _vs + base
             length = round(min(CLIP_MAX_S, max(diff - base, 0.0) + duration_s + _eff_post_s), 1)
+            clip_len_val = length
+            want_end_ts = clip_start_ts + length
             ss = round(base, 3)
-            sig = _sign_video(f"{rel}#{ss}#{length}", exp)
-            qs = urlencode({"rel": rel, "ss": ss, "t": length, "exp": exp, "sig": sig})
+
+            # 检查是否跨过整点需要续接下一小时（或下两小时）的同房间录像文件
+            next_rels: list[str] = []
+            prev_vs = _vs
+            for seg in (timeline_by_cam.get(cam) or []):
+                seg_vs = seg[1]
+                if seg_vs <= prev_vs + 10.0:
+                    continue
+                if seg_vs >= want_end_ts - 0.5 or (seg_vs - prev_vs) > 3720.0:
+                    break
+                next_rels.append(f"data_raw/{seg[2].parent.name}/{seg[2].name}")
+                prev_vs = seg_vs
+                if len(next_rels) >= 2:
+                    break
+
+            if next_rels:
+                stitched_cnt = 1 + len(next_rels)
+                nr_str = "|".join(next_rels)
+                sig = _sign_video(f"{rel}#{ss}#{length}#{nr_str}", exp)
+                qs = urlencode({"rel": rel, "ss": ss, "t": length, "next_rels": nr_str, "exp": exp, "sig": sig})
+            else:
+                sig = _sign_video(f"{rel}#{ss}#{length}", exp)
+                qs = urlencode({"rel": rel, "ss": ss, "t": length, "exp": exp, "sig": sig})
             url = f"/api/v1/app-delivery/video-clip?{qs}"
         else:
             base = 0.0
@@ -343,6 +408,8 @@ async def locate_video(
             "event_offset_s": round(max(0.0, d), 1),
             "end_offset_s": end_offset_s,
             "clip_base_s": round(base, 2),  # 片段开头在原始小时文件里的秒数（显示用）
+            "clip_len_s": clip_len_val,
+            "stitched_files": stitched_cnt,
             "health": _health_by_rel.get(rel) or ({"verdict": "broken", "error": "缺少 moov 索引或无法解析（可能因中断未正常封尾）"} if base == 0.0 and kf_by_path.get(fpath) is None else None),
         }
 
@@ -410,7 +477,7 @@ _CSV_TS_RE = re.compile(r"multicam_(\d{8})_(\d{6})(\d{3})_.*?imu(\d+)_raw\.csv$"
 # ---------------------------------------------------------------- 复核视频：按事件截小片段
 CLIP_PRE_S = 30.0     # 事件前留多少秒（-5s 往回看、拖进度条用）
 CLIP_POST_S = 30.0    # 事件后留多少秒
-CLIP_MAX_S = 660.0    # 长片段（静止/休息几十分钟）最多截 11 分钟
+CLIP_MAX_S = 1860.0   # 长片段（静止/休息/睡眠）最多连续截取/跨整点拼接 31 分钟
 CLIP_DIR = Path("/tmp/delivery_clips")
 CLIP_KEEP = 3000      # 缓存最多留多少个片段（每个约 1MB），超了删最旧的
 _clip_locks: dict[str, "asyncio.Lock"] = {}
@@ -446,10 +513,59 @@ async def _keyframe_before(path: Path, t: float) -> float | None:
     return best
 
 
-async def _ensure_clip(src: Path, ss: float, length: float) -> Path | None:
+def _parse_mp4_start_ts(path: Path) -> float | None:
+    m = _VID_TS_RE.search(path.name)
+    if not m:
+        return None
+    try:
+        dt = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").replace(tzinfo=_TZ_CN)
+        return dt.timestamp() + int(m.group(3)) / 1000.0
+    except Exception:
+        return None
+
+
+async def _probe_clip_duration(path: Path) -> float:
+    import asyncio
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(path),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=8)
+        return float(out.decode(errors="ignore").strip())
+    except Exception:
+        return 0.0
+
+
+async def _run_ffmpeg_slice(src: Path, ss: float, length: float, dst: Path, faststart: bool = True) -> bool:
+    import asyncio
+    cmd = ["ffmpeg", "-v", "error", "-y"]
+    if ss > 0.005:
+        cmd += ["-ss", f"{ss:.3f}"]
+    cmd += ["-i", str(src), "-t", f"{length:.3f}", "-c", "copy"]
+    if faststart:
+        cmd += ["-movflags", "+faststart"]
+    cmd += ["-avoid_negative_ts", "make_zero", str(dst)]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        rc = await asyncio.wait_for(proc.wait(), timeout=60)
+    except asyncio.TimeoutError:
+        proc.kill()
+        rc = -1
+    if rc != 0 or not dst.exists() or dst.stat().st_size == 0:
+        dst.unlink(missing_ok=True)
+        return False
+    return True
+
+
+async def _ensure_clip(src: Path, ss: float, length: float, next_paths: list[Path] | None = None) -> Path | None:
     import asyncio
     CLIP_DIR.mkdir(parents=True, exist_ok=True)
-    key = hashlib.sha1(f"{src}|{ss}|{length}".encode()).hexdigest()[:24]
+    extra_sig = ("|" + "|".join(str(p) for p in next_paths)) if next_paths else ""
+    key = hashlib.sha1(f"{src}|{ss}|{length}{extra_sig}".encode()).hexdigest()[:24]
     out = CLIP_DIR / f"{key}.mp4"
     if out.exists() and out.stat().st_size > 0:
         return out
@@ -457,21 +573,81 @@ async def _ensure_clip(src: Path, ss: float, length: float) -> Path | None:
     async with lock:
         if out.exists() and out.stat().st_size > 0:
             return out
-        tmp = CLIP_DIR / f"{key}.part.mp4"
-        proc = await asyncio.create_subprocess_exec(
-            "ffmpeg", "-v", "error", "-y", "-ss", f"{ss:.3f}", "-i", str(src), "-t", f"{length:.3f}",
-            "-c", "copy", "-movflags", "+faststart", "-avoid_negative_ts", "make_zero", str(tmp),
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-        )
-        try:
-            rc = await asyncio.wait_for(proc.wait(), timeout=60)
-        except asyncio.TimeoutError:
-            proc.kill()
-            rc = -1
-        if rc != 0 or not tmp.exists() or tmp.stat().st_size == 0:
-            tmp.unlink(missing_ok=True)
-            return None
-        tmp.replace(out)
+        if not next_paths:
+            tmp = CLIP_DIR / f"{key}.part.mp4"
+            if not await _run_ffmpeg_slice(src, ss, length, tmp, faststart=True):
+                return None
+            tmp.replace(out)
+        else:
+            temp_files: list[Path] = []
+            try:
+                seg0 = CLIP_DIR / f"{key}.seg0.mp4"
+                temp_files.append(seg0)
+                if not await _run_ffmpeg_slice(src, ss, length, seg0, faststart=True):
+                    return None
+                d0 = await _probe_clip_duration(seg0)
+                if d0 >= length - 0.8 or d0 <= 0.1:
+                    seg0.replace(out)
+                else:
+                    vs0 = _parse_mp4_start_ts(src)
+                    cur_end_ts = (vs0 + ss + d0) if vs0 is not None else None
+                    rem = length - d0
+                    valid_parts: list[Path] = [seg0]
+                    for idx, npath in enumerate(next_paths, start=1):
+                        if rem <= 0.5:
+                            break
+                        n_vs = _parse_mp4_start_ts(npath)
+                        gap = 0.0
+                        n_ss = 0.0
+                        if cur_end_ts is not None and n_vs is not None:
+                            gap = n_vs - cur_end_ts
+                            # 若两段录像中间真断录超过 20s，则不跨空洞硬拼，防止后续视频时间轴与波形错位
+                            if gap > 20.0:
+                                break
+                            if gap < -0.15:
+                                n_ss = -gap
+                        take_t = max(0.5, rem - max(0.0, gap))
+                        seg_k = CLIP_DIR / f"{key}.seg{idx}.mp4"
+                        temp_files.append(seg_k)
+                        if not await _run_ffmpeg_slice(npath, n_ss, take_t, seg_k, faststart=False):
+                            break
+                        dk = await _probe_clip_duration(seg_k)
+                        if dk <= 0.1:
+                            break
+                        valid_parts.append(seg_k)
+                        rem -= dk + max(0.0, gap)
+                        if n_vs is not None:
+                            cur_end_ts = n_vs + n_ss + dk
+
+                    if len(valid_parts) == 1:
+                        seg0.replace(out)
+                    else:
+                        lst_file = CLIP_DIR / f"{key}.concat.txt"
+                        tmp_merged = CLIP_DIR / f"{key}.merged.mp4"
+                        temp_files.extend([lst_file, tmp_merged])
+                        lst_lines = []
+                        for vp in valid_parts:
+                            safe_p = str(vp).replace("'", "'\\''")
+                            lst_lines.append(f"file '{safe_p}'")
+                        lst_file.write_text("\n".join(lst_lines) + "\n", encoding="utf-8")
+                        proc = await asyncio.create_subprocess_exec(
+                            "ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0",
+                            "-i", str(lst_file), "-c", "copy", "-movflags", "+faststart", str(tmp_merged),
+                            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                        )
+                        try:
+                            rc = await asyncio.wait_for(proc.wait(), timeout=60)
+                        except asyncio.TimeoutError:
+                            proc.kill()
+                            rc = -1
+                        if rc == 0 and tmp_merged.exists() and tmp_merged.stat().st_size > 0:
+                            tmp_merged.replace(out)
+                        else:
+                            seg0.replace(out)
+            finally:
+                for tf in temp_files:
+                    if tf != out:
+                        tf.unlink(missing_ok=True)
     _clip_locks.pop(key, None)
     try:  # 缓存太多就删最旧的
         clips = sorted(CLIP_DIR.glob("*.mp4"), key=lambda p: p.stat().st_mtime)
@@ -630,23 +806,31 @@ async def imu_window(
     """交付视频复核用：某只项圈在 [start_ts, end_ts] 这几秒的原始 IMU 波形（t 为相对 start_ts 的毫秒）。"""
     import asyncio
 
-    if end_ts <= start_ts or end_ts - start_ts > 900:
-        raise HTTPException(400, "时间范围不对（最多 15 分钟）")
+    if end_ts <= start_ts or end_ts - start_ts > 1860:
+        raise HTTPException(400, "时间范围不对（最多 31 分钟）")
     m_imu = re.search(r"(\d+)", imu or "")
     if not m_imu:
         raise HTTPException(400, "imu 参数不对")
     dpath = svc._day_dir_for(date, site)
     if not dpath:
         raise HTTPException(404, f"找不到目录：{date} / {site}")
+    _csv_dirs: list[Path] = [dpath]
+    for _edge_ts in (start_ts - 15.0, end_ts + 15.0):
+        _edt = datetime.fromtimestamp(_edge_ts, _TZ_CN).strftime("%Y-%m-%d")
+        if _edt != date:
+            _edp = svc._day_dir_for(_edt, site)
+            if _edp and _edp not in _csv_dirs:
+                _csv_dirs.append(_edp)
     # 同一个 IMU 在同一小时可能配了几个机位（cam4_imu15 / cam7_imu15），内容一样，按起始时间去重
     picked: dict[float, Path] = {}
-    for f in dpath.iterdir():
-        m = _CSV_TS_RE.search(f.name)
-        if not m or m.group(4) != m_imu.group(1):
-            continue
-        v_start = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").replace(tzinfo=_TZ_CN).timestamp() + int(m.group(3)) / 1000.0
-        if v_start - 5 <= end_ts and start_ts <= v_start + 3700:
-            picked.setdefault(v_start, f)
+    for _cdp in _csv_dirs:
+        for f in _cdp.iterdir():
+            m = _CSV_TS_RE.search(f.name)
+            if not m or m.group(4) != m_imu.group(1):
+                continue
+            v_start = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").replace(tzinfo=_TZ_CN).timestamp() + int(m.group(3)) / 1000.0
+            if v_start - 5 <= end_ts and start_ts <= v_start + 3700:
+                picked.setdefault(v_start, f)
     files = [picked[k] for k in sorted(picked)]
     if not files:
         raise HTTPException(404, "这段时间没有这只项圈的原始 IMU 文件")
@@ -670,9 +854,10 @@ async def stream_delivery_video(rel: str, exp: int, sig: str, request: Request):
 
 
 @open_router.get("/video-clip")
-async def stream_delivery_clip(rel: str, ss: float, t: float, exp: int, sig: str, request: Request):
-    """事件前后的小片段（-c copy 截取、索引放开头，约 1MB），第一次请求时现截（~0.1 秒），之后走缓存。"""
-    if int(time.time()) > exp or not hmac.compare_digest(_sign_video(f"{rel}#{ss}#{t}", exp), sig):
+async def stream_delivery_clip(rel: str, ss: float, t: float, exp: int, sig: str, request: Request, next_rels: str = ""):
+    """事件前后的小片段（-c copy 无损截取/跨整点拼接、索引放开头），第一次请求时现截，之后走缓存。"""
+    sig_payload = f"{rel}#{ss}#{t}#{next_rels}" if next_rels else f"{rel}#{ss}#{t}"
+    if int(time.time()) > exp or not hmac.compare_digest(_sign_video(sig_payload, exp), sig):
         raise HTTPException(403, "视频链接已过期或签名无效")
     if not rel.startswith("data_raw/") or ".." in rel or t <= 0 or t > CLIP_MAX_S + 1 or ss < 0:
         raise HTTPException(403, "非法参数")
@@ -682,7 +867,18 @@ async def stream_delivery_clip(rel: str, ss: float, t: float, exp: int, sig: str
         raise HTTPException(403, "非法路径")
     if not Path(real_path).is_file():
         raise HTTPException(404, "视频文件不存在")
-    clip = await _ensure_clip(Path(real_path), ss, t)
+    extra_paths: list[Path] = []
+    if next_rels:
+        for nr in next_rels.split("|")[:2]:
+            if not nr.startswith("data_raw/") or ".." in nr:
+                raise HTTPException(403, "非法续接路径")
+            try:
+                np_real = Path(resolve_nas_path(nr))
+            except PathTraversalError:
+                raise HTTPException(403, "非法续接路径")
+            if np_real.is_file():
+                extra_paths.append(np_real)
+    clip = await _ensure_clip(Path(real_path), ss, t, extra_paths or None)
     if clip is None:
         raise HTTPException(500, "截取视频片段失败")
     return await stream_file(request, str(clip), "video/mp4")

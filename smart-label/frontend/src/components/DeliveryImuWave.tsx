@@ -113,8 +113,24 @@ export default function DeliveryImuWave(p: DeliveryImuWaveProps) {
     const el = boxRef.current;
     if (!el || !data || !data.t.length) return;
     const off = p.winStartTs - p.evStartTs;
-    const xs = data.t.map((ms) => ms / 1000 + off);
     const chans = gyro ? GYRO : ACC;
+    // 检测蓝牙断包空洞（相邻样本间隔 > 5s）：插入 null 断开折线并标记阴影带，避免把长达几分钟的蓝牙丢包画成假斜直线
+    const xs: number[] = [];
+    const chanData: Array<Array<number | null>> = chans.map(() => []);
+    const bleGaps: Array<[number, number]> = [];
+    for (let i = 0; i < data.t.length; i++) {
+      const curS = data.t[i] / 1000 + off;
+      if (i > 0 && data.t[i] - data.t[i - 1] > 5000) {
+        const prevS = data.t[i - 1] / 1000 + off;
+        bleGaps.push([prevS, curS]);
+        xs.push((prevS + curS) / 2);
+        for (let c = 0; c < chans.length; c++) chanData[c].push(null);
+      }
+      xs.push(curS);
+      for (let c = 0; c < chans.length; c++) {
+        chanData[c].push(data[chans[c].key][i]);
+      }
+    }
     const evS = 0;
     const evE = p.evDurS;
     const shade = p.color ?? "#1677ff";
@@ -131,7 +147,7 @@ export default function DeliveryImuWave(p: DeliveryImuWaveProps) {
         { stroke: "#999", grid: { stroke: "rgba(255,255,255,0.06)" }, values: (_u, v) => v.map((x) => `${x}s`) },
         { stroke: "#999", grid: { stroke: "rgba(255,255,255,0.06)" }, size: 44 },
       ],
-      series: [{}, ...chans.map((c) => ({ label: c.label, stroke: c.color, width: 1 }))],
+      series: [{}, ...chans.map((c) => ({ label: c.label, stroke: c.color, width: 1, spanGaps: false }))],
       hooks: {
         drawClear: [
           (u) => {
@@ -238,12 +254,28 @@ export default function DeliveryImuWave(p: DeliveryImuWaveProps) {
               ctx.fillStyle = shade + "22";
               ctx.fillRect(x0, u.bbox.top, Math.max(1, x1 - x0), u.bbox.height);
             }
+            // 绘制蓝牙断连无包区间提示（仍支持点击跳转看对应时刻视频）
+            for (const [gs, ge] of bleGaps) {
+              const gx0 = Math.max(bLeft, Math.min(bRight, u.valToPos(gs, "x", true)));
+              const gx1 = Math.max(bLeft, Math.min(bRight, u.valToPos(ge, "x", true)));
+              const gw = gx1 - gx0;
+              if (gw > 2) {
+                ctx.fillStyle = "rgba(140, 140, 140, 0.14)";
+                ctx.fillRect(gx0, u.bbox.top, gw, u.bbox.height);
+                if (gw >= 88) {
+                  ctx.font = "11px system-ui, -apple-system, sans-serif";
+                  ctx.fillStyle = "rgba(255, 255, 255, 0.58)";
+                  ctx.textAlign = "center";
+                  ctx.fillText(`⚠ 此段项圈蓝牙无包 (${Math.round(ge - gs)}s)`, (gx0 + gx1) / 2, u.bbox.top + u.bbox.height / 2 + 4);
+                }
+              }
+            }
             ctx.restore();
           },
         ],
       },
     };
-    const plot = new uPlot(opts, [xs, ...chans.map((c) => data[c.key])] as uPlot.AlignedData, el);
+    const plot = new uPlot(opts, [xs, ...chanData] as uPlot.AlignedData, el);
     plotRef.current = plot;
     const ro = new ResizeObserver(() => plot.setSize({ width: el.clientWidth, height: plotH }));
     ro.observe(el);
@@ -288,7 +320,8 @@ export default function DeliveryImuWave(p: DeliveryImuWaveProps) {
     const rect = u.over.getBoundingClientRect();
     const x = Math.min(rect.width, Math.max(0, clientX - rect.left));
     const rel = u.posToVal(x, "x");
-    v.currentTime = Math.max(0, rel + p.evStartTs - p.videoT0);
+    const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity;
+    v.currentTime = Math.max(0, Math.min(Math.max(0, dur - 0.15), rel + p.evStartTs - p.videoT0));
   };
   const onDown = (e: React.PointerEvent<HTMLDivElement>) => {
     dragRef.current = true;

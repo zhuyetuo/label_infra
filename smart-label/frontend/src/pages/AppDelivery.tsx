@@ -12,6 +12,7 @@ import ItchAnalyticsPanel, { type ItchMetricKey } from "@/components/ItchAnalyti
 interface LocateCam {
   video_url: string; filename: string; camera: string; label?: string; imu: string;
   offset_s: number; event_offset_s: number; end_offset_s: number; clip_base_s?: number;
+  clip_len_s?: number | null; stitched_files?: number;
   health?: { verdict: string; dark_frames?: number; sampled?: number; error?: string | null } | null;
 }
 interface LocateInfo extends LocateCam {
@@ -1668,8 +1669,8 @@ export default function AppDelivery() {
     idx: number;
     activeCam: string;
     info: {
-      video_url: string; filename: string; camera: string; label?: string; imu: string; offset_s: number; event_offset_s: number; end_offset_s: number; clip_base_s?: number;
-      cameras?: Array<{ video_url: string; filename: string; camera: string; label?: string; imu: string; offset_s: number; event_offset_s: number; end_offset_s: number; clip_base_s?: number }>;
+      video_url: string; filename: string; camera: string; label?: string; imu: string; offset_s: number; event_offset_s: number; end_offset_s: number; clip_base_s?: number; clip_len_s?: number | null; stitched_files?: number;
+      cameras?: Array<{ video_url: string; filename: string; camera: string; label?: string; imu: string; offset_s: number; event_offset_s: number; end_offset_s: number; clip_base_s?: number; clip_len_s?: number | null; stitched_files?: number }>;
     } | null;
     err: string | null;
   }>({ open: false, loading: false, dog: null, ev: null, list: [], idx: -1, activeCam: "", info: null, err: null });
@@ -2098,7 +2099,7 @@ export default function AppDelivery() {
     locateEv(dog, ev, pTri ? pTri.prePadS : 0, pTri ? pTri.postPadS : 0)
       .then((info) => {
         const u = info.video_url;
-        if (u.includes("/video-clip") && !blobUrlRef.current.has(u)) {
+        if (u.includes("/video-clip") && (ev.duration_s || 0) <= 90 && !blobUrlRef.current.has(u)) {
           blobUrlRef.current.set(u, "");
           fetch(u)
             .then((r) => (r.ok ? r.blob() : Promise.reject(new Error(String(r.status)))))
@@ -2119,7 +2120,7 @@ export default function AppDelivery() {
           site: dog.site || data.site,
           imu: ev.source_imu || info.imu,
           start_ts: ev.start_ts,
-          end_ts: Math.min(ev.start_ts + ev.duration_s, ev.start_ts + 900),
+          end_ts: Math.min(ev.start_ts + ev.duration_s, ev.start_ts + 1800),
         }).catch(() => {});
       })
       .catch(() => {});
@@ -5582,7 +5583,7 @@ export default function AppDelivery() {
                   <Tag color="blue">{curCam.label || curCam.camera || "cam"}</Tag>
                 )}
                 <Text type="secondary" style={{ fontSize: 12 }}>
-                  文件：{curCam.filename}（{(segStart + (curCam.clip_base_s || 0)).toFixed(1)}s – {(segEnd + (curCam.clip_base_s || 0)).toFixed(1)}s）
+                  文件：{curCam.filename}{(curCam.stitched_files || 1) > 1 ? ` +${(curCam.stitched_files || 1) - 1}段跨整点续接` : ""}（{(segStart + (curCam.clip_base_s || 0)).toFixed(1)}s – {(segEnd + (curCam.clip_base_s || 0)).toFixed(1)}s）
                 </Text>
               </Space>
               {vidModal.dog && vidModal.list.length > 1 && (
@@ -5883,10 +5884,12 @@ export default function AppDelivery() {
             {vidModal.ev && (() => {
               // 视频时间 -> unix 秒：普通模式只画事件本身；三段联看模式同步展开「前序睡眠 → 抓挠打断 → 挠后去向」完整波形并分区着色
               const t0 = vidModal.ev.start_ts - (enhActive ? 0 : curCam.event_offset_s);
+              const clipMaxEndTs = curCam.clip_len_s ? rawVideoT0 + curCam.clip_len_s : wsFallback();
+              function wsFallback() { return (triCtx ? Math.max(rawVideoT0, triCtx.winStartTs) : vidModal.ev!.start_ts) + 1800; }
               const ws = triCtx ? Math.max(rawVideoT0, triCtx.winStartTs) : vidModal.ev.start_ts;
               const we = triCtx
-                ? Math.min(triCtx.winEndTs, ws + 900)
-                : Math.min(ws + vidModal.ev.duration_s, ws + 900);
+                ? Math.min(triCtx.winEndTs, clipMaxEndTs, ws + 1800)
+                : Math.min(ws + vidModal.ev.duration_s, clipMaxEndTs, ws + 1800);
               return (
                 <DeliveryImuWave
                   date={vidModal.ev.start_time?.slice(0, 10) || data?.date || ""}
