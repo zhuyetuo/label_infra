@@ -106,6 +106,16 @@ const SITE_SHORT: Record<string, string> = {
   yingpeng: "影棚",
 };
 
+const SITE_FULL: Record<string, string> = {
+  bolangwang: "佛山狗场 · 博朗旺",
+  yingpeng: "公司影棚",
+};
+
+const SITE_ORDER: Record<string, number> = {
+  bolangwang: 0,
+  yingpeng: 1,
+};
+
 const C_COLOR_DARK: Record<string, { fg: string; bg: string; bd: string }> = {
   C0: { fg: "#73d13d", bg: "rgba(82,196,26,0.16)", bd: "rgba(115,209,61,0.5)" },
   C1: { fg: "#ffc53d", bg: "rgba(250,173,20,0.18)", bd: "rgba(255,197,61,0.55)" },
@@ -419,8 +429,36 @@ export default function ItchAnalyticsPanel({
 
   const filteredDogs = useMemo(() => {
     const list = data?.dog_baselines ?? [];
-    return siteFilter === "__all" ? list : list.filter((d) => d.site === siteFilter);
+    const sub = siteFilter === "__all" ? [...list] : list.filter((d) => d.site === siteFilter);
+    sub.sort((a, b) => {
+      const sa = SITE_ORDER[a.site] ?? 99;
+      const sb = SITE_ORDER[b.site] ?? 99;
+      if (sa !== sb) return sa - sb;
+      if (a.site !== b.site) return a.site.localeCompare(b.site);
+      const ra = a.latest_rate_per_hour ?? 0;
+      const rb = b.latest_rate_per_hour ?? 0;
+      if (rb !== ra) return rb - ra;
+      return (b.median_rate_per_hour ?? 0) - (a.median_rate_per_hour ?? 0);
+    });
+    return sub;
   }, [data, siteFilter]);
+
+  const groupedDogsBySite = useMemo(() => {
+    const groups: Array<{ site: string; label: string; dogs: ItchDogBaseline[]; c2: number; c1: number }> = [];
+    const map = new Map<string, { site: string; label: string; dogs: ItchDogBaseline[]; c2: number; c1: number }>();
+    for (const d of filteredDogs) {
+      let g = map.get(d.site);
+      if (!g) {
+        g = { site: d.site, label: SITE_FULL[d.site] ?? SITE_SHORT[d.site] ?? d.site, dogs: [], c2: 0, c1: 0 };
+        map.set(d.site, g);
+        groups.push(g);
+      }
+      g.dogs.push(d);
+      if (d.latest_c_level === "C2") g.c2 += 1;
+      else if (d.latest_c_level === "C1") g.c1 += 1;
+    }
+    return groups;
+  }, [filteredDogs]);
 
   const activeDogKey = useMemo(() => {
     if (selectedDog && filteredDogs.some((d) => d.dog_key === selectedDog)) return selectedDog;
@@ -856,55 +894,81 @@ export default function ItchAnalyticsPanel({
 
       {/* 主体左右双栏 */}
       <div style={{ flex: 1, minHeight: 0, display: "grid", gridTemplateColumns: "242px 1fr", gap: 10 }}>
-        {/* 左栏：各犬实时状态与动态基线排行（同时展示 次/h + 次数 + C等级） */}
+        {/* 左栏：先按场地分组，再按各场内瘙痒频次高低排序 */}
         <div style={{ overflowY: "auto", border: `1px solid ${pal.border}`, background: pal.surfaceAlt, borderRadius: 8, padding: 6 }}>
-          {filteredDogs.map((d) => {
-            const isSel = d.dog_key === activeDogKey;
-            const cl = d.latest_c_level || "C0";
-            const cc = C_COLOR[cl] || C_COLOR.C0;
+          {groupedDogsBySite.map((grp, gIdx) => {
+            const accent = grp.site === "bolangwang" ? pal.blue : pal.purple;
             return (
-              <div
-                key={d.dog_key}
-                onClick={() => { setSelectedDog(d.dog_key); onSelectDog?.(d.dog_key); setHoverIdx(null); }}
-                style={{
-                  cursor: "pointer",
-                  padding: "6px 8px",
-                  marginBottom: 4,
-                  borderRadius: 6,
-                  background: isSel ? pal.selBg : pal.surface,
-                  border: isSel ? "1px solid #1677ff" : `1px solid ${pal.borderSoft}`,
-                  borderLeft: `3px solid ${isSel ? "#1677ff" : cc.fg}`,
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
-                  <Space size={5}>
-                    <span style={{ fontSize: 10.5, color: d.site === "bolangwang" ? pal.blue : pal.purple }}>
-                      {SITE_SHORT[d.site] ?? d.site}
-                    </span>
-                    <Text strong style={{ fontSize: 13 }}>{d.dog_name}</Text>
-                  </Space>
-                  <span
-                    style={{
-                      fontSize: 10.5,
-                      fontWeight: 700,
-                      padding: "0 5px",
-                      borderRadius: 4,
-                      color: cc.fg,
-                      background: cc.bg,
-                      border: `1px solid ${cc.bd}`,
-                    }}
-                  >
-                    {cl}
+              <div key={grp.site} style={{ marginTop: gIdx > 0 ? 10 : 0 }}>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    padding: "4px 7px",
+                    marginBottom: 5,
+                    borderRadius: 5,
+                    background: grp.site === "bolangwang" ? "rgba(22,119,255,0.10)" : "rgba(114,46,209,0.11)",
+                    borderLeft: `3px solid ${accent}`,
+                  }}
+                >
+                  <span style={{ fontSize: 11.5, fontWeight: 700, color: accent }}>
+                    {grp.label}（{grp.dogs.length}）
+                  </span>
+                  <span style={{ fontSize: 10.5, color: pal.textMute }}>
+                    {grp.c2 > 0 ? `C2:${grp.c2} ` : ""}{grp.c1 > 0 ? `C1:${grp.c1}` : grp.c2 === 0 ? "全C0" : ""}
                   </span>
                 </div>
-                <div style={{ marginTop: 3, display: "flex", justifyContent: "space-between", fontSize: 11.5 }}>
-                  <span style={{ color: cc.fg, fontWeight: 600 }}>
-                    {d.latest_rate_per_hour}/h · {d.latest_count}次 · {Math.round(d.latest_duration_s)}s
-                  </span>
-                  <span style={{ color: pal.textMute, fontSize: 11 }}>
-                    基线 {d.median_rate_per_hour}/h
-                  </span>
-                </div>
+                {grp.dogs.map((d) => {
+                  const isSel = d.dog_key === activeDogKey;
+                  const cl = d.latest_c_level || "C0";
+                  const cc = C_COLOR[cl] || C_COLOR.C0;
+                  return (
+                    <div
+                      key={d.dog_key}
+                      onClick={() => { setSelectedDog(d.dog_key); onSelectDog?.(d.dog_key); setHoverIdx(null); }}
+                      style={{
+                        cursor: "pointer",
+                        padding: "6px 8px",
+                        marginBottom: 4,
+                        borderRadius: 6,
+                        background: isSel ? pal.selBg : pal.surface,
+                        border: isSel ? "1px solid #1677ff" : `1px solid ${pal.borderSoft}`,
+                        borderLeft: `3px solid ${isSel ? "#1677ff" : cc.fg}`,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                        <Space size={5}>
+                          <span style={{ fontSize: 10.5, color: accent }}>
+                            {SITE_SHORT[d.site] ?? d.site}
+                          </span>
+                          <Text strong style={{ fontSize: 13 }}>{d.dog_name}</Text>
+                        </Space>
+                        <span
+                          style={{
+                            fontSize: 10.5,
+                            fontWeight: 700,
+                            padding: "0 5px",
+                            borderRadius: 4,
+                            color: cc.fg,
+                            background: cc.bg,
+                            border: `1px solid ${cc.bd}`,
+                          }}
+                        >
+                          {cl}
+                        </span>
+                      </div>
+                      <div style={{ marginTop: 3, display: "flex", justifyContent: "space-between", fontSize: 11.5 }}>
+                        <span style={{ color: cc.fg, fontWeight: 600 }}>
+                          {d.latest_rate_per_hour}/h · {d.latest_count}次 · {Math.round(d.latest_duration_s)}s
+                        </span>
+                        <span style={{ color: pal.textMute, fontSize: 11 }}>
+                          基线 {d.median_rate_per_hour}/h
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             );
           })}
