@@ -451,10 +451,10 @@ const CLS_COLORS: Record<number, string> = {
   3: "#c44e52",
 };
 
-const SITE_LABEL: Record<string, string> = { bolangwang: "博朗旺", yingpeng: "影棚", __all: "全部场地（双场地）" };
-const SITE_SHORT: Record<string, string> = { bolangwang: "博", yingpeng: "影" };
-const SITE_COLOR: Record<string, string> = { bolangwang: "#1677ff", yingpeng: "#9254de" };
-const SITE_ORDER: Record<string, number> = { bolangwang: 0, yingpeng: 1 };
+const SITE_LABEL: Record<string, string> = { bolangwang: "博朗旺", yingpeng: "影棚", gouchang: "深圳狗场", __all: "全部场地" };
+const SITE_SHORT: Record<string, string> = { bolangwang: "博", yingpeng: "影", gouchang: "深" };
+const SITE_COLOR: Record<string, string> = { bolangwang: "#1677ff", yingpeng: "#9254de", gouchang: "#13c2c2" };
+const SITE_ORDER: Record<string, number> = { bolangwang: 0, yingpeng: 1, gouchang: 2 };
 
 const fmtDur = (sec: number) => {
   if (sec < 60) return `${sec.toFixed(0)}s`;
@@ -2925,7 +2925,7 @@ export default function AppDelivery() {
   };
 
   const siteOptions = useMemo(() => {
-    const ss = Array.from(new Set(days.map((d) => d.site))).sort((a, b) => (SITE_ORDER[a] ?? 9) - (SITE_ORDER[b] ?? 9));
+    const ss = Array.from(new Set(days.map((d) => d.site))).filter((s) => s !== "onecam" && s !== "raw").sort((a, b) => (SITE_ORDER[a] ?? 9) - (SITE_ORDER[b] ?? 9));
     return [
       { label: "全部场地", value: "__all" },
       ...ss.map((s) => ({ label: SITE_LABEL[s] ? `${SITE_LABEL[s]} (${s})` : s, value: s })),

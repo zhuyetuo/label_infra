@@ -104,16 +104,19 @@ type MetricKey = ItchMetricKey;
 const SITE_SHORT: Record<string, string> = {
   bolangwang: "博朗旺",
   yingpeng: "影棚",
+  gouchang: "深圳狗场",
 };
 
 const SITE_FULL: Record<string, string> = {
   bolangwang: "佛山狗场 · 博朗旺",
   yingpeng: "公司影棚",
+  gouchang: "深圳狗场 · 雷诺",
 };
 
 const SITE_ORDER: Record<string, number> = {
   bolangwang: 0,
   yingpeng: 1,
+  gouchang: 2,
 };
 
 const C_COLOR_DARK: Record<string, { fg: string; bg: string; bd: string }> = {
@@ -916,7 +919,7 @@ export default function ItchAnalyticsPanel({
         {/* 左栏：先按场地分组，再按各场内瘙痒频次高低排序 */}
         <div style={{ overflowY: "auto", border: `1px solid ${pal.border}`, background: pal.surfaceAlt, borderRadius: 8, padding: 6 }}>
           {groupedDogsBySite.map((grp, gIdx) => {
-            const accent = grp.site === "bolangwang" ? pal.blue : pal.purple;
+            const accent = grp.site === "bolangwang" ? pal.blue : grp.site === "gouchang" ? "#13c2c2" : pal.purple;
             return (
               <div key={grp.site} style={{ marginTop: gIdx > 0 ? 10 : 0 }}>
                 <div
@@ -927,7 +930,7 @@ export default function ItchAnalyticsPanel({
                     padding: "4px 7px",
                     marginBottom: 5,
                     borderRadius: 5,
-                    background: grp.site === "bolangwang" ? "rgba(22,119,255,0.10)" : "rgba(114,46,209,0.11)",
+                    background: grp.site === "bolangwang" ? "rgba(22,119,255,0.10)" : grp.site === "gouchang" ? "rgba(19,194,194,0.11)" : "rgba(114,46,209,0.11)",
                     borderLeft: `3px solid ${accent}`,
                   }}
                 >

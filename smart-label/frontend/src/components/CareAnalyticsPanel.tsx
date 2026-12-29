@@ -1225,7 +1225,7 @@ export default function CareAnalyticsPanel({
                         onClick={() => onJumpDayDog(ep.date, ep.dog_key)}
                         style={{ fontWeight: 600, fontSize: 11.5 }}
                       >
-                        {ep.site === "yingpeng" ? "影棚" : "博朗旺"}·{ep.dog_name}
+                        {ep.site === "yingpeng" ? "影棚" : ep.site === "gouchang" ? "深圳狗场" : "博朗旺"}·{ep.dog_name}
                       </a>
                       {ep.kennel_gt && (
                         <Tooltip title={`狗场护理台账登记：${ep.kennel_gt.date_label} ${ep.kennel_gt.title}`}>
