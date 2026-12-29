@@ -51,7 +51,7 @@ class GenerateIn(BaseModel):
 
 
 @router.get("/days")
-async def list_days(limit: int = Query(30, ge=1, le=90), model: str = Query("v11_micro_kd61_b045"), db: AsyncSession = Depends(get_db)):
+async def list_days(limit: int = Query(365, ge=1, le=500), model: str = Query("v11_micro_kd61_b045"), db: AsyncSession = Depends(get_db)):
     return ok(await svc.list_available_days(db, limit=limit, model=model))
 
 

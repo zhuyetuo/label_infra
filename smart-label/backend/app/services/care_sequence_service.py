@@ -29,88 +29,89 @@ HUB_DIR = Path(settings.nas_root) / ".collector_hub"
 CARE_CATALOG: list[dict[str, Any]] = [
     {
         "key": "bath",
-        "name": "洗澡 / 药浴吹风",
-        "short": "洗澡/药浴",
+        "name": "摘圈洗澡 / 药浴吹风",
+        "short": "摘圈洗澡",
         "icon": "🛁",
         "color": "#00acc1",
         "tier": "high",
-        "tier_label": "高可行 · 强序列特征",
+        "tier_label": "序列可检 · 日间非充电摘圈",
         "cycle_days": 14,
         "target_samples": 30,
         "label_codes": ["CARE_GROOMING_bath"],
         "aux_codes": ["CARE_HEADSHAKE_body", "CARE_HEADSHAKE"],
         "care_db_categories": ["洗澡", "药浴"],
-        "rule_formula": "[佩戴正常] → [日间非充电摘圈 18~110m 或 15~45m 戴圈高频洗护] → [重戴20m内抖毛/亢奋活跃]",
-        "reminder_action": "自动记录本次洗浴并将下次 14 天洗澡提醒顺延重置（或弹轻卡片一键确认）",
-        "collect_guide": "补采建议：记录 5~8 次真实洗澡/药浴（保留摘圈前 15m → 洗吹 → 重戴后 25m 抖毛疯跑全序列视频+IMU）",
+        "rule_formula": "[佩戴有效活动] → [日间非充电摘圈 18~110m 且无备用圈接管] → [重戴后活跃/甩毛]（已剔除戴圈静动交替假洗澡）",
+        "reminder_action": "仅在检测到真实日间非充电摘圈时，结合重戴活跃度轻卡片确认是否刚洗过澡并顺延 14 天周期",
+        "collect_guide": "补采建议：记录 5~8 次真实洗澡/药浴（保留摘圈时刻 → 洗吹 → 重戴后 20m 甩水抖毛原始 50Hz 波形）",
     },
     {
-        "key": "ear_clean",
-        "name": "滴耳液 / 耳道清洁",
-        "short": "滴耳/清耳",
-        "icon": "👂",
-        "color": "#ab47bc",
-        "tier": "high",
-        "tier_label": "高可行 · 甩头强脉冲",
-        "cycle_days": 7,
-        "target_samples": 40,
-        "label_codes": ["CARE_GROOMING_ear_clean"],
-        "aux_codes": ["CARE_HEADSHAKE_head", "CARE_SCRATCH_ear"],
-        "care_db_categories": ["清耳"],
-        "rule_formula": "[日间清醒态] → [45s~4.5m 偏头保定静止] → [紧接90s内连续 ≥2 次短促猛甩头/挠耳脉冲]",
-        "reminder_action": "双效追问：“刚滴了洁耳液（顺延7天清耳提醒）还是耳朵痒（记入耳炎早期关注）？”",
-        "collect_guide": "补采建议：影棚或家庭给狗滴洁耳液/擦耳 10~15 次（重点录保定擦耳 → 松手后连续猛甩头全过程）",
-    },
-    {
-        "key": "eye_care",
-        "name": "眼部护理 / 擦眼泪 / 滴眼药",
-        "short": "眼部护理",
-        "icon": "👁️",
-        "color": "#7e57c2",
-        "tier": "low",
-        "tier_label": "弱序列 · 需档案先验",
-        "cycle_days": 1,
-        "target_samples": 40,
-        "label_codes": ["CARE_GROOMING_eye_care"],
-        "aux_codes": ["SOC_HUMAN_pet"],
-        "care_db_categories": ["擦眼", "眼部护理", "滴眼药"],
-        "rule_formula": "[清醒活动中] → [12~100s 托头短静止(≥85%)] → [松手后无甩头/无抓挠，直接恢复活动]（与滴耳液的区别：后序没有甩头脉冲）",
-        "reminder_action": "档案标记『眼泪/分泌物需每天护理』的狗：当日检出即打卡，未检出晚间轻提醒；无档案的狗不扫（停顿太常见会误报）",
-        "collect_guide": "补采建议：影棚 bibi（档案：眼泪·每天2次+）每天擦眼时记下时刻，2 周可得 20~30 段；同时录 10 段『只是停下来张望』作为负例",
-    },
-    {
-        "key": "wipe_paws",
-        "name": "遛后擦脚 / 湿巾擦身",
-        "short": "擦脚/擦身",
-        "icon": "🐾",
-        "color": "#26a69a",
-        "tier": "high",
-        "tier_label": "高可行 · 遛后驻足序列",
-        "cycle_days": 1,
-        "target_samples": 40,
-        "label_codes": ["CARE_GROOMING_wipe_paws"],
-        "aux_codes": ["SOC_HUMAN_paws"],
-        "care_db_categories": ["擦脚"],
-        "rule_formula": "[连续外出活跃行走 ≥20m] → [进门 1.5~4m 原地驻足 + ≥2.2次/m 抬爪往复搓擦切换] → [转入室内静息]",
-        "reminder_action": "静默记入今日遛后清洁打卡，并作为抓挠难负例抑制进门时湿巾搓擦误报",
-        "collect_guide": "补采建议：影棚外出遛狗回屋门口用湿巾依次擦四爪+擦肚皮，采集 15~20 段（每段 1~3 分钟）",
+        "key": "topical_deworm",
+        "name": "体外驱虫 / 滴药长摘待干",
+        "short": "长摘驱虫",
+        "icon": "💧",
+        "color": "#29b6f6",
+        "tier": "context",
+        "tier_label": "序列可检 · 长摘静置待干",
+        "cycle_days": 30,
+        "target_samples": 15,
+        "label_codes": ["CARE_GROOMING_topical_deworm"],
+        "aux_codes": [],
+        "care_db_categories": ["驱虫", "体外驱虫", "内外同驱"],
+        "rule_formula": "[正常佩戴] → [日间非充电长时摘圈 70~260m 等肩颈药液干透] → [重戴后平稳静息(无洗后甩水亢奋)]",
+        "reminder_action": "临近月度驱虫日检测到日间长摘不充电且重戴平稳时，轻提示确认是否刚滴过体外驱虫药",
+        "collect_guide": "补采建议：结合每月例行驱虫记录滴药摘圈 → 干透重戴时间戳 8~10 例",
     },
     {
         "key": "salon_trim",
-        "name": "宠物店美容 / 剃毛修毛",
-        "short": "美容/剃毛",
+        "name": "外出宠物店美容 / 剃毛",
+        "short": "外出美容",
         "icon": "✂️",
         "color": "#ec407a",
         "tier": "medium_high",
-        "tier_label": "中高可行 · 长摘+外出",
+        "tier_label": "序列可检 · 外出+超长摘圈",
         "cycle_days": 30,
         "target_samples": 20,
         "label_codes": ["CARE_GROOMING_salon_trim"],
         "aux_codes": [],
         "care_db_categories": ["剃毛", "美容"],
-        "rule_formula": "[前序持续外出活跃 ≥8m] → [日间非充电长时摘圈 110~270m] → [重戴返程]",
-        "reminder_action": "询问“今天去做了美容修毛吗？”，确认后顺延 30 天美容提醒并自动重校准被毛阻尼基线",
-        "collect_guide": "补采建议：员工带长毛/卷毛犬去美容店修毛前后完整佩戴记录 5~8 次（对比剃毛前后信号阻尼变化）",
+        "rule_formula": "[前序持续外出活跃 ≥8m] → [日间非充电超长摘圈 110~270m] → [重戴返程活跃]",
+        "reminder_action": "结合手机外出定位+超长非充电摘圈询问是否去做了美容修毛，确认后顺延 30 天美容周期",
+        "collect_guide": "补采建议：带长毛/卷毛犬去美容店修毛前后完整记录 5~8 次（对比剃毛前后信号阻尼变化）",
+    },
+    {
+        "key": "ear_clean",
+        "name": "保定后密集甩头（清耳 / 耳痒）",
+        "short": "保定甩头/清耳",
+        "icon": "👂",
+        "color": "#ab47bc",
+        "tier": "high",
+        "tier_label": "序列可检 · 保定+连甩脉冲",
+        "cycle_days": 7,
+        "target_samples": 40,
+        "label_codes": ["CARE_GROOMING_ear_clean"],
+        "aux_codes": ["CARE_HEADSHAKE_head", "CARE_SCRATCH_ear"],
+        "care_db_categories": ["清耳"],
+        "rule_formula": "[日间清醒态 + 低日常瘙痒基线] → [45s~4.5m 保定高静止] → [松手90s内连续猛甩头脉冲]",
+        "reminder_action": "仅对低自发瘙痒犬触发双效追问：“刚滴了洁耳液（顺延清耳提醒）还是耳朵突发不适？”",
+        "collect_guide": "补采建议：影棚给狗滴洁耳液/擦耳 10~15 次（录保定擦耳 → 松手连续猛甩头 50Hz 原始波形）",
+    },
+    {
+        "key": "human_interact",
+        "name": "戴圈人狗互动 / 疑似打理（挑样池）",
+        "short": "人狗互动挑样池",
+        "icon": "🤝",
+        "color": "#ff7043",
+        "tier": "pool",
+        "tier_label": "粗候选池 · 供挑样标50Hz真值",
+        "is_pool": True,
+        "cycle_days": 0,
+        "target_samples": 60,
+        "label_codes": ["SOC_HUMAN", "SOC_HUMAN_pet", "SOC_HUMAN_hold", "SOC_HUMAN_paws", "SOC_HUMAN_play"],
+        "aux_codes": ["SOC_HUMAN_excited"],
+        "care_db_categories": [],
+        "rule_formula": "[戴圈清醒态] → [规律短促微动交替 / 强保定微挣扎 / 长活动后驻足高频切换] → 归入人狗互动粗候选池",
+        "reminder_action": "不直接猜具体洗护、绝不乱弹提醒！仅作为看板视频挑样池，供标注『真洗护 vs 普通摸头逗狗』成对样本",
+        "collect_guide": "使用方法：切到下方『🤝 人狗互动挑样池』点看视频，若是真梳毛/擦脚/剪甲用『改判▾』落真值，若是普通摸头逗玩点『✗』存为难负例",
     },
     {
         "key": "brush_coat",
@@ -118,16 +119,53 @@ CARE_CATALOG: list[dict[str, Any]] = [
         "short": "梳毛理毛",
         "icon": "🪮",
         "color": "#ffa726",
-        "tier": "medium",
-        "tier_label": "中可行 · 持续规律微振",
+        "tier": "waveform_50hz",
+        "tier_label": "需50Hz波形 · 互动池挑样",
+        "needs_50hz": True,
         "cycle_days": 3,
         "target_samples": 50,
         "label_codes": ["CARE_GROOMING_brush_coat"],
-        "aux_codes": ["SOC_HUMAN_pet"],
+        "aux_codes": [],
         "care_db_categories": ["梳毛"],
-        "rule_formula": "[日间清醒态] → [5~15m 静止为主(60%~86%)且高频均匀穿插 ≥10 段短促顺刮微振，无连挠]",
-        "reminder_action": "柔性提示梳毛打卡（顺延 3 天梳毛提醒），重点将毛刷刮擦颈圈波形沉淀为防抓挠负例",
-        "collect_guide": "补采建议：影棚对长毛/双层毛犬（博美/贵宾/金毛）用针梳全身梳毛 3~10 分钟，采集 15~25 段",
+        "rule_formula": "4分类序列下与『摸头/逗狗』同构，已禁止硬猜；需采集 50Hz 针梳周期性顺刮频谱训二级分类器",
+        "reminder_action": "现阶段按健康档案定制周期（如每天/3天一次）提醒；待 50Hz 二级波形模型达标后再开启自动顺延",
+        "collect_guide": "补采建议：影棚对长毛/卷毛犬（bibi/巴利）用针梳梳毛 3~8 分钟，采集 15~25 段并与普通手摸头做对比标注",
+    },
+    {
+        "key": "wipe_paws",
+        "name": "遛后擦脚 / 湿巾擦身",
+        "short": "遛后擦脚",
+        "icon": "🐾",
+        "color": "#26a69a",
+        "tier": "waveform_50hz",
+        "tier_label": "需出门GPS+50Hz波形",
+        "needs_50hz": True,
+        "cycle_days": 1,
+        "target_samples": 40,
+        "label_codes": ["CARE_GROOMING_wipe_paws"],
+        "aux_codes": [],
+        "care_db_categories": ["擦脚"],
+        "rule_formula": "无手机户外遛狗回家信号时，室内走动驻足极易误报，已禁止单靠序列硬猜；需『App出门结束 + 50Hz搓爪波形』",
+        "reminder_action": "后续接入 App 遛狗结束进门事件 + 50Hz 二级搓爪识别，同时作为进门湿巾擦身防抓挠误报负例",
+        "collect_guide": "补采建议：影棚真出门遛狗回屋门口湿巾擦四爪+肚皮，采集 15~20 段（每段 1~3 分钟）",
+    },
+    {
+        "key": "eye_care",
+        "name": "眼部护理 / 擦眼泪 / 滴眼药",
+        "short": "眼部护理",
+        "icon": "👁️",
+        "color": "#7e57c2",
+        "tier": "waveform_50hz",
+        "tier_label": "需50Hz波形 · 序列易混走停",
+        "needs_50hz": True,
+        "cycle_days": 1,
+        "target_samples": 40,
+        "label_codes": ["CARE_GROOMING_eye_care"],
+        "aux_codes": [],
+        "care_db_categories": ["擦眼", "眼部护理", "滴眼药"],
+        "rule_formula": "4分类下『托头静止20s无甩头』与狗自己停步张望完全同构，已停止序列硬猜；需录制 50Hz 擦眼微动波形",
+        "reminder_action": "按健康档案（如 bibi 每天两次+）定时/打卡提醒，不用粗序列乱猜",
+        "collect_guide": "补采建议：影棚给 bibi 擦眼泪/眼周分泌物时同步打点录制 20~30 段原始 50Hz 波形",
     },
     {
         "key": "nail_clip",
@@ -135,16 +173,17 @@ CARE_CATALOG: list[dict[str, Any]] = [
         "short": "剪指甲",
         "icon": "💅",
         "color": "#5c6bc0",
-        "tier": "medium",
-        "tier_label": "中可行 · 保定+缩爪",
+        "tier": "waveform_50hz",
+        "tier_label": "需50Hz波形 · 互动池挑样",
+        "needs_50hz": True,
         "cycle_days": 30,
         "target_samples": 30,
         "label_codes": ["CARE_GROOMING_nail_clip"],
         "aux_codes": ["ACT_STRUGGLE"],
         "care_db_categories": ["剪指甲"],
-        "rule_formula": "[日间清醒态] → [3~8m 强保定高静止(≥86%) + 穿插 3 次左右短促缩爪脉冲，头部基本不动(切换<1次/m)]",
-        "reminder_action": "月度到期前检出疑似保定修甲 → 柔性确认“刚剪过指甲吗？”，确认后顺延 30 天",
-        "collect_guide": "补采建议：影棚实拍剪指甲 10~15 段（抱住保定 → 逐个爪子剪 → 缩爪挣扎），与刷牙分开录",
+        "rule_formula": "4分类下与抱狗安抚同构，归入人狗互动池；需采集 50Hz 强保定+瞬时缩爪冲击波形",
+        "reminder_action": "现阶段按 30 天周期提醒；从互动池挑样或实拍满 30 段后再训二级模型",
+        "collect_guide": "补采建议：影棚实拍抱住剪指甲 10~15 段（捕捉保定静止中的瞬时抽爪挣扎 50Hz 特征）",
     },
     {
         "key": "teeth_brush",
@@ -152,33 +191,17 @@ CARE_CATALOG: list[dict[str, Any]] = [
         "short": "刷牙",
         "icon": "🪥",
         "color": "#3f51b5",
-        "tier": "medium",
-        "tier_label": "中可行 · 保定+扭头",
+        "tier": "waveform_50hz",
+        "tier_label": "需50Hz波形 · 互动池挑样",
+        "needs_50hz": True,
         "cycle_days": 7,
         "target_samples": 30,
         "label_codes": ["CARE_GROOMING_teeth_brush"],
         "aux_codes": ["ACT_STRUGGLE"],
         "care_db_categories": ["刷牙", "口腔护理"],
-        "rule_formula": "[日间清醒态] → [3~8m 强保定高静止(≥86%) + 穿插 ≥4 次扭头躲闪(颈部切换 ≥1次/m)]（与剪指甲的区别：头动多）",
-        "reminder_action": "周度口腔护理：检出即打卡顺延 7 天；档案有牙结石的狗到期未检出时提醒",
-        "collect_guide": "补采建议：影棚 bibi/巴利（档案：牙结石·每周一次）每次刷牙记下时刻，各 10~15 段",
-    },
-    {
-        "key": "topical_deworm",
-        "name": "体外驱虫 / 外用滴药待干",
-        "short": "体外驱虫",
-        "icon": "💧",
-        "color": "#29b6f6",
-        "tier": "context",
-        "tier_label": "上下文线索 · 防药摘圈",
-        "cycle_days": 30,
-        "target_samples": 15,
-        "label_codes": ["CARE_GROOMING_topical_deworm"],
-        "aux_codes": [],
-        "care_db_categories": ["驱虫", "体外驱虫", "内外同驱"],
-        "rule_formula": "[正常佩戴] → [日间非充电摘下项圈 75~260m 等肩颈药水干透] → [重戴后平稳静息(无洗澡甩水亢奋)]",
-        "reminder_action": "临近月度驱虫日检测到长摘不充电且无洗后疯跑时，轻提示“刚滴过体外驱虫药了吗？点此顺延下月提醒”",
-        "collect_guide": "补采建议：结合每月例行驱虫（如 1 月新狗入笼驱虫），记录滴药摘圈 → 干透重戴全流程时间戳 8~10 例",
+        "rule_formula": "4分类下与逗狗摸嘴同构，归入人狗互动池；需采集 50Hz 指套/牙刷高频往复刷动+扭头波形",
+        "reminder_action": "按健康档案（如牙结石犬每周一次）提醒打卡；待 50Hz 刷牙高频往复波形训出后自动感知",
+        "collect_guide": "补采建议：影棚给 bibi/巴利刷牙时实拍 10~15 段（重点录牙刷 3~6Hz 往复振动传导至颈圈的 50Hz 信号）",
     },
     {
         "key": "oral_med",
@@ -194,7 +217,7 @@ CARE_CATALOG: list[dict[str, Any]] = [
         "label_codes": ["CARE_GROOMING_oral_med"],
         "aux_codes": ["ING_EAT"],
         "care_db_categories": ["体内驱虫", "内外同驱", "喂药"],
-        "rule_formula": "不做 IMU 识别：口服药片/咀嚼片与进食波形几乎一样；走 App 打卡 / 健康档案记录",
+        "rule_formula": "不做 IMU 识别：口服药片/咀嚼片与吃零食波形一致；走 App 打卡 / 健康档案记录",
         "reminder_action": "按档案『上次体内驱虫 → 下次体内驱虫』个性化周期提醒；打卡后自动顺延",
         "collect_guide": "无需补采 IMU；保证健康档案/打卡里每次喂药日期完整即可",
     },
@@ -212,8 +235,8 @@ CARE_CATALOG: list[dict[str, Any]] = [
         "label_codes": ["CARE_GROOMING_anal_gland"],
         "aux_codes": ["rub_body_rump", "rub_body_butt", "rub_body_anus", "lick_body_anus"],
         "care_db_categories": ["肛门腺", "挤肛门腺"],
-        "rule_formula": "多在洗澡时顺带做，本身不单独识别；后续用『蹭屁股/拖屁股、舔肛周』频次上升作为『该清肛门腺了』的提醒信号",
-        "reminder_action": "按档案周期（如三月一次）提醒；若检测到蹭屁股频次升高则提前提醒",
+        "rule_formula": "多在洗澡时顺带做，本身不单独识别；反过来用『蹭屁股/拖屁股、舔肛周』频次上升作为『该清肛门腺了』的健康提醒信号",
+        "reminder_action": "按档案周期（三月一次）提醒；若检测到蹭屁股信号则提前预警",
         "collect_guide": "补采建议：标注『蹭-臀尾会阴（坐地/拖屁股）』『舔-肛周』样本（目前仅 3 段），用于训练提醒信号",
     },
     {
@@ -230,8 +253,8 @@ CARE_CATALOG: list[dict[str, Any]] = [
         "label_codes": ["CARE_GROOMING_vet_visit"],
         "aux_codes": [],
         "care_db_categories": ["疫苗", "免疫", "就医"],
-        "rule_formula": "走记录；弱线索：长时间外出 + 回来后活动量明显下降（打针后精神差）",
-        "reminder_action": "年度免疫到期提醒；就医后 24~48h 关注活动量/食欲恢复",
+        "rule_formula": "走档案记录；弱辅助观察：就医免疫后 24~48h 活动量与睡眠变化",
+        "reminder_action": "年度免疫到期提醒；就医后关注活动量恢复",
         "collect_guide": "无需补采 IMU；档案里补齐免疫完成日期",
     },
     {
@@ -256,16 +279,16 @@ CARE_CATALOG: list[dict[str, Any]] = [
 
 CARE_BY_KEY: dict[str, dict[str, Any]] = {c["key"]: c for c in CARE_CATALOG}
 
-# 台账 / 健康档案里的类别名 → 护理类别（一条记录可对应多个类别，如「内外同驱」）
+# 台账 / 健康档案里的类别名 → 护理类别
 GT_CATEGORY_MAP: dict[str, list[str]] = {}
 for _c in CARE_CATALOG:
     for _n in _c.get("care_db_categories", []):
         GT_CATEGORY_MAP.setdefault(_n, []).append(_c["key"])
 GT_BATH_NAMES = {n for n, ks in GT_CATEGORY_MAP.items() if "bath" in ks}
 GT_DEWORM_NAMES = {n for n, ks in GT_CATEGORY_MAP.items() if "topical_deworm" in ks}
-# 能用 IMU 识别、参与打分的类别（记录类不进打分）
-SCORED_CARE_KEYS = [c["key"] for c in CARE_CATALOG if not c.get("record_only")]
-PRIORITY_CARE_KEYS = ("bath", "ear_clean", "salon_trim", "topical_deworm", "nail_clip", "teeth_brush", "eye_care")
+# 仅靠 4 分类序列真正能抓准并输出为「硬边界护理候选」的 4 类（不含 human_interact 挑样池与 50Hz 待建类）
+HARD_BOUNDARY_CARE_KEYS = ("bath", "topical_deworm", "salon_trim", "ear_clean")
+PRIORITY_CARE_KEYS = ("bath", "topical_deworm", "salon_trim", "ear_clean")
 
 _BAT_CACHE: dict[str, tuple[float, dict[str, list[tuple[float, float, int]]]]] = {}
 _BAT_LOCK = threading.Lock()
@@ -531,7 +554,7 @@ def score_sequence_features(feat: dict[str, Any]) -> dict[str, Any]:
     prof_cycles: dict[str, float] = feat.get("profile_cycles") or {}
     prof_since: dict[str, int] = feat.get("profile_days_since") or {}
 
-    # ───────────────── 引擎 ①：纯粹基于前后序列类别与时长的规则状态机 (Rule FSM) ─────────────────
+    # ───────────────── 引擎 ①：仅针对 4 分类序列物理可分边界的规则状态机 (Rule FSM) ─────────────────
     rule_cat = "none"
     rule_id = "NONE"
     rule_conf = 0
@@ -541,213 +564,156 @@ def score_sequence_features(feat: dict[str, Any]) -> dict[str, Any]:
         if takeover or charging is True:
             rule_cat = "collar_swap"
             rule_id = "R0_COLLAR_SWAP"
-            rule_conf = 93 if (takeover and charging) else 88
+            rule_conf = 94 if (takeover and charging) else 89
             why_swap = "备用项圈同步接管" if takeover else "摘下期间电压爬升充电"
             rule_formula = f"[前序佩戴] → [单圈摘下 {core_m:.0f}m · {why_swap}] → [拦截为常规换圈充电]"
         elif is_daytime and 18.0 <= core_m <= 110.0 and (post_act_m >= 2.0 or post_sc >= 1):
             rule_cat = "bath"
             rule_id = "R1_UNWORN_BATH"
-            rule_conf = 84 if (post_act_m >= 4.5 or post_sc >= 2) else 76
+            rule_conf = 85 if (post_act_m >= 4.5 or post_sc >= 2) else 77
             rule_formula = f"[佩戴活跃 {pre_act_m:.1f}m] → [日间非充电摘圈 {core_m:.0f}m] → [重戴后活跃 {post_act_m:.1f}m / 抖挠 {post_sc}次]"
-        elif is_daytime and 110.0 < core_m <= 270.0 and pre_act_m >= 6.0:
+        elif is_daytime and 110.0 < core_m <= 270.0 and pre_act_m >= 7.0 and env_type != "kennel":
             rule_cat = "salon_trim"
             rule_id = "R2_SALON_TRIM"
-            rule_conf = 76
-            rule_formula = f"[外出活跃 {pre_act_m:.1f}m] → [日间非充电长摘 {core_m:.0f}m] → [重戴返程活跃 {post_act_m:.1f}m]"
-        elif is_daytime and 70.0 <= core_m <= 260.0 and post_act_m < 3.0 and post_sc == 0:
+            rule_conf = 75
+            rule_formula = f"[外出活跃 {pre_act_m:.1f}m] → [日间非充电超长摘圈 {core_m:.0f}m] → [重戴返程活跃 {post_act_m:.1f}m]"
+        elif is_daytime and 65.0 <= core_m <= 260.0 and post_act_m < 3.0 and post_sc == 0 and (pre_act_m >= 1.0 or charging is False):
             rule_cat = "topical_deworm"
             rule_id = "R3_TOPICAL_DRY"
             rule_conf = 72
-            rule_formula = f"[正常佩戴] → [日间非充电摘圈 {core_m:.0f}m 待干] → [重戴平稳静息(无洗后甩水亢奋)]"
+            rule_formula = f"[正常佩戴] → [日间非充电长摘 {core_m:.0f}m 待干] → [重戴平稳静息(无洗后甩水亢奋)]"
     else:
-        if pre_walk_m >= 20.0 and 1.2 <= core_m <= 4.5 and 0.35 <= c_rst <= 0.85 and sw_rate >= 2.2:
-            rule_cat = "wipe_paws"
-            rule_id = "R5_POST_WALK_WIPE"
-            rule_conf = 82
-            rule_formula = f"[连续行走活跃 {pre_walk_m:.0f}m] → [驻足 {core_m:.1f}m · 静动搓擦切换 {sw_rate:.1f}/m] → [入室平复]"
-        elif is_daytime and pre_sl_r < 0.20 and 0.7 <= core_m <= 4.5 and c_rst >= 0.80 and post_sc >= 2:
+        min_sc = 3 if env_type == "kennel" else 2
+        if is_daytime and pre_sl_r < 0.18 and 0.7 <= core_m <= 4.5 and c_rst >= 0.82 and post_sc >= min_sc:
             rule_cat = "ear_clean"
             rule_id = "R4_HOLD_SHAKE_EAR"
             rule_conf = 78
-            rule_formula = f"[清醒保定静止 {core_m:.1f}m] → [松手90s内连续爆发 {post_sc} 次甩头/耳部脉冲] → [恢复常态]"
-        elif is_daytime and 12.0 <= core_m <= 45.0 and sw_rate >= 1.6 and 0.25 <= c_act <= 0.75 and (post_act_m >= 6.0 and post_sc >= 2):
-            rule_cat = "bath"
-            rule_id = "R1B_WORN_MEDICATED_BATH"
-            rule_conf = 75
-            rule_formula = f"[戴圈高频静动交替 {core_m:.0f}m ({sw_rate:.1f}次/m)] → [洗后20m亢奋活跃 {post_act_m:.1f}m + 抖挠 {post_sc}次]"
-        elif is_daytime and pre_sl_r < 0.15 and 5.0 <= core_m <= 16.0 and 0.60 <= c_rst <= 0.86 and bursts >= 10 and sw_rate >= 2.0 and post_sc <= 1:
-            rule_cat = "brush_coat"
-            rule_id = "R6_SUSTAINED_BRUSH"
-            rule_conf = 73
-            rule_formula = f"[清醒态持续 {core_m:.1f}m · 静止 {int(c_rst*100)}% 均匀穿插 {bursts} 段短促顺刮微振]"
-        elif is_daytime and pre_sl_r < 0.15 and 2.5 <= core_m <= 8.5 and c_rst >= 0.86 and 3 <= bursts <= 5 and post_sc == 0:
-            head_turn = bursts >= 4 and sw_rate >= 1.0
-            rule_cat = "teeth_brush" if head_turn else "nail_clip"
-            rule_id = "R7B_RESTRAINT_HEADTURN" if head_turn else "R7A_RESTRAINT_PAW"
-            rule_conf = 64
+            rule_formula = f"[清醒保定高静止 {core_m:.1f}m] → [松手90s内连续爆发 {post_sc} 次甩头/挠耳脉冲]"
+        elif is_daytime and pre_sl_r < 0.18 and (
+            (pre_walk_m >= 20.0 and 1.2 <= core_m <= 4.5 and 0.35 <= c_rst <= 0.85 and sw_rate >= 2.2)
+            or (5.0 <= core_m <= 16.0 and 0.60 <= c_rst <= 0.86 and bursts >= 10 and sw_rate >= 2.0 and post_sc <= 1)
+            or (2.5 <= core_m <= 8.5 and c_rst >= 0.86 and 3 <= bursts <= 5 and post_sc == 0)
+        ):
+            rule_cat = "human_interact"
+            rule_id = "R5_WORN_HUMAN_INTERACT"
+            rule_conf = 68
             rule_formula = (
-                f"[清醒强制保定 {core_m:.1f}m (静止 {int(c_rst*100)}%) + {bursts} 次扭头躲闪 (颈部切换 {sw_rate:.1f}/m)] → 刷牙"
-                if head_turn
-                else f"[清醒强制保定 {core_m:.1f}m (静止 {int(c_rst*100)}%) + {bursts} 次缩爪微挣扎，头部少动] → 剪指甲"
+                f"[戴圈清醒态 {core_m:.1f}m · 静止 {int(c_rst*100)}% + 穿插微动/驻足切换 {sw_rate:.1f}/m] "
+                "→ 归入『人狗互动/疑似打理挑样池』（4分类序列不硬猜具体洗护）"
             )
-        elif is_daytime and pre_sl_r < 0.20 and 0.2 <= core_m <= 1.7 and c_rst >= 0.85 and bursts <= 2 and post_sc == 0 and pre_act_m >= 1.0:
-            rule_cat = "eye_care"
-            rule_id = "R8_BRIEF_HOLD_NO_SHAKE"
-            rule_conf = 58
-            rule_formula = f"[清醒活动 {pre_act_m:.1f}m] → [托头短静止 {core_m*60:.0f}s] → [松手后无甩头/抓挠，恢复活动]"
 
-    # ───────────────── 引擎 ②：输入序列类别 + 多维环境/生理上下文揣测器 (Context Predictor) ─────────────────
+    # ───────────────── 引擎 ②：序列 + 多维上下文消歧揣测器（严禁戴圈猜洗澡、严禁无50Hz波形硬猜细项） ─────────────────
     logits: dict[str, float] = {
-        "bath": -2.7,
-        "ear_clean": -2.7,
-        "wipe_paws": -2.7,
-        "salon_trim": -3.1,
-        "brush_coat": -2.6,
-        "nail_clip": -2.8,
-        "teeth_brush": -2.8,
-        "eye_care": -3.0,
-        "topical_deworm": -3.0,
+        "bath": -3.0,
+        "topical_deworm": -3.1,
+        "salon_trim": -3.3,
+        "ear_clean": -2.8,
+        "human_interact": -2.5,
         "collar_swap": -2.8,
         "spontaneous_itch": -1.9,
-        "normal_daily": -1.4,
+        "normal_daily": -1.3,
     }
     clues: list[str] = []
-    day_bonus = 0.7 if is_daytime else -1.5
+    day_bonus = 0.7 if is_daytime else -1.6
 
     if c_unw >= 0.50:
-        for k_non in ("wipe_paws", "ear_clean", "brush_coat", "nail_clip", "teeth_brush", "eye_care", "spontaneous_itch"):
+        for k_non in ("ear_clean", "human_interact", "spontaneous_itch"):
             logits[k_non] -= 5.0
 
         if takeover or charging is True:
             if takeover:
                 logits["collar_swap"] += 5.5
-                clues.append("配对备用项圈同步接管了狗狗运动数据 → 锁定为双项圈轮换佩戴")
+                clues.append("配对备用项圈同步接管了运动数据 → 锁定为双项圈轮换佩戴")
             if charging is True:
                 logits["collar_swap"] += 4.8
                 clues.append("电池曲线在摘下窗口检测到充电升压 (ΔV ≥ +0.08V) → 锁定为插电充电")
-            logits["bath"] -= 4.0
-            logits["salon_trim"] -= 4.0
-            logits["topical_deworm"] -= 4.0
+            logits["bath"] -= 4.5
+            logits["salon_trim"] -= 4.5
+            logits["topical_deworm"] -= 4.5
         elif not is_daytime:
-            logits["normal_daily"] += 3.4
-            logits["bath"] -= 2.2
+            logits["normal_daily"] += 3.6
+            logits["bath"] -= 2.5
             logits["salon_trim"] -= 2.5
-            logits["topical_deworm"] -= 2.2
-            clues.append(f"时段 {int(hr):02d}:00 处于深夜/凌晨睡眠期，单圈未佩戴更可能为夜间蓝牙断包或静置，抑制洗护误报")
+            logits["topical_deworm"] -= 2.5
+            clues.append(f"时段 {int(hr):02d}:00 处于深夜/凌晨，单圈未佩戴归为夜间蓝牙断包或静置，抑制洗护误报")
+        elif pre_act_m < 0.5 and post_act_m < 0.5 and post_sc == 0:
+            # 摘圈前后全天毫无活跃度（闲置备用圈/空置圈），抑制误报为洗澡
+            logits["normal_daily"] += 2.6
+            clues.append("该项圈摘下前后均无明显犬只佩戴活跃迹象（疑似闲置圈或信号中断），抑制洗浴误判")
         else:
             if charging is False:
                 logits["bath"] += 1.5
-                logits["salon_trim"] += 1.2
-                logits["topical_deworm"] += 1.4
+                logits["salon_trim"] += 1.1
+                logits["topical_deworm"] += 1.3
                 logits["collar_swap"] -= 1.5
                 clues.append("摘下期间电池未充电 (ΔV≈0V) 且无备用圈接管 → 吻合防水/防沾药临时摘圈")
 
-            if 15.0 <= core_m <= 110.0:
+            if 16.0 <= core_m <= 110.0:
                 logits["bath"] += 2.4 + day_bonus
-                clues.append(f"日间临时摘圈时长 {core_m:.0f}m 落在家庭/狗场洗澡吹风黄金区间 (20~90m)")
+                clues.append(f"日间非充电摘圈 {core_m:.0f}m 落在家庭/狗场洗澡吹风区间 (18~95m)")
             elif 110.0 < core_m <= 280.0:
-                logits["salon_trim"] += 2.2 + day_bonus
                 logits["topical_deworm"] += 2.2 + day_bonus
+                if env_type != "kennel":
+                    logits["salon_trim"] += 2.1 + day_bonus
 
             if post_act_m >= 3.0 or post_sc >= 1:
                 logits["bath"] += 1.6
-                logits["topical_deworm"] -= 0.8
-                clues.append(f"重戴后20m活跃 {post_act_m:.1f}m + 抖挠 {post_sc}次 → 吻合洗后抖毛与亢奋活跃")
+                logits["topical_deworm"] -= 0.9
+                clues.append(f"重戴后20m活跃 {post_act_m:.1f}m + 抖挠 {post_sc}次 → 吻合洗后抖毛与活跃反应")
             elif post_act_m < 2.0 and post_sc == 0 and core_m >= 55.0:
-                logits["topical_deworm"] += 1.5
+                logits["topical_deworm"] += 1.6
                 clues.append("长摘重戴后安静平复、无甩水亢奋 → 更吻合体外驱虫滴药后静置待干")
 
-            if pre_act_m >= 7.0 and core_m >= 95.0 and env_type != "kennel":
-                logits["salon_trim"] += 1.2
-                clues.append(f"摘圈前存在 {pre_act_m:.1f}m 持续外出位移 → 提升宠物店美容修毛后验概率")
+            if pre_act_m >= 7.0 and core_m >= 105.0 and env_type != "kennel":
+                logits["salon_trim"] += 1.4
+                clues.append(f"摘圈前存在 {pre_act_m:.1f}m 持续活跃 → 提升外出宠物店美容后验概率")
     else:
-        for k_unw in ("collar_swap", "salon_trim", "topical_deworm"):
-            logits[k_unw] -= 5.0
+        # 戴着项圈：严禁猜洗澡/美容/滴药/换圈！
+        for k_unw in ("bath", "collar_swap", "salon_trim", "topical_deworm"):
+            logits[k_unw] -= 6.0
 
-        # 遛后擦脚：结合场地环境消歧（狗场单间笼内无“出门遛弯回屋门口擦脚”）
-        if pre_walk_m >= 15.0 and 0.8 <= core_m <= 5.0 and sw_rate >= 1.6 and c_rst >= 0.30:
-            walk_gain = min(3.2, (pre_walk_m / 20.0) * 2.4)
-            logits["wipe_paws"] += walk_gain + 1.5
-            clues.append(f"连续活跃运动 {pre_walk_m:.1f}m 后出现 {core_m:.1f}m 驻足 + {sw_rate:.1f}次/m 抬爪微动切换")
-            if env_type == "kennel":
-                logits["normal_daily"] += 2.6
-                logits["wipe_paws"] -= 1.1
-                clues.append("⚠️ 场地上下文为狗场笼养（无外出回家擦脚习惯），引擎②提示大概率是笼内踱步后趴卧调姿")
-
-        # 清耳 vs 自发瘙痒连挠消歧
-        if 0.5 <= core_m <= 5.0 and c_rst >= 0.75 and post_sc >= 2 and pre_sl_r < 0.25:
+        # 1) 保定高静止 + 紧接连续猛甩头：消歧 清耳 vs 重度瘙痒犬自发耳痒连挠
+        min_sc = 3 if env_type == "kennel" else 2
+        if 0.5 <= core_m <= 5.0 and c_rst >= 0.78 and post_sc >= min_sc and pre_sl_r < 0.22:
             logits["ear_clean"] += 2.7 + day_bonus + min(0.9, post_sc * 0.22)
-            clues.append(f"清醒保定静止 {core_m:.1f}m 后紧接 90s 内连续爆发 {post_sc} 次高频甩头/耳部脉冲")
-            if itch_rate >= 2.0:
-                itch_pen = min(2.8, (itch_rate - 1.2) * 0.75)
-                logits["spontaneous_itch"] += 2.1 + itch_pen
-                clues.append(f"⚠️ 该犬当日瘙痒基线较高 ({itch_rate:.2f}次/h)，引擎②判为“自发瘙痒发作”概率更高，防误触发清耳打卡")
+            clues.append(f"清醒保定静止 {core_m:.1f}m 后紧接 90s 内连续爆发 {post_sc} 次短促甩头/耳部脉冲")
+            if itch_rate >= 1.6:
+                itch_pen = min(3.2, (itch_rate - 1.0) * 0.85)
+                logits["spontaneous_itch"] += 2.3 + itch_pen
+                clues.append(f"⚠️ 该犬当日自发瘙痒基线偏高 ({itch_rate:.2f}次/h)，引擎②改判为『自发耳痒/瘙痒发作』，防误触发清耳")
             else:
-                clues.append(f"该犬日常瘙痒基线低 ({itch_rate:.2f}次/h)，突发密集甩头强指向滴耳液/清耳刺激")
+                clues.append(f"该犬日常瘙痒基线低 ({itch_rate:.2f}次/h)，保定后突发连甩指向滴耳液/清耳或突发异物")
 
-        # 戴圈药浴/洗吹
-        if 12.0 <= core_m <= 50.0 and sw_rate >= 1.4 and 0.2 <= c_act <= 0.8 and post_act_m >= 5.0 and post_sc >= 2:
-            logits["bath"] += 3.0 + day_bonus
-            if has_kennel_bath_gt:
-                logits["bath"] += 0.8
-            clues.append(f"戴圈持续 {core_m:.0f}m 高频静动交替 ({sw_rate:.1f}次/m) + 后序亢奋活跃 {post_act_m:.1f}m 与抖挠 {post_sc}次")
-
-        # 梳毛理毛（狗场单间日常无针梳顺毛习惯，自动加环境先验消歧）
-        if 4.0 <= core_m <= 18.0 and 0.55 <= c_rst <= 0.88 and bursts >= 8 and sw_rate >= 1.6 and pre_sl_r < 0.20:
-            logits["brush_coat"] += 2.5 + day_bonus + min(0.8, (bursts - 7) * 0.1)
-            clues.append(f"清醒态 {core_m:.1f}m 内静止 {int(c_rst*100)}% 均匀穿插 {bursts} 次短微振（吻合梳毛/持续顺毛节律）")
-            if env_type == "kennel":
-                logits["normal_daily"] += 2.1
-                logits["brush_coat"] -= 0.8
-                clues.append("⚠️ 狗场单间日常较少人工长时间梳毛，引擎②降权梳毛、提示可能为笼内张望微动")
-
-        # 剪指甲 vs 刷牙：同样是强保定，剪指甲主要是爪子缩回（颈部少动），刷牙是扭头躲闪（颈部切换多）
-        if 2.2 <= core_m <= 9.0 and c_rst >= 0.84 and 3 <= bursts <= 5 and post_sc == 0 and pre_sl_r < 0.20:
-            head_turn = bursts >= 4 and sw_rate >= 1.0
-            main_k, sub_k = ("teeth_brush", "nail_clip") if head_turn else ("nail_clip", "teeth_brush")
-            logits[main_k] += 2.4 + day_bonus
-            logits[sub_k] += 1.3 + day_bonus
+        # 2) 戴圈人狗互动 / 保定微动：诚实归入『🤝 人狗互动挑样池』，绝不瞎猜梳毛/擦脚/擦眼/剪甲
+        is_walk_stop = pre_walk_m >= 18.0 and 1.0 <= core_m <= 4.5 and sw_rate >= 1.8 and c_rst >= 0.30
+        is_micro_hold = 2.5 <= core_m <= 16.0 and 0.58 <= c_rst <= 0.96 and bursts >= 4 and pre_sl_r < 0.18 and post_sc <= 1
+        if is_walk_stop or is_micro_hold:
+            logits["human_interact"] += 2.4 + day_bonus
             clues.append(
-                f"高静止强保定 ({int(c_rst*100)}%) 穿插 {bursts} 次微挣扎，颈部切换 {sw_rate:.1f}/m → "
-                + ("扭头多，偏刷牙" if head_turn else "头部少动，偏剪指甲")
+                "4分类序列检测到规律保定/微动交替：本质为『人狗互动（摸头/抱玩/喂食 或 梳毛/擦脚/修甲）』，需50Hz原始波形才能细分，已归入挑样池"
             )
             if env_type == "kennel":
-                logits["normal_daily"] += 1.8
-                logits["nail_clip"] -= 0.6
-                logits["teeth_brush"] -= 0.6
+                logits["normal_daily"] += 2.4
+                logits["human_interact"] -= 0.9
+                clues.append("⚠️ 狗场单间笼养环境下日常人狗打理较少，引擎②优先抑制为笼内自主起卧踱步")
 
-        # 眼部护理：活动中插入十几秒~1.5 分钟托头静止，松手后不甩头（和滴耳液区分）
-        if 0.2 <= core_m <= 1.8 and c_rst >= 0.82 and bursts <= 2 and post_sc == 0 and pre_sl_r < 0.25:
-            logits["eye_care"] += 1.6 + day_bonus
-            logits["normal_daily"] += 1.0
-            clues.append(f"清醒活动中插入 {core_m*60:.0f}s 短暂托头静止，松手后无甩头/抓挠（区别于滴耳液）")
-            if env_type == "kennel":
-                logits["normal_daily"] += 2.0
-
-    # 健康档案先验：高频护理项加权；刚做过的低频项降权（不会两天洗两次澡）；到期的加权
-    for pk, cyc in prof_cycles.items():
-        if pk not in logits:
+    # 健康档案先验：仅对序列物理可检类别（如洗澡、体外驱虫、清耳）做到期/刚洗过调权
+    for pk in ("bath", "topical_deworm", "ear_clean"):
+        if pk not in prof_cycles:
             continue
         try:
-            cyc_f = float(cyc)
+            cyc_f = float(prof_cycles[pk])
         except (TypeError, ValueError):
             continue
-        meta_s = CARE_BY_KEY.get(pk, {}).get("short", pk)
-        if cyc_f <= 1.0:
-            logits[pk] += 1.5
-            clues.append(f"📋 档案：该犬{meta_s}需每天做（约 {cyc_f:g} 天/次），提升先验")
-        elif cyc_f <= 3.0:
-            logits[pk] += 0.9
-        elif cyc_f <= 7.0:
-            logits[pk] += 0.4
         dsn = prof_since.get(pk)
-        if dsn is not None and cyc_f >= 7.0:
+        meta_s = CARE_BY_KEY.get(pk, {}).get("short", pk)
+        if dsn is not None and cyc_f >= 7.0 and logits[pk] > -4.0:
             if dsn < cyc_f * 0.35:
                 logits[pk] -= 1.0
                 clues.append(f"📋 档案：{dsn} 天前刚做过{meta_s}（周期 {cyc_f:g} 天），短期重复可能性低")
             elif dsn >= cyc_f * 0.85:
-                logits[pk] += 0.8
-                clues.append(f"📋 档案：距上次{meta_s}已 {dsn} 天（周期 {cyc_f:g} 天），已到期")
+                logits[pk] += 0.7
+                clues.append(f"📋 档案：距上次{meta_s}已 {dsn} 天（周期 {cyc_f:g} 天），处于到期窗口")
 
     max_l = max(logits.values())
     exps = {k: math.exp(v - max_l) for k, v in logits.items()}
@@ -818,7 +784,8 @@ def score_sequence_features(feat: dict[str, Any]) -> dict[str, Any]:
         },
         "fused": {
             "category": fused_cat,
-            "is_care": fused_cat in CARE_BY_KEY and not CARE_BY_KEY[fused_cat].get("is_suppressor"),
+            "is_care": fused_cat in HARD_BOUNDARY_CARE_KEYS,
+            "is_pool": fused_cat == "human_interact",
             "is_suppressor": fused_cat == "collar_swap",
             "is_suppressed_fp": rule_cat in CARE_BY_KEY and fused_cat in ("spontaneous_itch", "normal_daily"),
             "confidence": min(99, max(1, fused_conf)),
@@ -1093,7 +1060,7 @@ def _scan_dog_day_candidates(
                 continue
         i_sc += 1
 
-    # ── 通道 B3：日间滑动网格扫描（戴圈药浴 / 规律顺毛梳毛 / 强保定微挣扎） ──
+    # ── 通道 B3：日间滑动网格扫描（仅扫戴圈规律微动 / 强保定微挣扎 -> 归入『🤝 人狗互动挑样池』，已彻底废除戴圈猜洗澡与短停猜擦眼） ──
     day_t0 = compact_f[0][0]
     day_t1 = compact_f[-1][1]
     cur_t = day_t0
@@ -1101,22 +1068,11 @@ def _scan_dog_day_candidates(
     while cur_t + 480.0 <= day_t1:
         dt_c = _dt.fromtimestamp(cur_t, _TZ_CN)
         hr = dt_c.hour + dt_c.minute / 60.0
-        if 8.5 <= hr <= 21.0 and (cur_t - last_grid_hit_t) >= 2400.0:
+        if 8.5 <= hr <= 21.0 and (cur_t - last_grid_hit_t) >= 3600.0:
             w8 = _window_stats_fast(ends_f, compact_f, cur_t, cur_t + 480.0)
             if w8["unworn_ratio"] < 0.05 and w8["sleep_ratio"] < 0.05:
                 pre15 = _window_stats_fast(ends_f, compact_f, cur_t - 900.0, cur_t)
                 post20 = _window_stats_fast(ends_f, compact_f, cur_t + 480.0, cur_t + 1680.0)
-                # 1) 戴圈药浴/洗吹 (20m 窗口)
-                w20 = _window_stats_fast(ends_f, compact_f, cur_t, cur_t + 1200.0) if (cur_t + 1200.0 <= day_t1) else None
-                is_worn_bath = bool(
-                    w20
-                    and w20["unworn_ratio"] < 0.05
-                    and w20["sleep_ratio"] < 0.05
-                    and w20["switch_rate_per_min"] >= 1.65
-                    and 0.28 <= w20["active_ratio"] <= 0.72
-                    and post20["active_s"] >= 420.0
-                    and post20["scratch_cnt"] >= 2
-                )
                 is_brush_like = (
                     0.62 <= w8["rest_ratio"] <= 0.85
                     and w8["short_active_bursts"] >= 11
@@ -1131,45 +1087,7 @@ def _scan_dog_day_candidates(
                     and pre15["sleep_ratio"] < 0.08
                     and pre15["active_s"] >= 180.0
                 )
-                if is_worn_bath and w20:
-                    pos_a = min(len(compact_f) - 1, bisect.bisect_left(ends_f, cur_t + 600.0))
-                    anchor_sq = compact_f[max(0, pos_a)][4] or 1
-                    post_after20 = _window_stats_fast(ends_f, compact_f, cur_t + 1200.0, cur_t + 2400.0)
-                    raw_candidates.append({
-                        "kind": "worn_bath",
-                        "t0": cur_t,
-                        "t1": cur_t + 1200.0,
-                        "imu": (dog.get("source_imus") or [""])[0],
-                        "anchor_seq": anchor_sq,
-                        "seqs": w20["seqs"] or [anchor_sq],
-                        "chain": [
-                            {"stage": "前序 15m", "label": f"活跃 {_fmt_dur_brief(pre15['active_s'])}", "type": "pre"},
-                            {"stage": "核心 20m", "label": f"戴圈高频静动交替 ({w20['switch_rate_per_min']}次/m · 活跃{int(w20['active_ratio']*100)}%)", "type": "core"},
-                            {"stage": "后序 20m", "label": f"亢奋活跃 {_fmt_dur_brief(post_after20['active_s'])} · 抖挠 {post_after20['scratch_cnt']}次", "type": "post"},
-                        ],
-                        "feat": {
-                            "kind": "worn_bath",
-                            "env_type": env_type,
-                            "has_kennel_bath_gt": has_bath_gt,
-                            "hour": round(hr, 2),
-                            "core_dur_min": 20.0,
-                            "pre_active_min": round(pre15["active_s"] / 60.0, 1),
-                            "pre_walk_streak_min": 0.0,
-                            "pre_sleep_ratio": pre15["sleep_ratio"],
-                            "core_unworn_ratio": 0.0,
-                            "core_rest_ratio": w20["rest_ratio"],
-                            "core_active_ratio": w20["active_ratio"],
-                            "switch_rate_per_min": w20["switch_rate_per_min"],
-                            "short_bursts": w20["short_active_bursts"],
-                            "post_active_min": round(max(post20["active_s"], post_after20["active_s"]) / 60.0, 1),
-                            "post_scratch_cnt": max(post20["scratch_cnt"], post_after20["scratch_cnt"]),
-                            "paired_takeover": False,
-                            "charging": False,
-                            "dog_itch_rate_h": itch_rate_h,
-                        },
-                    })
-                    last_grid_hit_t = cur_t
-                elif is_brush_like or is_restraint_like:
+                if is_brush_like or is_restraint_like:
                     pos_a = min(len(compact_f) - 1, bisect.bisect_left(ends_f, cur_t + 240.0))
                     anchor_sq = compact_f[max(0, pos_a)][4] or 1
                     raw_candidates.append({
@@ -1181,7 +1099,7 @@ def _scan_dog_day_candidates(
                         "seqs": w8["seqs"] or [anchor_sq],
                         "chain": [
                             {"stage": "前序 15m", "label": f"清醒活跃 {_fmt_dur_brief(pre15['active_s'])}", "type": "pre"},
-                            {"stage": "核心 8m", "label": f"静止 {int(w8['rest_ratio']*100)}% + 穿插 {w8['short_active_bursts']} 次短促微振/微挣扎", "type": "core"},
+                            {"stage": "核心 8m", "label": f"戴圈互动/保定 (静止 {int(w8['rest_ratio']*100)}% + {w8['short_active_bursts']} 次短微动)", "type": "core"},
                             {"stage": "后序 20m", "label": f"活跃 {_fmt_dur_brief(post20['active_s'])} · 抓挠 {post20['scratch_cnt']}次", "type": "post"},
                         ],
                         "feat": {
@@ -1206,63 +1124,6 @@ def _scan_dog_day_candidates(
                     })
                     last_grid_hit_t = cur_t
         cur_t += 300.0
-
-    # ── 通道 B4：活动中短暂托头静止（眼部护理）──
-    # 狗停下来十几秒太常见，只对『档案标明眼部需 ≤3 天一次护理』且在家庭/影棚环境的狗扫，否则会大量误报
-    eye_cyc = prof_cycles.get("eye_care")
-    if env_type == "home_studio" and eye_cyc is not None and float(eye_cyc) <= 3.0:
-        last_eye_t = -1e9
-        for cid, sl, st, ee, sq0, _sq1 in macro:
-            if cid != 1 or sl:
-                continue
-            dur_s = ee - st
-            if not (12.0 <= dur_s <= 100.0) or (st - last_eye_t) < 1800.0:
-                continue
-            dt_e = _dt.fromtimestamp(st, _TZ_CN)
-            hr = dt_e.hour + dt_e.minute / 60.0
-            if not (7.5 <= hr <= 22.0):
-                continue
-            pre3 = _window_stats_fast(ends_f, compact_f, st - 180.0, st)
-            if pre3["active_ratio"] < 0.45 or pre3["unworn_ratio"] > 0.10:
-                continue
-            post2 = _window_stats_fast(ends_f, compact_f, ee, ee + 120.0)
-            if post2["scratch_cnt"] > 0 or post2["active_ratio"] < 0.25:
-                continue
-            hold = _window_stats_fast(ends_f, compact_f, st, ee)
-            pre15 = _window_stats_fast(ends_f, compact_f, st - 900.0, st)
-            raw_candidates.append({
-                "kind": "brief_hold",
-                "t0": st,
-                "t1": ee,
-                "imu": (dog.get("source_imus") or [""])[0],
-                "anchor_seq": sq0 or 1,
-                "seqs": [sq0 or 1],
-                "chain": [
-                    {"stage": "前序 3m", "label": f"清醒活动 {int(pre3['active_ratio']*100)}%", "type": "pre"},
-                    {"stage": "核心托头", "label": f"短静止 {int(dur_s)}s", "type": "core"},
-                    {"stage": "后序 2m", "label": f"恢复活动 {int(post2['active_ratio']*100)}% · 无甩头", "type": "post"},
-                ],
-                "feat": {
-                    "kind": "brief_hold",
-                    "env_type": env_type,
-                    "hour": round(hr, 2),
-                    "core_dur_min": round(dur_s / 60.0, 2),
-                    "pre_active_min": round(pre3["active_s"] / 60.0, 1),
-                    "pre_walk_streak_min": 0.0,
-                    "pre_sleep_ratio": pre15["sleep_ratio"],
-                    "core_unworn_ratio": 0.0,
-                    "core_rest_ratio": hold["rest_ratio"],
-                    "core_active_ratio": hold["active_ratio"],
-                    "switch_rate_per_min": hold["switch_rate_per_min"],
-                    "short_bursts": hold["short_active_bursts"],
-                    "post_active_min": round(post2["active_s"] / 60.0, 1),
-                    "post_scratch_cnt": 0,
-                    "paired_takeover": False,
-                    "charging": False,
-                    "dog_itch_rate_h": itch_rate_h,
-                },
-            })
-            last_eye_t = st
 
     for c in raw_candidates:
         c["feat"]["profile_cycles"] = prof_cycles
@@ -1311,7 +1172,7 @@ def _scan_dog_day_candidates(
     per_cat_cnt: dict[str, int] = {}
     for ep in sorted(episodes, key=lambda x: x["fused"]["confidence"], reverse=True):
         fc = ep["fused"]["category"]
-        lim = 1 if fc == "collar_swap" else 2
+        lim = 1 if fc in ("collar_swap", "human_interact") else 2
         if not ep.get("review") and per_cat_cnt.get(fc, 0) >= lim:
             continue
         per_cat_cnt[fc] = per_cat_cnt.get(fc, 0) + 1
@@ -1326,7 +1187,7 @@ _CARE_CACHE_LOCK = threading.Lock()
 
 def _disk_cache_path(model: str, gap_mode: str, slice_checkpoints: bool) -> Path:
     safe_m = re.sub(r"[^A-Za-z0-9_.-]+", "_", model)
-    return Path(settings.nas_root) / "_smart_label_meta" / f"care_analytics_v4_{safe_m}_{gap_mode}_{int(slice_checkpoints)}.json"
+    return Path(settings.nas_root) / "_smart_label_meta" / f"care_analytics_v5_{safe_m}_{gap_mode}_{int(slice_checkpoints)}.json"
 
 
 async def compute_care_analytics(
@@ -1509,6 +1370,9 @@ async def compute_care_analytics(
             gap_status = "record"
             gap_label = f"记录类 · 台账/档案 {kennel_dog_days} 条"
             coverage_pct = min(100, int(round(kennel_dog_days / max(1, target_n) * 100)))
+        elif cat.get("needs_50hz") and total_gold == 0:
+            gap_status = "critical"
+            gap_label = f"需50Hz真值 (0/{target_n}段)"
         elif total_gold == 0:
             gap_status = "critical"
             gap_label = f"缺真值 (0/{target_n}段)"
@@ -1555,6 +1419,7 @@ async def compute_care_analytics(
         "site": site,
         "dog_name": dn,
         "care_count": 0,
+        "pool_count": 0,
         "suppressed_swaps": 0,
         "suppressed_fps": 0,
         "disagree_count": 0,
@@ -1575,6 +1440,8 @@ async def compute_care_analytics(
             d_entry["suppressed_swaps"] += 1
         elif ep["fused"].get("is_suppressed_fp"):
             d_entry["suppressed_fps"] += 1
+        elif fcat == "human_interact":
+            d_entry["pool_count"] += 1
         elif fcat in CARE_BY_KEY:
             d_entry["care_count"] += 1
             if not d_entry["last_care_date"] or ep["date"] > d_entry["last_care_date"]:
@@ -1700,13 +1567,14 @@ async def compute_care_analytics(
         "profile_validation": profile_validation,
         "summary": {
             "care_candidates": sum(1 for e in episodes if e["fused"]["is_care"]),
+            "interact_pool_cnt": sum(1 for e in episodes if e["fused"].get("is_pool")),
             "suppressed_collar_swaps": sum(1 for e in episodes if e["fused"]["is_suppressor"]),
             "suppressed_context_fps": sum(1 for e in episodes if e["fused"].get("is_suppressed_fp")),
             "consensus_cnt": sum(1 for e in episodes if e["fused"]["agreement"] == "consensus"),
             "disagree_cnt": sum(1 for e in episodes if e["fused"]["agreement"] == "disagree"),
             "context_only_cnt": sum(1 for e in episodes if e["fused"]["agreement"] == "context_only"),
             "reviewed_cnt": sum(1 for e in episodes if e.get("review")),
-            "zero_sample_categories": sum(1 for g in gap_radar if not g.get("is_suppressor") and not g.get("record_only") and g["total_gold"] == 0),
+            "zero_sample_categories": sum(1 for g in gap_radar if not g.get("is_suppressor") and not g.get("record_only") and not g.get("is_pool") and g["total_gold"] == 0),
         },
     }
     with _CARE_CACHE_LOCK:

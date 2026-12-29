@@ -49,6 +49,8 @@ export interface CareCatalogItem {
   label_codes: string[];
   aux_codes: string[];
   is_suppressor?: boolean;
+  is_pool?: boolean;
+  needs_50hz?: boolean;
   record_only?: boolean;
   rule_formula: string;
   reminder_action: string;
@@ -77,6 +79,7 @@ export interface CareDogSummary {
   site: string;
   dog_name: string;
   care_count: number;
+  pool_count?: number;
   suppressed_swaps: number;
   suppressed_fps: number;
   disagree_count: number;
@@ -149,6 +152,7 @@ export interface CareEpisode {
   fused: {
     category: string;
     is_care: boolean;
+    is_pool?: boolean;
     is_suppressor: boolean;
     is_suppressed_fp?: boolean;
     confidence: number;
@@ -192,6 +196,7 @@ export interface CareAnalyticsResp {
   }[];
   summary: {
     care_candidates: number;
+    interact_pool_cnt?: number;
     suppressed_collar_swaps: number;
     suppressed_context_fps: number;
     consensus_cnt: number;
@@ -349,36 +354,17 @@ const SANDBOX_PRESETS = [
     },
   },
   {
-    label: "👁️ 擦眼泪/滴眼药(托头无甩头)",
-    vals: {
-      hour: 9.5,
-      pre_active_min: 3.5,
-      pre_walk_streak_min: 0,
-      core_dur_min: 0.6,
-      core_unworn_ratio: 0.0,
-      core_rest_ratio: 0.92,
-      core_active_ratio: 0.08,
-      switch_rate_per_min: 0.5,
-      short_bursts: 1,
-      post_active_min: 1.8,
-      post_scratch_cnt: 0,
-      paired_takeover: false,
-      charging: false,
-      dog_itch_rate_h: 0.4,
-    },
-  },
-  {
-    label: "💅 剪指甲 vs 🪥 刷牙(扭头更多)",
+    label: "🤝 戴圈人狗互动/疑似打理(归入挑样池)",
     vals: {
       hour: 16,
       pre_active_min: 5,
       pre_walk_streak_min: 0,
-      core_dur_min: 4.5,
+      core_dur_min: 6.5,
       core_unworn_ratio: 0.0,
-      core_rest_ratio: 0.90,
-      core_active_ratio: 0.10,
-      switch_rate_per_min: 1.4,
-      short_bursts: 4,
+      core_rest_ratio: 0.78,
+      core_active_ratio: 0.22,
+      switch_rate_per_min: 2.2,
+      short_bursts: 11,
       post_active_min: 2.0,
       post_scratch_cnt: 0,
       paired_takeover: false,
@@ -444,7 +430,7 @@ export default function CareAnalyticsPanel({
 
   const [loading, setLoading] = useState(false);
   const [resp, setResp] = useState<CareAnalyticsResp | null>(null);
-  const [scopeFilter, setScopeFilter] = useState<"care_only" | "all" | "gt_days" | "disagree" | "consensus" | "suppressed" | "unreviewed">("care_only");
+  const [scopeFilter, setScopeFilter] = useState<"care_only" | "interact_pool" | "all" | "gt_days" | "disagree" | "consensus" | "suppressed" | "unreviewed">("care_only");
   const [savingId, setSavingId] = useState<string>("");
   const [uploadingProfile, setUploadingProfile] = useState(false);
 
@@ -549,12 +535,14 @@ export default function CareAnalyticsPanel({
         }
       } else if (scopeFilter === "care_only") {
         if (engineProp === "rule") {
-          if (ep.rule.category === "none" || ep.rule.category === "collar_swap") return false;
+          if (ep.rule.category === "none" || ep.rule.category === "collar_swap" || ep.rule.category === "human_interact") return false;
         } else if (engineProp === "context") {
-          if (!catMap.has(ep.context.category) || ep.context.category === "collar_swap") return false;
+          if (!catMap.has(ep.context.category) || ep.context.category === "collar_swap" || ep.context.category === "human_interact") return false;
         } else {
           if (!ep.fused.is_care && !ep.review) return false;
         }
+      } else if (scopeFilter === "interact_pool") {
+        if (ep.fused.category !== "human_interact" && ep.rule.category !== "human_interact") return false;
       }
 
       if (scopeFilter === "gt_days" && !ep.kennel_gt) return false;
@@ -769,9 +757,21 @@ export default function CareAnalyticsPanel({
         </Space>
 
         <Space size={6} wrap align="center">
-          <Tooltip title="双引擎融合检出的疑似真实洗护事件总数（已剔除换圈充电与环境抑制项）">
+          <Tooltip title="仅统计4分类物理硬边界真可分的洗护候选（日间非充电摘圈洗澡/滴药 + 低痒犬保定连甩头），不含戴圈人狗互动瞎猜">
             <Tag color="processing" style={{ margin: 0 }}>
-              护理候选 <b>{resp.summary.care_candidates}</b>
+              🎯 硬边界洗护 <b>{resp.summary.care_candidates}</b>
+            </Tag>
+          </Tooltip>
+          <Tooltip title="戴圈保定/规律微动在4分类下与摸头逗狗同构，诚实归入挑样池，供点看视频挑出真梳毛/擦脚/剪甲标50Hz真值">
+            <Tag
+              color="volcano"
+              style={{ margin: 0, cursor: "pointer" }}
+              onClick={() => {
+                onChangeCategory("all");
+                setScopeFilter("interact_pool");
+              }}
+            >
+              🤝 互动挑样池 <b>{resp.summary.interact_pool_cnt ?? 0}</b>
             </Tag>
           </Tooltip>
           <Tooltip title="摘下项圈但检测到电池充电升压或备用项圈无缝接管 → 自动拦截，不误弹“洗过澡了？”">
@@ -882,8 +882,8 @@ export default function CareAnalyticsPanel({
                       )}
                     </div>
                     <div style={{ fontSize: 10.5, color: pal.textSub, marginTop: 1, display: "flex", justifyContent: "space-between" }}>
-                      <span>检出 {d.care_count} 次</span>
-                      <span>拦换圈 {d.suppressed_swaps} · 消歧 {d.suppressed_fps}</span>
+                      <span>摘圈/甩头 {d.care_count} · 互动池 {d.pool_count ?? 0}</span>
+                      <span>拦换圈 {d.suppressed_swaps}</span>
                     </div>
                   </div>
                 );
@@ -908,8 +908,7 @@ export default function CareAnalyticsPanel({
         >
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <Space size={6}>
-              <Text strong style={{ fontSize: 12.5 }}>📊 13类洗护全集 · 序列识别(10类) + 档案打卡(3类)</Text>
-              <span style={{ fontSize: 11, color: pal.textSub }}>（点卡片筛明细 · 悬停看序列公式与补采方案）</span>
+              <Text strong style={{ fontSize: 12.5 }}>📊 上排：序列可检边界(4类)+互动挑样池 ｜ 下排：需50Hz原始波形细项(5类，禁止序列瞎猜)</Text>
             </Space>
             {categoryProp && categoryProp !== "all" && (
               <Button size="small" type="link" style={{ padding: 0, height: 18, fontSize: 11.5 }} onClick={() => onChangeCategory("all")}>
@@ -928,7 +927,7 @@ export default function CareAnalyticsPanel({
               minHeight: 0,
             }}
           >
-            {resp.gap_radar.filter((g) => !g.record_only).map((g) => {
+            {resp.gap_radar.filter((g) => !g.record_only && !g.is_suppressor).map((g) => {
               const active = categoryProp === g.key;
               const statusColor =
                 g.gap_status === "ready"
@@ -946,16 +945,11 @@ export default function CareAnalyticsPanel({
                       <div style={{ fontWeight: 700, marginBottom: 4 }}>
                         {g.icon} {g.name} <Tag style={{ marginLeft: 4 }}>{g.tier_label}</Tag>
                       </div>
-                      <div><b>📏 方法① 序列规则：</b><code>{g.rule_formula}</code></div>
-                      <div style={{ marginTop: 3 }}><b>🔔 智能提醒体感：</b>{g.reminder_action}</div>
+                      <div><b>📏 边界/限制说明：</b><code>{g.rule_formula}</code></div>
+                      <div style={{ marginTop: 3 }}><b>🔔 智能提醒策略：</b>{g.reminder_action}</div>
                       <div style={{ marginTop: 4, padding: "4px 6px", borderRadius: 4, background: "rgba(250,173,20,0.12)" }}>
                         <b>📸 数据补采行动指南：</b>{g.collect_guide}
                       </div>
-                      {g.aux_labeled_segs > 0 && (
-                        <div style={{ marginTop: 3, color: "#8c8c8c", fontSize: 11 }}>
-                          可复用已标底层原子动作样本（如甩头/互动/挣扎）：<b>{g.aux_labeled_segs.toLocaleString()}</b> 段
-                        </div>
-                      )}
                     </div>
                   }
                 >
@@ -966,7 +960,7 @@ export default function CareAnalyticsPanel({
                       borderRadius: 6,
                       cursor: "pointer",
                       background: active ? pal.bgActive : pal.bgSub,
-                      border: `1.5px solid ${active ? g.color : pal.border}`,
+                      border: `${g.needs_50hz ? "1px dashed" : "1.5px solid"} ${active ? g.color : pal.border}`,
                       display: "flex",
                       flexDirection: "column",
                       justifyContent: "space-between",
@@ -987,17 +981,23 @@ export default function CareAnalyticsPanel({
                           whiteSpace: "nowrap",
                         }}
                       >
-                        {g.is_suppressor ? "防误触" : `${g.cycle_days}天`}
+                        {g.is_pool ? "挑样池" : g.needs_50hz ? "需50Hz" : `${g.cycle_days}天`}
                       </span>
                     </div>
 
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
-                      <div>
-                        <span style={{ fontSize: 15, fontWeight: 800, color: g.color }}>{g.detected_episodes}</span>
-                        <span style={{ fontSize: 10, color: pal.textSub, marginLeft: 2 }}>
-                          (①{g.rule_hits}/②{g.context_hits})
+                      {g.needs_50hz ? (
+                        <span style={{ fontSize: 10.5, color: pal.textSub, fontWeight: 600 }}>
+                          {g.total_gold > 0 ? `已确认 ${g.total_gold} 段` : "从互动池挑样"}
                         </span>
-                      </div>
+                      ) : (
+                        <div>
+                          <span style={{ fontSize: 15, fontWeight: 800, color: g.color }}>{g.detected_episodes}</span>
+                          <span style={{ fontSize: 10, color: pal.textSub, marginLeft: 2 }}>
+                            (①{g.rule_hits}/②{g.context_hits})
+                          </span>
+                        </div>
+                      )}
                       {g.precision_pct !== null ? (
                         <span style={{ fontSize: 10.5, fontWeight: 700, color: g.precision_pct >= 75 ? "#52c41a" : "#faad14" }}>
                           准{g.precision_pct}%
@@ -1010,9 +1010,7 @@ export default function CareAnalyticsPanel({
                     <div>
                       <div style={{ display: "flex", justifyContent: "space-between", fontSize: 9.5, marginBottom: 1 }}>
                         <span style={{ color: statusColor, fontWeight: 600 }}>{g.gap_label}</span>
-                        <span style={{ color: pal.textMuted }}>
-                          {g.aux_labeled_segs > 0 ? `原子${g.aux_labeled_segs > 999 ? `${(g.aux_labeled_segs / 1000).toFixed(0)}k` : g.aux_labeled_segs}` : `目标${g.target_samples}`}
-                        </span>
+                        <span style={{ color: pal.textMuted }}>目标{g.target_samples}</span>
                       </div>
                       <Progress
                         percent={g.coverage_pct}
@@ -1029,47 +1027,45 @@ export default function CareAnalyticsPanel({
             })}
           </div>
 
-          {/* 底部紧凑条：3类档案/打卡记录型护理（不硬靠IMU猜，走档案排期或关联信号） */}
-          {resp.gap_radar.some((g) => g.record_only) && (
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 5, flexShrink: 0 }}>
-              {resp.gap_radar.filter((g) => g.record_only).map((g) => (
-                <Popover
-                  key={g.key}
-                  trigger="hover"
-                  placement="top"
-                  content={
-                    <div style={{ maxWidth: 340, fontSize: 12, lineHeight: 1.55 }}>
-                      <div style={{ fontWeight: 700, marginBottom: 3 }}>{g.icon} {g.name} <Tag>{g.tier_label}</Tag></div>
-                      <div><b>定位：</b>{g.rule_formula}</div>
-                      <div style={{ marginTop: 3 }}><b>提醒策略：</b>{g.reminder_action}</div>
-                      <div style={{ marginTop: 3, color: "#faad14" }}><b>数据说明：</b>{g.collect_guide}</div>
-                    </div>
-                  }
-                >
-                  <div
-                    style={{
-                      padding: "3px 7px",
-                      borderRadius: 5,
-                      background: pal.bgSub,
-                      border: `1px dashed ${pal.border}`,
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      fontSize: 11,
-                      cursor: "help",
-                    }}
-                  >
-                    <span style={{ fontWeight: 600, color: pal.textMain, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                      {g.icon} {g.short} <span style={{ fontSize: 10, color: pal.textMuted }}>({g.cycle_days}天)</span>
-                    </span>
-                    <span style={{ fontSize: 10, color: pal.textSub, whiteSpace: "nowrap" }}>
-                      📝 档案{g.kennel_dog_days}条{g.aux_labeled_segs > 0 ? ` · 信号${g.aux_labeled_segs}段` : ""}
-                    </span>
+          {/* 底部紧凑条：3类档案打卡记录 + 1类换圈充电防误触拦截 */}
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 5, flexShrink: 0 }}>
+            {resp.gap_radar.filter((g) => g.record_only || g.is_suppressor).map((g) => (
+              <Popover
+                key={g.key}
+                trigger="hover"
+                placement="top"
+                content={
+                  <div style={{ maxWidth: 340, fontSize: 12, lineHeight: 1.55 }}>
+                    <div style={{ fontWeight: 700, marginBottom: 3 }}>{g.icon} {g.name} <Tag>{g.tier_label}</Tag></div>
+                    <div><b>定位：</b>{g.rule_formula}</div>
+                    <div style={{ marginTop: 3 }}><b>策略：</b>{g.reminder_action}</div>
                   </div>
-                </Popover>
-              ))}
-            </div>
-          )}
+                }
+              >
+                <div
+                  onClick={() => g.is_suppressor && onChangeCategory(categoryProp === g.key ? "all" : g.key)}
+                  style={{
+                    padding: "3px 7px",
+                    borderRadius: 5,
+                    background: categoryProp === g.key ? pal.bgActive : pal.bgSub,
+                    border: `1px dashed ${categoryProp === g.key ? g.color : pal.border}`,
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    fontSize: 11,
+                    cursor: g.is_suppressor ? "pointer" : "help",
+                  }}
+                >
+                  <span style={{ fontWeight: 600, color: pal.textMain, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                    {g.icon} {g.short}
+                  </span>
+                  <span style={{ fontSize: 10, color: pal.textSub, whiteSpace: "nowrap" }}>
+                    {g.is_suppressor ? `已拦 ${g.detected_episodes} 次` : `📝 档案${g.kennel_dog_days}条`}
+                  </span>
+                </div>
+              </Popover>
+            ))}
+          </div>
         </div>
 
         {/* 右侧：智能护理提醒防重复引擎（直观展示“昨天刚洗过，今天绝不傻弹提醒”的产品闭环） */}
@@ -1189,11 +1185,11 @@ export default function CareAnalyticsPanel({
               value={scopeFilter}
               onChange={(v) => setScopeFilter(v as typeof scopeFilter)}
               options={[
-                { label: "疑似洗护", value: "care_only" },
-                { label: "🎯 台账洗浴/驱虫日", value: "gt_days" },
+                { label: `🎯 硬边界洗护 (${resp.summary.care_candidates})`, value: "care_only" },
+                { label: `🤝 人狗互动挑样池 (${resp.summary.interact_pool_cnt ?? 0})`, value: "interact_pool" },
+                { label: "📋 台账/档案日", value: "gt_days" },
                 { label: `⚡ 双引擎分歧 (${resp.summary.disagree_cnt})`, value: "disagree" },
-                { label: "🤝 双引擎共识", value: "consensus" },
-                { label: "🛡️ 已拦截换圈/误报", value: "suppressed" },
+                { label: "🛡️ 已拦换圈/误报", value: "suppressed" },
                 { label: "待核验", value: "unreviewed" },
                 { label: "全部", value: "all" },
               ]}

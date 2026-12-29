@@ -1178,7 +1178,7 @@ async def run_batch_generate_bg(
     _save_batch_state()
     try:
         async with SessionLocal() as db:
-            all_days = await list_available_days(db, limit=90)
+            all_days = await list_available_days(db, limit=365)
         date_set = set(dates) if dates else None
         targets = [
             d for d in all_days
@@ -1242,7 +1242,7 @@ async def collect_batch_export(
     slice_checkpoints: bool = True,
 ) -> dict[str, Any]:
     """汇总指定日期范围内已缓存的所有日期/场地结果（若未缓存则提示先批量推理）。"""
-    all_days = await list_available_days(db, limit=90)
+    all_days = await list_available_days(db, limit=365)
     targets = [
         d for d in all_days
         if start_date <= d["date"] <= end_date and (site == "__all" or d["site"] == site)
@@ -1463,7 +1463,7 @@ async def run_auto_daily_all_models(
     errors: list[str] = []
     try:
         async with SessionLocal() as db:
-            all_days = await list_available_days(db, limit=90)
+            all_days = await list_available_days(db, limit=365)
         targets = [d for d in all_days if d["date"] in date_set]
         targets.sort(key=lambda x: (x["date"], x["site"]))
         if not targets:

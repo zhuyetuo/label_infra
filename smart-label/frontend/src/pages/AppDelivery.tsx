@@ -2352,7 +2352,7 @@ export default function AppDelivery() {
     setLoadingDays(true);
     try {
       const m = modelOverride ?? edgeModel;
-      const list = await request.get<never, DayOption[]>("/app-delivery/days", { params: { limit: 90, model: m } });
+      const list = await request.get<never, DayOption[]>("/app-delivery/days", { params: { limit: 365, model: m } });
       if (reqId !== loadDaysReqRef.current) return;
       setDays(list);
       // 初始化批量起止日期（优先 12-01 到 12-07 或最近 7 天）
