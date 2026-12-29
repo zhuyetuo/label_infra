@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import time
 from urllib.parse import urlencode
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -2665,3 +2665,24 @@ async def guess_care_sequence(body: CareSequenceGuessIn):
     scored["narrative"] = "；".join(nar_parts) + "。 " + conclusion
     return ok(scored)
 
+
+@router.post("/care-profiles/import")
+async def import_care_profiles(file: UploadFile = File(...)):
+    import asyncio
+    from app.services.care_profile_service import import_profiles_xlsx
+    from app.services.care_sequence_service import invalidate_care_cache
+
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="上传文件为空")
+    saved = await asyncio.to_thread(import_profiles_xlsx, raw, file.filename or "宠物健康管理表.xlsx")
+    invalidate_care_cache()
+    profs = saved.get("profiles") or []
+    return ok({
+        "imported_at": saved.get("imported_at"),
+        "source": saved.get("source"),
+        "count": len(profs),
+        "dogs": sum(1 for x in profs if x.get("species") == "dog"),
+        "cats": sum(1 for x in profs if x.get("species") == "cat"),
+        "profiles": profs,
+    })

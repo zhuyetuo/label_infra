@@ -62,6 +62,23 @@ CARE_CATALOG: list[dict[str, Any]] = [
         "collect_guide": "补采建议：影棚或家庭给狗滴洁耳液/擦耳 10~15 次（重点录保定擦耳 → 松手后连续猛甩头全过程）",
     },
     {
+        "key": "eye_care",
+        "name": "眼部护理 / 擦眼泪 / 滴眼药",
+        "short": "眼部护理",
+        "icon": "👁️",
+        "color": "#7e57c2",
+        "tier": "low",
+        "tier_label": "弱序列 · 需档案先验",
+        "cycle_days": 1,
+        "target_samples": 40,
+        "label_codes": ["CARE_GROOMING_eye_care"],
+        "aux_codes": ["SOC_HUMAN_pet"],
+        "care_db_categories": ["擦眼", "眼部护理", "滴眼药"],
+        "rule_formula": "[清醒活动中] → [12~100s 托头短静止(≥85%)] → [松手后无甩头/无抓挠，直接恢复活动]（与滴耳液的区别：后序没有甩头脉冲）",
+        "reminder_action": "档案标记『眼泪/分泌物需每天护理』的狗：当日检出即打卡，未检出晚间轻提醒；无档案的狗不扫（停顿太常见会误报）",
+        "collect_guide": "补采建议：影棚 bibi（档案：眼泪·每天2次+）每天擦眼时记下时刻，2 周可得 20~30 段；同时录 10 段『只是停下来张望』作为负例",
+    },
+    {
         "key": "wipe_paws",
         "name": "遛后擦脚 / 湿巾擦身",
         "short": "擦脚/擦身",
@@ -113,21 +130,38 @@ CARE_CATALOG: list[dict[str, Any]] = [
         "collect_guide": "补采建议：影棚对长毛/双层毛犬（博美/贵宾/金毛）用针梳全身梳毛 3~10 分钟，采集 15~25 段",
     },
     {
-        "key": "nail_teeth",
-        "name": "剪指甲 / 刷牙保定",
-        "short": "剪甲/刷牙",
-        "icon": "🪥",
+        "key": "nail_clip",
+        "name": "剪指甲 / 修脚毛",
+        "short": "剪指甲",
+        "icon": "💅",
         "color": "#5c6bc0",
         "tier": "medium",
-        "tier_label": "中可行 · 保定+微挣扎",
-        "cycle_days": 14,
-        "target_samples": 40,
-        "label_codes": ["CARE_GROOMING_nail_clip", "CARE_GROOMING_teeth_brush"],
+        "tier_label": "中可行 · 保定+缩爪",
+        "cycle_days": 30,
+        "target_samples": 30,
+        "label_codes": ["CARE_GROOMING_nail_clip"],
         "aux_codes": ["ACT_STRUGGLE"],
-        "care_db_categories": ["剪指甲", "刷牙"],
-        "rule_formula": "[日间清醒态] → [3~8m 强保定高静止(≥86%) + 穿插 3~5 次 2~5s 短促缩爪/扭头躲闪脉冲]",
-        "reminder_action": "到期提醒前若检测到疑似保定护理，改写推送文案柔性确认是否已剪指甲/刷牙",
-        "collect_guide": "补采建议：影棚实拍剪指甲与洁牙指套刷牙各 10~15 段（重点捕捉抱住保定 + 缩爪仰头微挣扎特征）",
+        "care_db_categories": ["剪指甲"],
+        "rule_formula": "[日间清醒态] → [3~8m 强保定高静止(≥86%) + 穿插 3 次左右短促缩爪脉冲，头部基本不动(切换<1次/m)]",
+        "reminder_action": "月度到期前检出疑似保定修甲 → 柔性确认“刚剪过指甲吗？”，确认后顺延 30 天",
+        "collect_guide": "补采建议：影棚实拍剪指甲 10~15 段（抱住保定 → 逐个爪子剪 → 缩爪挣扎），与刷牙分开录",
+    },
+    {
+        "key": "teeth_brush",
+        "name": "刷牙 / 口腔护理",
+        "short": "刷牙",
+        "icon": "🪥",
+        "color": "#3f51b5",
+        "tier": "medium",
+        "tier_label": "中可行 · 保定+扭头",
+        "cycle_days": 7,
+        "target_samples": 30,
+        "label_codes": ["CARE_GROOMING_teeth_brush"],
+        "aux_codes": ["ACT_STRUGGLE"],
+        "care_db_categories": ["刷牙", "口腔护理"],
+        "rule_formula": "[日间清醒态] → [3~8m 强保定高静止(≥86%) + 穿插 ≥4 次扭头躲闪(颈部切换 ≥1次/m)]（与剪指甲的区别：头动多）",
+        "reminder_action": "周度口腔护理：检出即打卡顺延 7 天；档案有牙结石的狗到期未检出时提醒",
+        "collect_guide": "补采建议：影棚 bibi/巴利（档案：牙结石·每周一次）每次刷牙记下时刻，各 10~15 段",
     },
     {
         "key": "topical_deworm",
@@ -141,10 +175,64 @@ CARE_CATALOG: list[dict[str, Any]] = [
         "target_samples": 15,
         "label_codes": ["CARE_GROOMING_topical_deworm"],
         "aux_codes": [],
-        "care_db_categories": ["驱虫"],
+        "care_db_categories": ["驱虫", "体外驱虫", "内外同驱"],
         "rule_formula": "[正常佩戴] → [日间非充电摘下项圈 75~260m 等肩颈药水干透] → [重戴后平稳静息(无洗澡甩水亢奋)]",
         "reminder_action": "临近月度驱虫日检测到长摘不充电且无洗后疯跑时，轻提示“刚滴过体外驱虫药了吗？点此顺延下月提醒”",
         "collect_guide": "补采建议：结合每月例行驱虫（如 1 月新狗入笼驱虫），记录滴药摘圈 → 干透重戴全流程时间戳 8~10 例",
+    },
+    {
+        "key": "oral_med",
+        "name": "喂药 / 体内驱虫（口服）",
+        "short": "喂药/内驱",
+        "icon": "💊",
+        "color": "#8d6e63",
+        "tier": "record",
+        "tier_label": "记录类 · 不靠 IMU",
+        "record_only": True,
+        "cycle_days": 30,
+        "target_samples": 10,
+        "label_codes": ["CARE_GROOMING_oral_med"],
+        "aux_codes": ["ING_EAT"],
+        "care_db_categories": ["体内驱虫", "内外同驱", "喂药"],
+        "rule_formula": "不做 IMU 识别：口服药片/咀嚼片与进食波形几乎一样；走 App 打卡 / 健康档案记录",
+        "reminder_action": "按档案『上次体内驱虫 → 下次体内驱虫』个性化周期提醒；打卡后自动顺延",
+        "collect_guide": "无需补采 IMU；保证健康档案/打卡里每次喂药日期完整即可",
+    },
+    {
+        "key": "anal_gland",
+        "name": "挤肛门腺",
+        "short": "肛门腺",
+        "icon": "🍑",
+        "color": "#a1887f",
+        "tier": "record",
+        "tier_label": "记录类 + 蹭屁股信号",
+        "record_only": True,
+        "cycle_days": 90,
+        "target_samples": 10,
+        "label_codes": ["CARE_GROOMING_anal_gland"],
+        "aux_codes": ["rub_body_rump", "rub_body_butt", "rub_body_anus", "lick_body_anus"],
+        "care_db_categories": ["肛门腺", "挤肛门腺"],
+        "rule_formula": "多在洗澡时顺带做，本身不单独识别；后续用『蹭屁股/拖屁股、舔肛周』频次上升作为『该清肛门腺了』的提醒信号",
+        "reminder_action": "按档案周期（如三月一次）提醒；若检测到蹭屁股频次升高则提前提醒",
+        "collect_guide": "补采建议：标注『蹭-臀尾会阴（坐地/拖屁股）』『舔-肛周』样本（目前仅 3 段），用于训练提醒信号",
+    },
+    {
+        "key": "vet_visit",
+        "name": "疫苗 / 就医",
+        "short": "疫苗就医",
+        "icon": "🏥",
+        "color": "#ef6c00",
+        "tier": "record",
+        "tier_label": "记录类 · 低频",
+        "record_only": True,
+        "cycle_days": 365,
+        "target_samples": 5,
+        "label_codes": ["CARE_GROOMING_vet_visit"],
+        "aux_codes": [],
+        "care_db_categories": ["疫苗", "免疫", "就医"],
+        "rule_formula": "走记录；弱线索：长时间外出 + 回来后活动量明显下降（打针后精神差）",
+        "reminder_action": "年度免疫到期提醒；就医后 24~48h 关注活动量/食欲恢复",
+        "collect_guide": "无需补采 IMU；档案里补齐免疫完成日期",
     },
     {
         "key": "collar_swap",
@@ -167,6 +255,17 @@ CARE_CATALOG: list[dict[str, Any]] = [
 ]
 
 CARE_BY_KEY: dict[str, dict[str, Any]] = {c["key"]: c for c in CARE_CATALOG}
+
+# 台账 / 健康档案里的类别名 → 护理类别（一条记录可对应多个类别，如「内外同驱」）
+GT_CATEGORY_MAP: dict[str, list[str]] = {}
+for _c in CARE_CATALOG:
+    for _n in _c.get("care_db_categories", []):
+        GT_CATEGORY_MAP.setdefault(_n, []).append(_c["key"])
+GT_BATH_NAMES = {n for n, ks in GT_CATEGORY_MAP.items() if "bath" in ks}
+GT_DEWORM_NAMES = {n for n, ks in GT_CATEGORY_MAP.items() if "topical_deworm" in ks}
+# 能用 IMU 识别、参与打分的类别（记录类不进打分）
+SCORED_CARE_KEYS = [c["key"] for c in CARE_CATALOG if not c.get("record_only")]
+PRIORITY_CARE_KEYS = ("bath", "ear_clean", "salon_trim", "topical_deworm", "nail_clip", "teeth_brush", "eye_care")
 
 _BAT_CACHE: dict[str, tuple[float, dict[str, list[tuple[float, float, int]]]]] = {}
 _BAT_LOCK = threading.Lock()
@@ -428,6 +527,9 @@ def score_sequence_features(feat: dict[str, Any]) -> dict[str, Any]:
     env_type = str(feat.get("env_type") or "home_studio")  # "kennel" | "home_studio"
     has_kennel_bath_gt = bool(feat.get("has_kennel_bath_gt", False))
     has_kennel_deworm_gt = bool(feat.get("has_kennel_deworm_gt", False))
+    # 健康档案先验：个性化周期（几天一次）+ 距上次档案记录几天（只用当天以前的记录，不泄漏当天真值）
+    prof_cycles: dict[str, float] = feat.get("profile_cycles") or {}
+    prof_since: dict[str, int] = feat.get("profile_days_since") or {}
 
     # ───────────────── 引擎 ①：纯粹基于前后序列类别与时长的规则状态机 (Rule FSM) ─────────────────
     rule_cat = "none"
@@ -479,10 +581,20 @@ def score_sequence_features(feat: dict[str, Any]) -> dict[str, Any]:
             rule_conf = 73
             rule_formula = f"[清醒态持续 {core_m:.1f}m · 静止 {int(c_rst*100)}% 均匀穿插 {bursts} 段短促顺刮微振]"
         elif is_daytime and pre_sl_r < 0.15 and 2.5 <= core_m <= 8.5 and c_rst >= 0.86 and 3 <= bursts <= 5 and post_sc == 0:
-            rule_cat = "nail_teeth"
-            rule_id = "R7_RESTRAINT_STRUGGLE"
-            rule_conf = 69
-            rule_formula = f"[清醒强制保定 {core_m:.1f}m (静止 {int(c_rst*100)}%) + 穿插 {bursts} 次短促缩爪/躲闪微挣扎]"
+            head_turn = bursts >= 4 and sw_rate >= 1.0
+            rule_cat = "teeth_brush" if head_turn else "nail_clip"
+            rule_id = "R7B_RESTRAINT_HEADTURN" if head_turn else "R7A_RESTRAINT_PAW"
+            rule_conf = 64
+            rule_formula = (
+                f"[清醒强制保定 {core_m:.1f}m (静止 {int(c_rst*100)}%) + {bursts} 次扭头躲闪 (颈部切换 {sw_rate:.1f}/m)] → 刷牙"
+                if head_turn
+                else f"[清醒强制保定 {core_m:.1f}m (静止 {int(c_rst*100)}%) + {bursts} 次缩爪微挣扎，头部少动] → 剪指甲"
+            )
+        elif is_daytime and pre_sl_r < 0.20 and 0.2 <= core_m <= 1.7 and c_rst >= 0.85 and bursts <= 2 and post_sc == 0 and pre_act_m >= 1.0:
+            rule_cat = "eye_care"
+            rule_id = "R8_BRIEF_HOLD_NO_SHAKE"
+            rule_conf = 58
+            rule_formula = f"[清醒活动 {pre_act_m:.1f}m] → [托头短静止 {core_m*60:.0f}s] → [松手后无甩头/抓挠，恢复活动]"
 
     # ───────────────── 引擎 ②：输入序列类别 + 多维环境/生理上下文揣测器 (Context Predictor) ─────────────────
     logits: dict[str, float] = {
@@ -491,7 +603,9 @@ def score_sequence_features(feat: dict[str, Any]) -> dict[str, Any]:
         "wipe_paws": -2.7,
         "salon_trim": -3.1,
         "brush_coat": -2.6,
-        "nail_teeth": -2.6,
+        "nail_clip": -2.8,
+        "teeth_brush": -2.8,
+        "eye_care": -3.0,
         "topical_deworm": -3.0,
         "collar_swap": -2.8,
         "spontaneous_itch": -1.9,
@@ -501,7 +615,7 @@ def score_sequence_features(feat: dict[str, Any]) -> dict[str, Any]:
     day_bonus = 0.7 if is_daytime else -1.5
 
     if c_unw >= 0.50:
-        for k_non in ("wipe_paws", "ear_clean", "brush_coat", "nail_teeth", "spontaneous_itch"):
+        for k_non in ("wipe_paws", "ear_clean", "brush_coat", "nail_clip", "teeth_brush", "eye_care", "spontaneous_itch"):
             logits[k_non] -= 5.0
 
         if takeover or charging is True:
@@ -587,13 +701,53 @@ def score_sequence_features(feat: dict[str, Any]) -> dict[str, Any]:
                 logits["brush_coat"] -= 0.8
                 clues.append("⚠️ 狗场单间日常较少人工长时间梳毛，引擎②降权梳毛、提示可能为笼内张望微动")
 
-        # 剪指甲/刷牙强保定微挣扎
+        # 剪指甲 vs 刷牙：同样是强保定，剪指甲主要是爪子缩回（颈部少动），刷牙是扭头躲闪（颈部切换多）
         if 2.2 <= core_m <= 9.0 and c_rst >= 0.84 and 3 <= bursts <= 5 and post_sc == 0 and pre_sl_r < 0.20:
-            logits["nail_teeth"] += 2.4 + day_bonus
-            clues.append(f"高静止强保定 ({int(c_rst*100)}%) 穿插 {bursts} 次 2~5s 短促缩爪/扭头微挣扎")
+            head_turn = bursts >= 4 and sw_rate >= 1.0
+            main_k, sub_k = ("teeth_brush", "nail_clip") if head_turn else ("nail_clip", "teeth_brush")
+            logits[main_k] += 2.4 + day_bonus
+            logits[sub_k] += 1.3 + day_bonus
+            clues.append(
+                f"高静止强保定 ({int(c_rst*100)}%) 穿插 {bursts} 次微挣扎，颈部切换 {sw_rate:.1f}/m → "
+                + ("扭头多，偏刷牙" if head_turn else "头部少动，偏剪指甲")
+            )
             if env_type == "kennel":
                 logits["normal_daily"] += 1.8
-                logits["nail_teeth"] -= 0.6
+                logits["nail_clip"] -= 0.6
+                logits["teeth_brush"] -= 0.6
+
+        # 眼部护理：活动中插入十几秒~1.5 分钟托头静止，松手后不甩头（和滴耳液区分）
+        if 0.2 <= core_m <= 1.8 and c_rst >= 0.82 and bursts <= 2 and post_sc == 0 and pre_sl_r < 0.25:
+            logits["eye_care"] += 1.6 + day_bonus
+            logits["normal_daily"] += 1.0
+            clues.append(f"清醒活动中插入 {core_m*60:.0f}s 短暂托头静止，松手后无甩头/抓挠（区别于滴耳液）")
+            if env_type == "kennel":
+                logits["normal_daily"] += 2.0
+
+    # 健康档案先验：高频护理项加权；刚做过的低频项降权（不会两天洗两次澡）；到期的加权
+    for pk, cyc in prof_cycles.items():
+        if pk not in logits:
+            continue
+        try:
+            cyc_f = float(cyc)
+        except (TypeError, ValueError):
+            continue
+        meta_s = CARE_BY_KEY.get(pk, {}).get("short", pk)
+        if cyc_f <= 1.0:
+            logits[pk] += 1.5
+            clues.append(f"📋 档案：该犬{meta_s}需每天做（约 {cyc_f:g} 天/次），提升先验")
+        elif cyc_f <= 3.0:
+            logits[pk] += 0.9
+        elif cyc_f <= 7.0:
+            logits[pk] += 0.4
+        dsn = prof_since.get(pk)
+        if dsn is not None and cyc_f >= 7.0:
+            if dsn < cyc_f * 0.35:
+                logits[pk] -= 1.0
+                clues.append(f"📋 档案：{dsn} 天前刚做过{meta_s}（周期 {cyc_f:g} 天），短期重复可能性低")
+            elif dsn >= cyc_f * 0.85:
+                logits[pk] += 0.8
+                clues.append(f"📋 档案：距上次{meta_s}已 {dsn} 天（周期 {cyc_f:g} 天），已到期")
 
     max_l = max(logits.values())
     exps = {k: math.exp(v - max_l) for k, v in logits.items()}
@@ -660,7 +814,7 @@ def score_sequence_features(feat: dict[str, Any]) -> dict[str, Any]:
             "best_care_category": best_care_cat,
             "best_care_prob": best_care_prob,
             "top3": top3,
-            "clues": clues[:4],
+            "clues": clues[:5],
         },
         "fused": {
             "category": fused_cat,
@@ -681,6 +835,8 @@ def _scan_dog_day_candidates(
     bat_map: dict[str, list[tuple[float, float, int]]],
     care_gt_map: dict[tuple[str, str], list[dict[str, Any]]],
     reviews_map: dict[str, dict[str, Any]],
+    profile: dict[str, Any] | None = None,
+    profile_gt_map: dict[tuple[str, str], list[dict[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
     dn = str(dog.get("dog_name") or "").strip()
     if not dn:
@@ -699,8 +855,26 @@ def _scan_dog_day_candidates(
     itch_rate_h = round(sc_cnt_day / wear_h, 2)
 
     day_gt_list = care_gt_map.get((ds, dn), [])
-    has_bath_gt = any(g["category"] in ("洗澡", "药浴") for g in day_gt_list)
-    has_deworm_gt = any(g["category"] == "驱虫" for g in day_gt_list)
+    has_bath_gt = any(g["category"] in GT_BATH_NAMES for g in day_gt_list)
+    has_deworm_gt = any(g["category"] in GT_DEWORM_NAMES for g in day_gt_list)
+
+    # 健康档案：只对狗生效；距上次记录天数只用 ds 之前的记录（不把当天真值喂给引擎）
+    prof_cycles: dict[str, float] = {}
+    prof_since: dict[str, int] = {}
+    if profile and profile.get("species") == "dog":
+        prof_cycles = dict(profile.get("cycles") or {})
+        try:
+            d_cur = _dt.strptime(ds, "%Y-%m-%d").date()
+            for rec in profile.get("records") or []:
+                if rec["date"] >= ds:
+                    continue
+                gap_d = (d_cur - _dt.strptime(rec["date"], "%Y-%m-%d").date()).days
+                for ck in rec.get("cats") or []:
+                    if ck not in prof_since or gap_d < prof_since[ck]:
+                        prof_since[ck] = gap_d
+        except Exception:
+            prof_since = {}
+    disp_gt_list = day_gt_list + list((profile_gt_map or {}).get((ds, dn), []))
 
     macro: list[list[Any]] = []
     for es, ee, cid, is_sl, sq in compact_f:
@@ -1033,7 +1207,71 @@ def _scan_dog_day_candidates(
                     last_grid_hit_t = cur_t
         cur_t += 300.0
 
-    matched_gt = next((g for g in day_gt_list if g["category"] in ("洗澡", "药浴", "驱虫")), (day_gt_list[0] if day_gt_list else None))
+    # ── 通道 B4：活动中短暂托头静止（眼部护理）──
+    # 狗停下来十几秒太常见，只对『档案标明眼部需 ≤3 天一次护理』且在家庭/影棚环境的狗扫，否则会大量误报
+    eye_cyc = prof_cycles.get("eye_care")
+    if env_type == "home_studio" and eye_cyc is not None and float(eye_cyc) <= 3.0:
+        last_eye_t = -1e9
+        for cid, sl, st, ee, sq0, _sq1 in macro:
+            if cid != 1 or sl:
+                continue
+            dur_s = ee - st
+            if not (12.0 <= dur_s <= 100.0) or (st - last_eye_t) < 1800.0:
+                continue
+            dt_e = _dt.fromtimestamp(st, _TZ_CN)
+            hr = dt_e.hour + dt_e.minute / 60.0
+            if not (7.5 <= hr <= 22.0):
+                continue
+            pre3 = _window_stats_fast(ends_f, compact_f, st - 180.0, st)
+            if pre3["active_ratio"] < 0.45 or pre3["unworn_ratio"] > 0.10:
+                continue
+            post2 = _window_stats_fast(ends_f, compact_f, ee, ee + 120.0)
+            if post2["scratch_cnt"] > 0 or post2["active_ratio"] < 0.25:
+                continue
+            hold = _window_stats_fast(ends_f, compact_f, st, ee)
+            pre15 = _window_stats_fast(ends_f, compact_f, st - 900.0, st)
+            raw_candidates.append({
+                "kind": "brief_hold",
+                "t0": st,
+                "t1": ee,
+                "imu": (dog.get("source_imus") or [""])[0],
+                "anchor_seq": sq0 or 1,
+                "seqs": [sq0 or 1],
+                "chain": [
+                    {"stage": "前序 3m", "label": f"清醒活动 {int(pre3['active_ratio']*100)}%", "type": "pre"},
+                    {"stage": "核心托头", "label": f"短静止 {int(dur_s)}s", "type": "core"},
+                    {"stage": "后序 2m", "label": f"恢复活动 {int(post2['active_ratio']*100)}% · 无甩头", "type": "post"},
+                ],
+                "feat": {
+                    "kind": "brief_hold",
+                    "env_type": env_type,
+                    "hour": round(hr, 2),
+                    "core_dur_min": round(dur_s / 60.0, 2),
+                    "pre_active_min": round(pre3["active_s"] / 60.0, 1),
+                    "pre_walk_streak_min": 0.0,
+                    "pre_sleep_ratio": pre15["sleep_ratio"],
+                    "core_unworn_ratio": 0.0,
+                    "core_rest_ratio": hold["rest_ratio"],
+                    "core_active_ratio": hold["active_ratio"],
+                    "switch_rate_per_min": hold["switch_rate_per_min"],
+                    "short_bursts": hold["short_active_bursts"],
+                    "post_active_min": round(post2["active_s"] / 60.0, 1),
+                    "post_scratch_cnt": 0,
+                    "paired_takeover": False,
+                    "charging": False,
+                    "dog_itch_rate_h": itch_rate_h,
+                },
+            })
+            last_eye_t = st
+
+    for c in raw_candidates:
+        c["feat"]["profile_cycles"] = prof_cycles
+        c["feat"]["profile_days_since"] = prof_since
+
+    matched_gt = next(
+        (g for g in disp_gt_list if g["category"] in GT_CATEGORY_MAP),
+        (disp_gt_list[0] if disp_gt_list else None),
+    )
 
     episodes: list[dict[str, Any]] = []
     for c in raw_candidates:
@@ -1060,7 +1298,7 @@ def _scan_dog_day_candidates(
             "anchor_seq": c["anchor_seq"],
             "seqs": c["seqs"],
             "chain": c["chain"],
-            "features": c["feat"],
+            "features": {k: v for k, v in c["feat"].items() if k not in ("profile_cycles", "profile_days_since")},
             "rule": scored["rule"],
             "context": scored["context"],
             "fused": scored["fused"],
@@ -1088,7 +1326,7 @@ _CARE_CACHE_LOCK = threading.Lock()
 
 def _disk_cache_path(model: str, gap_mode: str, slice_checkpoints: bool) -> Path:
     safe_m = re.sub(r"[^A-Za-z0-9_.-]+", "_", model)
-    return Path(settings.nas_root) / "_smart_label_meta" / f"care_analytics_v3_{safe_m}_{gap_mode}_{int(slice_checkpoints)}.json"
+    return Path(settings.nas_root) / "_smart_label_meta" / f"care_analytics_v4_{safe_m}_{gap_mode}_{int(slice_checkpoints)}.json"
 
 
 async def compute_care_analytics(
@@ -1168,7 +1406,31 @@ async def compute_care_analytics(
                 for dn in dogs_list:
                     care_gt_by_day_dog.setdefault((ed, dn), []).append(item)
 
-    def _scan_all_sync() -> list[dict[str, Any]]:
+    # 健康档案（《宠物健康管理表》导入）：真值记录 + 个性化周期。档案记录单独放，不喂给引擎当当天先验
+    from app.services.care_profile_service import load_profiles_sync
+    prof_payload = load_profiles_sync()
+    profiles_list: list[dict[str, Any]] = prof_payload.get("profiles") or []
+    profiles_by_name: dict[str, dict[str, Any]] = {p["name"]: p for p in profiles_list}
+    profile_gt_by_day_dog: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    profile_gt_events: list[dict[str, Any]] = []
+    for p in profiles_list:
+        for ri, rec in enumerate(p.get("records") or []):
+            item = {
+                "id": -(len(profile_gt_events) + 1),
+                "site": "健康档案",
+                "date": rec["date"],
+                "date_label": rec["date"],
+                "category": rec["category"],
+                "title": f"健康档案·{rec['category']}",
+                "dogs": [p["name"]],
+                "source": "profile",
+                "cats": rec.get("cats") or [],
+                "species": p.get("species"),
+            }
+            profile_gt_events.append(item)
+            profile_gt_by_day_dog.setdefault((rec["date"], p["name"]), []).append(item)
+
+    def _scan_all_sync() -> tuple[list[dict[str, Any]], set[tuple[str, str]]]:
         bat_map = _load_battery_curves()
         revs = load_care_reviews_sync().get("items") or {}
         cfg_suffix = f"{model}_{gap_mode}_{'ckpt' if slice_checkpoints else 'raw'}_{svc.POST_VER}"
@@ -1179,6 +1441,7 @@ async def compute_care_analytics(
             fnames = []
 
         all_eps: list[dict[str, Any]] = []
+        scanned: set[tuple[str, str]] = set()
         for fn in fnames:
             ds = fn[:10]
             if not _DATE_RE.match(ds):
@@ -1191,11 +1454,17 @@ async def compute_care_analytics(
                 continue
             for dog in (dp.get("dogs") or []):
                 d_site = str(dog.get("site") or site)
-                all_eps.extend(_scan_dog_day_candidates(ds, d_site, dog, bat_map, care_gt_by_day_dog, revs))
+                dn_s = str(dog.get("dog_name") or "").strip()
+                if dog.get("events"):
+                    scanned.add((ds, dn_s))
+                all_eps.extend(_scan_dog_day_candidates(
+                    ds, d_site, dog, bat_map, care_gt_by_day_dog, revs,
+                    profile=profiles_by_name.get(dn_s), profile_gt_map=profile_gt_by_day_dog,
+                ))
         all_eps.sort(key=lambda x: (x["date"], x["start_ts"]), reverse=True)
-        return all_eps
+        return all_eps, scanned
 
-    episodes = await asyncio.to_thread(_scan_all_sync)
+    episodes, scanned_days = await asyncio.to_thread(_scan_all_sync)
 
     gap_radar: list[dict[str, Any]] = []
     for cat in CARE_CATALOG:
@@ -1227,14 +1496,20 @@ async def compute_care_analytics(
             elif v in ("reject", "relabel") and ep["fused"]["category"] == k and act_c != k:
                 rejected_fp += 1
 
+        all_gt_events = care_gt_events + profile_gt_events
         kennel_dog_days = sum(
-            len(ev["dogs"]) for ev in care_gt_events if ev["category"] in cat.get("care_db_categories", [])
+            len(ev["dogs"]) for ev in all_gt_events
+            if k in (ev.get("cats") or GT_CATEGORY_MAP.get(ev["category"], []))
         )
 
         target_n = int(cat["target_samples"])
         total_gold = direct_segs + confirmed_true
         coverage_pct = min(100, int(round((total_gold / max(1, target_n)) * 100)))
-        if total_gold == 0:
+        if cat.get("record_only"):
+            gap_status = "record"
+            gap_label = f"记录类 · 台账/档案 {kennel_dog_days} 条"
+            coverage_pct = min(100, int(round(kennel_dog_days / max(1, target_n) * 100)))
+        elif total_gold == 0:
             gap_status = "critical"
             gap_label = f"缺真值 (0/{target_n}段)"
         elif total_gold < target_n // 2:
@@ -1275,20 +1550,21 @@ async def compute_care_analytics(
     all_dates_seen = sorted({ep["date"] for ep in episodes})
     ref_latest_date = all_dates_seen[-1] if all_dates_seen else _dt.now(_TZ_CN).strftime("%Y-%m-%d")
 
+    _new_dog = lambda dk, site, dn: {  # noqa: E731
+        "dog_key": dk,
+        "site": site,
+        "dog_name": dn,
+        "care_count": 0,
+        "suppressed_swaps": 0,
+        "suppressed_fps": 0,
+        "disagree_count": 0,
+        "last_care_date": None,
+        "last_care_category": None,
+        "by_category_latest": {},
+    }
     for ep in episodes:
         dk = ep["dog_key"]
-        d_entry = dogs_map.setdefault(dk, {
-            "dog_key": dk,
-            "site": ep["site"],
-            "dog_name": ep["dog_name"],
-            "care_count": 0,
-            "suppressed_swaps": 0,
-            "suppressed_fps": 0,
-            "disagree_count": 0,
-            "last_care_date": None,
-            "last_care_category": None,
-            "by_category_latest": {},
-        })
+        d_entry = dogs_map.setdefault(dk, _new_dog(dk, ep["site"], ep["dog_name"]))
         fcat = ep["fused"]["category"]
         if ep.get("review") and ep["review"].get("verdict") == "reject":
             continue
@@ -1310,37 +1586,94 @@ async def compute_care_analytics(
         if ep["fused"]["agreement"] == "disagree":
             d_entry["disagree_count"] += 1
 
-    for gt in care_gt_events:
-        if not gt["date"]:
+    name_to_site = {d["dog_name"]: d["site"] for d in dogs_map.values()}
+    for gt in care_gt_events + profile_gt_events:
+        if not gt["date"] or gt.get("species") == "cat":
             continue
-        site_code = "bolangwang" if "博朗旺" in gt["site"] else ("yingpeng" if "影棚" in gt["site"] else "bolangwang")
-        mapped_cat = "bath" if gt["category"] in ("洗澡", "药浴") else ("topical_deworm" if gt["category"] == "驱虫" else None)
-        if not mapped_cat:
+        mapped_cats = gt.get("cats") or GT_CATEGORY_MAP.get(gt["category"], [])
+        if not mapped_cats:
             continue
         for dn in gt["dogs"]:
+            if gt.get("source") == "profile":
+                site_code = name_to_site.get(dn)
+                if not site_code:
+                    continue
+            else:
+                site_code = "bolangwang" if "博朗旺" in gt["site"] else ("yingpeng" if "影棚" in gt["site"] else "bolangwang")
             dk = f"{site_code}::{dn}"
-            d_entry = dogs_map.setdefault(dk, {
-                "dog_key": dk,
-                "site": site_code,
+            d_entry = dogs_map.setdefault(dk, _new_dog(dk, site_code, dn))
+            for mapped_cat in mapped_cats:
+                prev_dt = d_entry["by_category_latest"].get(mapped_cat)
+                if not prev_dt or gt["date"] > prev_dt:
+                    d_entry["by_category_latest"][mapped_cat] = gt["date"]
+            if not d_entry["last_care_date"] or gt["date"] > d_entry["last_care_date"]:
+                d_entry["last_care_date"] = gt["date"]
+                d_entry["last_care_category"] = mapped_cats[0]
+
+    # 每只狗挂上健康档案：个性化周期、下次到期、身体状况
+    for d_entry in dogs_map.values():
+        p = profiles_by_name.get(d_entry["dog_name"])
+        d_entry["has_profile"] = bool(p and p.get("species") == "dog")
+        pp = p if d_entry["has_profile"] else {}
+        d_entry["cycles"] = pp.get("cycles") or {}
+        d_entry["freq_text"] = pp.get("freq_text") or {}
+        d_entry["next_due"] = pp.get("next_due") or {}
+        d_entry["conditions"] = pp.get("conditions") or {}
+
+    # 档案真值核对：档案里记的那天，引擎有没有检出同类护理（±1 天）
+    def _shift(ds_: str, n: int) -> str:
+        return (_dt.strptime(ds_, "%Y-%m-%d") + _td(days=n)).strftime("%Y-%m-%d")
+
+    profile_validation: list[dict[str, Any]] = []
+    for gt in profile_gt_events:
+        dn = gt["dogs"][0]
+        for ck in gt.get("cats") or []:
+            meta = CARE_BY_KEY.get(ck) or {}
+            row = {
                 "dog_name": dn,
-                "care_count": 0,
-                "suppressed_swaps": 0,
-                "suppressed_fps": 0,
-                "disagree_count": 0,
-                "last_care_date": gt["date"],
-                "last_care_category": mapped_cat,
-                "by_category_latest": {},
-            })
-            prev_dt = d_entry["by_category_latest"].get(mapped_cat)
-            if not prev_dt or gt["date"] > prev_dt:
-                d_entry["by_category_latest"][mapped_cat] = gt["date"]
+                "dog_key": f"{name_to_site.get(dn, '')}::{dn}" if name_to_site.get(dn) else "",
+                "date": gt["date"],
+                "category": ck,
+                "record_name": gt["category"],
+                "species": gt.get("species"),
+                "status": "",
+                "episode_id": None,
+                "detail": "",
+            }
+            if gt.get("species") == "cat":
+                row["status"], row["detail"] = "not_dog", "猫，暂不做行为识别"
+            elif meta.get("record_only"):
+                row["status"], row["detail"] = "record_only", "记录类，不靠 IMU 识别"
+            elif not any((_shift(gt["date"], k), dn) in scanned_days for k in (-1, 0, 1)):
+                row["status"], row["detail"] = "no_data", "当天前后无该模型的推理缓存"
+            else:
+                win = {_shift(gt["date"], k) for k in (-1, 0, 1)}
+                cands = sorted(
+                    [e for e in episodes if e["dog_name"] == dn and e["date"] in win],
+                    key=lambda e: (0 if e["date"] == gt["date"] else 1, -e["fused"]["confidence"]),
+                )
+                hit = next((e for e in cands if e["fused"]["category"] == ck), None)
+                weak = None if hit else next((e for e in cands if ck in (e["rule"]["category"], e["context"]["category"])), None)
+                if hit:
+                    row["status"] = "hit"
+                    row["episode_id"] = hit["episode_id"]
+                    row["detail"] = f"{hit['date'][5:]} {hit['start_hm']}~{hit['end_hm']} 融合判为{meta.get('short', ck)} {hit['fused']['confidence']}%"
+                elif weak:
+                    row["status"] = "partial"
+                    row["episode_id"] = weak["episode_id"]
+                    row["detail"] = f"{weak['date'][5:]} {weak['start_hm']} 单引擎命中，融合判为 {weak['fused']['category']}"
+                else:
+                    row["status"] = "miss"
+                    row["detail"] = f"有数据但未检出（当天候选 {len(cands)} 条）"
+            profile_validation.append(row)
+    profile_validation.sort(key=lambda r: (r["date"], r["dog_name"]), reverse=True)
 
     # 分层保留全部高价值事件（不因按日期截断而丢失11月/12月初的药浴/驱虫/清耳/美容记录）
     priority_eps = [
         e for e in episodes
         if e.get("review")
-        or (e.get("kennel_gt") and e["kennel_gt"]["category"] in ("洗澡", "药浴", "驱虫"))
-        or e["fused"]["category"] in ("bath", "ear_clean", "salon_trim", "topical_deworm", "nail_teeth")
+        or (e.get("kennel_gt") and e["kennel_gt"]["category"] in GT_CATEGORY_MAP)
+        or e["fused"]["category"] in PRIORITY_CARE_KEYS
         or e["rule"]["category"] in ("bath", "ear_clean", "salon_trim", "topical_deworm")
     ]
     prio_ids = {e["episode_id"] for e in priority_eps}
@@ -1355,7 +1688,16 @@ async def compute_care_analytics(
         "dogs": sorted(dogs_map.values(), key=lambda x: (x["site"], -x["care_count"], x["dog_name"])),
         "episodes": final_eps,
         "total_episodes": len(episodes),
-        "kennel_care_logs": [g for g in care_gt_events if g["category"] in ("洗澡", "药浴", "驱虫")][:30],
+        "kennel_care_logs": [g for g in care_gt_events if g["category"] in GT_CATEGORY_MAP][:30],
+        "profile_meta": {
+            "imported_at": prof_payload.get("imported_at"),
+            "source": prof_payload.get("source"),
+            "count": len(profiles_list),
+            "dogs": sum(1 for p in profiles_list if p.get("species") == "dog"),
+            "cats": sum(1 for p in profiles_list if p.get("species") == "cat"),
+        },
+        "profiles": profiles_list,
+        "profile_validation": profile_validation,
         "summary": {
             "care_candidates": sum(1 for e in episodes if e["fused"]["is_care"]),
             "suppressed_collar_swaps": sum(1 for e in episodes if e["fused"]["is_suppressor"]),
@@ -1364,7 +1706,7 @@ async def compute_care_analytics(
             "disagree_cnt": sum(1 for e in episodes if e["fused"]["agreement"] == "disagree"),
             "context_only_cnt": sum(1 for e in episodes if e["fused"]["agreement"] == "context_only"),
             "reviewed_cnt": sum(1 for e in episodes if e.get("review")),
-            "zero_sample_categories": sum(1 for g in gap_radar if not g.get("is_suppressor") and g["total_gold"] == 0),
+            "zero_sample_categories": sum(1 for g in gap_radar if not g.get("is_suppressor") and not g.get("record_only") and g["total_gold"] == 0),
         },
     }
     with _CARE_CACHE_LOCK:
@@ -1384,7 +1726,7 @@ def invalidate_care_cache() -> None:
         _CARE_ANALYTICS_CACHE.clear()
     try:
         meta_dir = Path(settings.nas_root) / "_smart_label_meta"
-        for p_old in meta_dir.glob("care_analytics_v3_*.json"):
+        for p_old in meta_dir.glob("care_analytics_v*_*.json"):
             p_old.unlink(missing_ok=True)
     except Exception:
         pass

@@ -17,14 +17,17 @@ import {
   Tag,
   Tooltip,
   Typography,
+  Upload,
   message,
 } from "antd";
 import {
   CheckOutlined,
   CloseOutlined,
   ExperimentOutlined,
+  FileExcelOutlined,
   PlayCircleOutlined,
   ReloadOutlined,
+  UploadOutlined,
 } from "@ant-design/icons";
 import request, { errMsg } from "@/utils/request";
 import { useThemeStore } from "@/stores/themeStore";
@@ -46,6 +49,7 @@ export interface CareCatalogItem {
   label_codes: string[];
   aux_codes: string[];
   is_suppressor?: boolean;
+  record_only?: boolean;
   rule_formula: string;
   reminder_action: string;
   collect_guide: string;
@@ -64,7 +68,7 @@ export interface CareGapRadarItem extends CareCatalogItem {
   precision_pct: number | null;
   total_gold: number;
   coverage_pct: number;
-  gap_status: "critical" | "shortage" | "moderate" | "ready";
+  gap_status: "critical" | "shortage" | "moderate" | "ready" | "record";
   gap_label: string;
 }
 
@@ -79,6 +83,23 @@ export interface CareDogSummary {
   last_care_date: string | null;
   last_care_category: string | null;
   by_category_latest: Record<string, string>;
+  has_profile?: boolean;
+  cycles?: Record<string, number>;
+  freq_text?: Record<string, string>;
+  next_due?: Record<string, string>;
+  conditions?: Record<string, string>;
+}
+
+export interface CareProfileValidation {
+  dog_name: string;
+  dog_key: string;
+  date: string;
+  category: string;
+  record_name: string;
+  species?: string;
+  status: "hit" | "partial" | "miss" | "no_data" | "record_only" | "not_dog";
+  episode_id: string | null;
+  detail: string;
 }
 
 export interface CareChainStep {
@@ -179,6 +200,8 @@ export interface CareAnalyticsResp {
     reviewed_cnt: number;
     zero_sample_categories: number;
   };
+  profile_meta?: { imported_at: string | null; source: string; count: number; dogs: number; cats: number };
+  profile_validation?: CareProfileValidation[];
 }
 
 interface Props {
@@ -325,6 +348,44 @@ const SANDBOX_PRESETS = [
       dog_itch_rate_h: 0.5,
     },
   },
+  {
+    label: "👁️ 擦眼泪/滴眼药(托头无甩头)",
+    vals: {
+      hour: 9.5,
+      pre_active_min: 3.5,
+      pre_walk_streak_min: 0,
+      core_dur_min: 0.6,
+      core_unworn_ratio: 0.0,
+      core_rest_ratio: 0.92,
+      core_active_ratio: 0.08,
+      switch_rate_per_min: 0.5,
+      short_bursts: 1,
+      post_active_min: 1.8,
+      post_scratch_cnt: 0,
+      paired_takeover: false,
+      charging: false,
+      dog_itch_rate_h: 0.4,
+    },
+  },
+  {
+    label: "💅 剪指甲 vs 🪥 刷牙(扭头更多)",
+    vals: {
+      hour: 16,
+      pre_active_min: 5,
+      pre_walk_streak_min: 0,
+      core_dur_min: 4.5,
+      core_unworn_ratio: 0.0,
+      core_rest_ratio: 0.90,
+      core_active_ratio: 0.10,
+      switch_rate_per_min: 1.4,
+      short_bursts: 4,
+      post_active_min: 2.0,
+      post_scratch_cnt: 0,
+      paired_takeover: false,
+      charging: false,
+      dog_itch_rate_h: 0.3,
+    },
+  },
 ];
 
 function daysBetween(d1: string, d2: string): number {
@@ -385,6 +446,7 @@ export default function CareAnalyticsPanel({
   const [resp, setResp] = useState<CareAnalyticsResp | null>(null);
   const [scopeFilter, setScopeFilter] = useState<"care_only" | "all" | "gt_days" | "disagree" | "consensus" | "suppressed" | "unreviewed">("care_only");
   const [savingId, setSavingId] = useState<string>("");
+  const [uploadingProfile, setUploadingProfile] = useState(false);
 
   // 序列揣测沙盒状态
   const [sandboxOpen, setSandboxOpen] = useState(false);
@@ -538,6 +600,26 @@ export default function CareAnalyticsPanel({
     [visibleDogs, activeDogValid],
   );
 
+  const handleUploadProfile = async (file: File) => {
+    setUploadingProfile(true);
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const r = await request.post<never, { count: number; dogs: number; cats: number }>(
+        "/app-delivery/care-profiles/import",
+        fd,
+        { headers: { "Content-Type": "multipart/form-data" } },
+      );
+      message.success(`健康档案已导入：共 ${r.count} 只宠物（${r.dogs} 犬 / ${r.cats} 猫），正在刷新个性化周期与真值核对`);
+      await loadAnalytics(true);
+    } catch (e) {
+      message.error(`导入健康档案失败：${errMsg(e)}`);
+    } finally {
+      setUploadingProfile(false);
+    }
+    return false;
+  };
+
   if (loading && !resp) {
     return (
       <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", minHeight: 360 }}>
@@ -587,6 +669,91 @@ export default function CareAnalyticsPanel({
             🧪 序列揣测沙盒
           </Button>
           <Popover
+            trigger={["hover", "click"]}
+            placement="bottomLeft"
+            content={
+              <div style={{ width: 460, fontSize: 12, lineHeight: 1.55 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                  <b>📋 宠物健康档案（真值对照 + 个性化提醒周期）</b>
+                  <Upload
+                    accept=".xlsx"
+                    showUploadList={false}
+                    beforeUpload={(file) => {
+                      void handleUploadProfile(file as unknown as File);
+                      return false;
+                    }}
+                  >
+                    <Button size="small" type="primary" ghost icon={<UploadOutlined />} loading={uploadingProfile}>
+                      导入管理表(.xlsx)
+                    </Button>
+                  </Upload>
+                </div>
+                {resp.profile_meta?.count ? (
+                  <>
+                    <div style={{ fontSize: 11, color: pal.textSub, marginBottom: 6 }}>
+                      当前已接入 <b>{resp.profile_meta.count}</b> 份档案（{resp.profile_meta.dogs} 犬 / {resp.profile_meta.cats} 猫 · {resp.profile_meta.source || "宠物健康管理表"}）
+                    </div>
+                    <div style={{ maxHeight: 220, overflowY: "auto", display: "flex", flexDirection: "column", gap: 4 }}>
+                      {(resp.profile_validation || []).filter((v) => v.species !== "cat").map((v, idx) => {
+                        const badgeColor =
+                          v.status === "hit"
+                            ? "success"
+                            : v.status === "partial"
+                              ? "warning"
+                              : v.status === "record_only"
+                                ? "default"
+                                : v.status === "no_data"
+                                  ? "processing"
+                                  : "error";
+                        const badgeText =
+                          v.status === "hit"
+                            ? "✓ 已检出"
+                            : v.status === "partial"
+                              ? "⚡单引擎"
+                              : v.status === "record_only"
+                                ? "📝记录类"
+                                : v.status === "no_data"
+                                  ? "⏳无缓存"
+                                  : "✗未检出";
+                        return (
+                          <div
+                            key={idx}
+                            style={{
+                              padding: "4px 6px",
+                              borderRadius: 4,
+                              background: pal.bgSub,
+                              display: "flex",
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                              gap: 6,
+                              fontSize: 11.5,
+                            }}
+                          >
+                            <span>
+                              <b>{v.dog_name}</b> · {v.date} · {v.record_name}
+                            </span>
+                            <Space size={4}>
+                              <span style={{ fontSize: 10.5, color: pal.textSub }}>{v.detail}</span>
+                              <Tag color={badgeColor} style={{ margin: 0, fontSize: 10 }}>{badgeText}</Tag>
+                            </Space>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </>
+                ) : (
+                  <div style={{ color: pal.textSub, fontSize: 11.5 }}>
+                    上传《宠物健康管理表.xlsx》后，自动按每只狗的真实护理频次（如眼部每天2次、梳毛每天/3天一次）个性化提醒，并自动对照洗澡/驱虫日期验证识别率。
+                  </div>
+                )}
+              </div>
+            }
+          >
+            <Button size="small" icon={<FileExcelOutlined />}>
+              📋 健康档案{resp.profile_meta?.dogs ? ` (${resp.profile_meta.dogs}犬)` : ""}
+            </Button>
+          </Popover>
+          <Popover
             trigger="hover"
             placement="bottomLeft"
             content={
@@ -631,8 +798,8 @@ export default function CareAnalyticsPanel({
         </Space>
       </div>
 
-      {/* 上半区：左侧狗狗智能护理周期栏 + 右侧(8类样本缺口补采雷达 + 智能提醒顺延对比面板) */}
-      <div style={{ display: "flex", gap: 8, height: 238, flexShrink: 0, minHeight: 0 }}>
+      {/* 上半区：左侧狗狗智能护理周期栏 + 右侧(13类洗护全集缺口雷达 + 个性化提醒顺延面板) */}
+      <div style={{ display: "flex", gap: 8, height: 256, flexShrink: 0, minHeight: 0 }}>
         {/* 左侧狗狗列表 */}
         <div
           style={{
@@ -675,6 +842,7 @@ export default function CareAnalyticsPanel({
                 const isSel = activeDogValid === d.dog_key;
                 const lastBath = d.by_category_latest?.bath;
                 const bathAgo = lastBath ? daysBetween(lastBath, resp.ref_latest_date) : null;
+                const bathCycle = Math.round(d.cycles?.bath || 14);
                 return (
                   <div
                     key={d.dog_key}
@@ -689,18 +857,25 @@ export default function CareAnalyticsPanel({
                     }}
                   >
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                      <span style={{ fontWeight: 600, fontSize: 12, color: pal.textMain }}>{d.dog_name}</span>
+                      <span style={{ fontWeight: 600, fontSize: 12, color: pal.textMain }}>
+                        {d.dog_name}
+                        {d.has_profile && (
+                          <Tooltip title="已绑定《宠物健康管理表》个性化护理频次与既往记录">
+                            <span style={{ fontSize: 10, color: "#00acc1", marginLeft: 3 }}>📋</span>
+                          </Tooltip>
+                        )}
+                      </span>
                       {bathAgo !== null ? (
                         <span
                           style={{
                             fontSize: 10.5,
                             padding: "0 5px",
                             borderRadius: 4,
-                            background: bathAgo < 14 ? "rgba(82,196,26,0.16)" : "rgba(250,173,20,0.18)",
-                            color: bathAgo < 14 ? "#52c41a" : "#faad14",
+                            background: bathAgo < bathCycle ? "rgba(82,196,26,0.16)" : "rgba(250,173,20,0.18)",
+                            color: bathAgo < bathCycle ? "#52c41a" : "#faad14",
                           }}
                         >
-                          🛁 {bathAgo < 14 ? `${bathAgo}天前已洗·顺延` : `距洗${bathAgo}天`}
+                          🛁 {bathAgo < bathCycle ? `${bathAgo}天前已洗·顺延` : `距洗${bathAgo}天`}
                         </span>
                       ) : (
                         <span style={{ fontSize: 10.5, color: pal.textMuted }}>无洗浴记录</span>
@@ -733,8 +908,8 @@ export default function CareAnalyticsPanel({
         >
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <Space size={6}>
-              <Text strong style={{ fontSize: 12.5 }}>📊 8类护理 · 序列检出与数据缺口雷达</Text>
-              <span style={{ fontSize: 11, color: pal.textSub }}>（点卡片筛明细 · 悬停看补采方案与序列公式）</span>
+              <Text strong style={{ fontSize: 12.5 }}>📊 13类洗护全集 · 序列识别(10类) + 档案打卡(3类)</Text>
+              <span style={{ fontSize: 11, color: pal.textSub }}>（点卡片筛明细 · 悬停看序列公式与补采方案）</span>
             </Space>
             {categoryProp && categoryProp !== "all" && (
               <Button size="small" type="link" style={{ padding: 0, height: 18, fontSize: 11.5 }} onClick={() => onChangeCategory("all")}>
@@ -747,13 +922,13 @@ export default function CareAnalyticsPanel({
             style={{
               flex: 1,
               display: "grid",
-              gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
+              gridTemplateColumns: "repeat(5, minmax(0, 1fr))",
               gridTemplateRows: "repeat(2, minmax(0, 1fr))",
-              gap: 6,
+              gap: 5,
               minHeight: 0,
             }}
           >
-            {resp.gap_radar.map((g) => {
+            {resp.gap_radar.filter((g) => !g.record_only).map((g) => {
               const active = categoryProp === g.key;
               const statusColor =
                 g.gap_status === "ready"
@@ -787,7 +962,7 @@ export default function CareAnalyticsPanel({
                   <div
                     onClick={() => onChangeCategory(active ? "all" : g.key)}
                     style={{
-                      padding: "6px 8px",
+                      padding: "5px 7px",
                       borderRadius: 6,
                       cursor: "pointer",
                       background: active ? pal.bgActive : pal.bgSub,
@@ -798,42 +973,42 @@ export default function CareAnalyticsPanel({
                       overflow: "hidden",
                     }}
                   >
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
-                      <span style={{ fontWeight: 700, fontSize: 12, color: pal.textMain, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 3 }}>
+                      <span style={{ fontWeight: 700, fontSize: 11.5, color: pal.textMain, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
                         {g.icon} {g.short}
                       </span>
                       <span
                         style={{
-                          fontSize: 10,
-                          padding: "0 4px",
+                          fontSize: 9.5,
+                          padding: "0 3px",
                           borderRadius: 3,
                           background: `${g.color}22`,
                           color: g.color,
                           whiteSpace: "nowrap",
                         }}
                       >
-                        {g.is_suppressor ? "防误触" : `${g.cycle_days}天周期`}
+                        {g.is_suppressor ? "防误触" : `${g.cycle_days}天`}
                       </span>
                     </div>
 
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
                       <div>
-                        <span style={{ fontSize: 16, fontWeight: 800, color: g.color }}>{g.detected_episodes}</span>
-                        <span style={{ fontSize: 10.5, color: pal.textSub, marginLeft: 3 }}>
-                          段 (①{g.rule_hits}/②{g.context_hits})
+                        <span style={{ fontSize: 15, fontWeight: 800, color: g.color }}>{g.detected_episodes}</span>
+                        <span style={{ fontSize: 10, color: pal.textSub, marginLeft: 2 }}>
+                          (①{g.rule_hits}/②{g.context_hits})
                         </span>
                       </div>
                       {g.precision_pct !== null ? (
-                        <span style={{ fontSize: 11, fontWeight: 700, color: g.precision_pct >= 75 ? "#52c41a" : "#faad14" }}>
-                          准 {g.precision_pct}%
+                        <span style={{ fontSize: 10.5, fontWeight: 700, color: g.precision_pct >= 75 ? "#52c41a" : "#faad14" }}>
+                          准{g.precision_pct}%
                         </span>
                       ) : g.kennel_dog_days > 0 ? (
-                        <span style={{ fontSize: 10.5, color: "#faad14" }}>📋台账{g.kennel_dog_days}</span>
+                        <span style={{ fontSize: 10, color: "#faad14" }}>📋{g.kennel_dog_days}</span>
                       ) : null}
                     </div>
 
                     <div>
-                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10, marginBottom: 1 }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 9.5, marginBottom: 1 }}>
                         <span style={{ color: statusColor, fontWeight: 600 }}>{g.gap_label}</span>
                         <span style={{ color: pal.textMuted }}>
                           {g.aux_labeled_segs > 0 ? `原子${g.aux_labeled_segs > 999 ? `${(g.aux_labeled_segs / 1000).toFixed(0)}k` : g.aux_labeled_segs}` : `目标${g.target_samples}`}
@@ -853,6 +1028,48 @@ export default function CareAnalyticsPanel({
               );
             })}
           </div>
+
+          {/* 底部紧凑条：3类档案/打卡记录型护理（不硬靠IMU猜，走档案排期或关联信号） */}
+          {resp.gap_radar.some((g) => g.record_only) && (
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 5, flexShrink: 0 }}>
+              {resp.gap_radar.filter((g) => g.record_only).map((g) => (
+                <Popover
+                  key={g.key}
+                  trigger="hover"
+                  placement="top"
+                  content={
+                    <div style={{ maxWidth: 340, fontSize: 12, lineHeight: 1.55 }}>
+                      <div style={{ fontWeight: 700, marginBottom: 3 }}>{g.icon} {g.name} <Tag>{g.tier_label}</Tag></div>
+                      <div><b>定位：</b>{g.rule_formula}</div>
+                      <div style={{ marginTop: 3 }}><b>提醒策略：</b>{g.reminder_action}</div>
+                      <div style={{ marginTop: 3, color: "#faad14" }}><b>数据说明：</b>{g.collect_guide}</div>
+                    </div>
+                  }
+                >
+                  <div
+                    style={{
+                      padding: "3px 7px",
+                      borderRadius: 5,
+                      background: pal.bgSub,
+                      border: `1px dashed ${pal.border}`,
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      fontSize: 11,
+                      cursor: "help",
+                    }}
+                  >
+                    <span style={{ fontWeight: 600, color: pal.textMain, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                      {g.icon} {g.short} <span style={{ fontSize: 10, color: pal.textMuted }}>({g.cycle_days}天)</span>
+                    </span>
+                    <span style={{ fontSize: 10, color: pal.textSub, whiteSpace: "nowrap" }}>
+                      📝 档案{g.kennel_dog_days}条{g.aux_labeled_segs > 0 ? ` · 信号${g.aux_labeled_segs}段` : ""}
+                    </span>
+                  </div>
+                </Popover>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* 右侧：智能护理提醒防重复引擎（直观展示“昨天刚洗过，今天绝不傻弹提醒”的产品闭环） */}
@@ -872,23 +1089,31 @@ export default function CareAnalyticsPanel({
         >
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <Text strong style={{ fontSize: 12.5 }}>
-              🔔 智能提醒顺延体感 ({focusDogObj?.dog_name || "示例"})
+              🔔 个性化提醒顺延 ({focusDogObj?.dog_name || "示例"})
             </Text>
-            <Tag color="green" style={{ margin: 0, fontSize: 10.5 }}>防重复催办</Tag>
+            <Tag color={focusDogObj?.has_profile ? "cyan" : "green"} style={{ margin: 0, fontSize: 10.5 }}>
+              {focusDogObj?.has_profile ? "📋 档案定制周期" : "防重复催办"}
+            </Tag>
           </div>
 
-          <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
-            {(["bath", "topical_deworm", "ear_clean", "brush_coat"] as const).map((ck) => {
+          <div style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5, overflowY: "auto", flex: 1 }}>
+            {(focusDogObj?.has_profile
+              ? (["bath", "eye_care", "brush_coat", "ear_clean", "teeth_brush", "topical_deworm", "oral_med"] as const)
+              : (["bath", "topical_deworm", "ear_clean", "brush_coat", "teeth_brush"] as const)
+            ).map((ck) => {
               const meta = catMap.get(ck);
               if (!meta) return null;
+              const customCycle = focusDogObj?.cycles?.[ck];
+              const effCycle = customCycle ?? meta.cycle_days;
+              const freqTxt = focusDogObj?.freq_text?.[ck];
               const lastDt = focusDogObj?.by_category_latest?.[ck] || null;
               const ago = lastDt ? daysBetween(lastDt, resp.ref_latest_date) : null;
-              const remain = ago !== null ? meta.cycle_days - ago : null;
+              const remain = ago !== null ? Math.round(effCycle - ago) : null;
               return (
                 <div
                   key={ck}
                   style={{
-                    padding: "4px 7px",
+                    padding: "3px 6px",
                     borderRadius: 5,
                     background: pal.bgSub,
                     display: "flex",
@@ -900,24 +1125,24 @@ export default function CareAnalyticsPanel({
                     <span style={{ fontWeight: 600, color: pal.textMain }}>
                       {meta.icon} {meta.short}
                     </span>
-                    <span style={{ fontSize: 10.5, color: pal.textMuted, marginLeft: 5 }}>
-                      ({meta.cycle_days}天/次)
+                    <span style={{ fontSize: 10, color: customCycle ? "#00acc1" : pal.textMuted, marginLeft: 4 }}>
+                      ({freqTxt || `${effCycle}天/次`})
                     </span>
                   </div>
                   {lastDt && remain !== null ? (
                     remain > 0 ? (
-                      <Tooltip title={`最近感知/记录日期：${lastDt}（${ago}天前），传统固定闹钟若撞期已自动静默顺延！`}>
-                        <span style={{ fontSize: 11, color: "#52c41a", fontWeight: 600 }}>
-                          ✓ {lastDt.slice(5)}已做 · 顺延剩{remain}天
+                      <Tooltip title={`最近感知/档案日期：${lastDt}（${ago}天前），传统固定闹钟若撞期已自动静默顺延！`}>
+                        <span style={{ fontSize: 10.5, color: "#52c41a", fontWeight: 600 }}>
+                          ✓ {lastDt.slice(5)}已做·剩{remain}天
                         </span>
                       </Tooltip>
                     ) : (
-                      <span style={{ fontSize: 11, color: "#faad14", fontWeight: 600 }}>
-                        ⏰ 距上次{ago}天 · 可提醒
+                      <span style={{ fontSize: 10.5, color: "#faad14", fontWeight: 600 }}>
+                        ⏰ 距今{ago}天·可提醒
                       </span>
                     )
                   ) : (
-                    <span style={{ fontSize: 10.5, color: pal.textMuted }}>近期未感知 · 常规排期</span>
+                    <span style={{ fontSize: 10, color: pal.textMuted }}>待感知/打卡</span>
                   )}
                 </div>
               );
@@ -1243,7 +1468,7 @@ export default function CareAnalyticsPanel({
               <div>前序连续行走时长 (分钟): <b>{sbFeat.pre_walk_streak_min}m</b></div>
               <Slider min={0} max={60} step={1} value={sbFeat.pre_walk_streak_min} onChange={(v) => setSbFeat((o) => ({ ...o, pre_walk_streak_min: v }))} />
               <div>核心段持续时长 (分钟): <b>{sbFeat.core_dur_min}m</b></div>
-              <Slider min={1} max={200} step={0.5} value={sbFeat.core_dur_min} onChange={(v) => setSbFeat((o) => ({ ...o, core_dur_min: v }))} />
+              <Slider min={0.3} max={200} step={0.2} value={sbFeat.core_dur_min} onChange={(v) => setSbFeat((o) => ({ ...o, core_dur_min: v }))} />
               <div>核心段未佩戴占比 (摘下项圈=100%): <b>{Math.round(sbFeat.core_unworn_ratio * 100)}%</b></div>
               <Slider
                 min={0}

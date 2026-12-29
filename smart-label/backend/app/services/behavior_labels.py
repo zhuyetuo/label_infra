@@ -141,6 +141,12 @@ ROOTS: list[tuple[str, str, str, str, list]] = [
         ("salon_trim", "美容剃毛/修毛", []),
         ("topical_deworm", "体外驱虫/上药", []),
         ("collar_handle", "穿脱牵引/换戴项圈", []),
+        # 2026-12-29 对照《宠物健康管理表》补齐：眼部护理（每天高频）、肛门腺、口服药/体内驱虫、免疫就医。
+        # 只能追加在本组末尾（sort_order 按下标），已有项目的 label_definitions 需手动补（ensure 只补整根）
+        ("eye_care", "眼部护理/擦眼泪/滴眼药", []),
+        ("anal_gland", "挤肛门腺", []),
+        ("oral_med", "喂药/口服驱虫", []),
+        ("vet_visit", "疫苗/就医", []),
     ]),
 ]
 
