@@ -799,17 +799,36 @@ async def save_slot_segments(slot_id: str, body: SaveSlotSegmentsIn, user=Depend
         hit = next((s for s in slots if s.get("id") == slot_id), None)
         if not hit:
             return None
+        uname = getattr(user, "username", None) or "unknown"
+        now_iso = datetime.now(_TZ_CN).isoformat(timespec="seconds")
+        prev_by_id = {str(x.get("id")): x for x in (hit.get("segments") or []) if isinstance(x, dict) and x.get("id")}
         segs = []
         for sg in body.segments:
             st = max(0.0, float(sg.start_s))
             ed = max(st + 0.2, float(sg.end_s))
-            segs.append({"id": sg.id, "start_s": round(st, 2), "end_s": round(ed, 2), "note": (sg.note or "").strip()[:120]})
+            nt = (sg.note or "").strip()[:120]
+            old_seg = prev_by_id.get(str(sg.id))
+            if (
+                old_seg
+                and old_seg.get("start_s") == round(st, 2)
+                and old_seg.get("end_s") == round(ed, 2)
+                and (old_seg.get("note") or "") == nt
+                and old_seg.get("touched_at")
+            ):
+                t_by = old_seg.get("touched_by") or uname
+                t_at = old_seg.get("touched_at")
+            else:
+                t_by = uname
+                t_at = now_iso
+            segs.append({"id": sg.id, "start_s": round(st, 2), "end_s": round(ed, 2), "note": nt, "touched_by": t_by, "touched_at": t_at})
         segs.sort(key=lambda x: x["start_s"])
         hit["segments"] = segs
+        hit["updated_by"] = uname
+        hit["updated_at"] = now_iso
         hit["completed"] = bool(body.completed)
         if body.completed:
-            hit["completed_by"] = getattr(user, "username", None) or "unknown"
-            hit["completed_at"] = datetime.now(_TZ_CN).isoformat(timespec="seconds")
+            hit["completed_by"] = uname
+            hit["completed_at"] = now_iso
         else:
             hit["completed_by"] = None
             hit["completed_at"] = None

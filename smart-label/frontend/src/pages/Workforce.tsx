@@ -25,9 +25,18 @@ const fmtSec = (s: number | null | undefined) => {
 const PHOTO_PROJECT = "皮肤照片评级";
 const photoSecOf = (d: { projects?: { project: string; work_seconds: number }[] }) =>
   (d.projects ?? []).find((p) => p.project === PHOTO_PROJECT)?.work_seconds ?? 0;
-const APP_DELIVERY_PROJECT = "App 交付复核";
-const appDeliverySecOf = (d: { projects?: { project: string; work_seconds: number }[] }) =>
-  (d.projects ?? []).find((p) => p.project === APP_DELIVERY_PROJECT)?.work_seconds ?? 0;
+const APP_DELIVERY_PROJECT = "App 交付 · 人工复核";
+const appDeliverySecOf = (d: { projects?: { project: string; kind?: string; work_seconds: number }[] }) =>
+  (d.projects ?? [])
+    .filter((p) => p.kind === "app_delivery" || p.project === APP_DELIVERY_PROJECT || p.project === "App 交付复核")
+    .reduce((acc, p) => acc + (p.work_seconds ?? 0), 0);
+const fmtRemainEst = (e: { hours_left: number | null; days_left: number | null; minutes_left?: number | null }) => {
+  if (e.hours_left == null) return null;
+  if (e.hours_left < 0.2 && e.minutes_left != null) {
+    return `约 ${Math.max(1, Math.ceil(e.minutes_left))} 分钟`;
+  }
+  return `${e.hours_left} 小时 ≈ ${e.days_left} 天`;
+};
 const fmtHours = (s: number) => (s >= 3600 ? `${(s / 3600).toFixed(1)} 小时` : `${Math.round(s / 60)} 分`);
 const fmtTime = (v: string | null, f = "MM-DD HH:mm") => (v ? dayjs(v).format(f) : "-");
 const FILTER_KEY = "workforce-range";
@@ -148,7 +157,9 @@ export default function Workforce() {
       const workdays = countWorkdays(effStart, effEnd);
       const totalSeg = rows.reduce((acc, r) => acc + r.segments, 0);
       const totalCand = rows.reduce((acc, r) => acc + r.cands, 0);
-      const totalItems = totalSeg + totalCand;
+      const totalAppReviews = rows.reduce((acc, r) => acc + (r.app_reviews ?? 0), 0);
+      const totalPhotoRatings = rows.reduce((acc, r) => acc + (r.photo_ratings ?? 0), 0);
+      const totalItems = totalSeg + totalCand + totalAppReviews;
       const totalSubmits = rows.reduce((acc, r) => acc + r.submits, 0);
       const totalChecked = rows.reduce(
         (acc, r) => acc + (r.projects ?? []).reduce((a, p) => a + (p.checked ?? 0), 0),
@@ -156,6 +167,7 @@ export default function Workforce() {
       );
       const totalWorkSec = rows.reduce((acc, r) => acc + r.work_seconds, 0);
       const totalPhotoSec = rows.reduce((acc, r) => acc + photoSecOf(r), 0);
+      const totalAppSec = rows.reduce((acc, r) => acc + appDeliverySecOf(r), 0);
       const labelSec = Math.max(0, totalWorkSec - totalPhotoSec);
       const totalWorkHours = totalWorkSec / 3600;
       const avgItemsPerWorkday = totalItems / workdays;
@@ -163,15 +175,18 @@ export default function Workforce() {
       const avgHoursPerWorkday = totalWorkHours / workdays;
       const avgHoursPerActiveDay = totalWorkHours / Math.max(activeDays, 1);
       const saturationPct = (avgHoursPerWorkday / STD_WORKDAY_HOURS) * 100;
-      const itemsPerHour = labelSec > 0 ? totalItems / (labelSec / 3600) : 0;
+      const itemsPerHour = labelSec > 0
+        ? totalItems / (labelSec / 3600)
+        : (totalWorkSec > 0 && totalPhotoRatings > 0 ? totalPhotoRatings / (totalWorkSec / 3600) : 0);
       return {
         name, firstDay, lastDay, effStart, effEnd, activeDays, workdays,
-        totalSeg, totalCand, totalItems, totalSubmits, totalChecked,
+        totalSeg, totalCand, totalAppReviews, totalAppSec, totalPhotoRatings,
+        totalItems, totalSubmits, totalChecked,
         totalWorkSec, totalWorkHours,
         avgItemsPerWorkday, avgItemsPerActiveDay,
         avgHoursPerWorkday, avgHoursPerActiveDay, saturationPct, itemsPerHour,
       };
-    }).sort((a, b) => b.totalItems - a.totalItems);
+    }).sort((a, b) => (b.totalItems || b.totalPhotoRatings) - (a.totalItems || a.totalPhotoRatings));
   }, [perDay, from, to]);
   const projectFilters = useMemo(
     () =>
@@ -188,7 +203,7 @@ export default function Workforce() {
   const categories = useMemo(() => {
     const set = new Set<string>();
     for (const u of data?.efficiency ?? []) for (const c of u.categories) set.add(c.category);
-    const front = ["抓挠", "疑似片段", "提交任务"].filter((c) => set.has(c));
+    const front = ["抓挠", "App交付复核", "疑似片段", "提交任务", "皮肤照片评级"].filter((c) => set.has(c));
     const rest = [...set].filter((c) => !front.includes(c)).sort();
     return [...front, ...rest];
   }, [data]);
@@ -219,28 +234,53 @@ export default function Workforce() {
           dataSource={data?.ledger ?? []}
           pagination={{ pageSize: 15, showSizeChanger: false }}
           columns={[
-            { title: "项目", dataIndex: "project_name", width: 130 },
-            { title: "标注员", dataIndex: "user_name", width: 110 },
             {
-              title: <Tooltip title="指派 / 批量导入时记的分配时间；灰色的是没记录、退回任务创建时间">分配时间</Tooltip>,
+              title: "项目 / 专项",
+              dataIndex: "project_name",
+              width: 185,
+              render: (v: string, r: LedgerRow) =>
+                r.kind === "app_delivery" ? (
+                  <Space size={4}>
+                    <Tag color="geekblue" style={{ margin: 0, fontSize: 11, padding: "0 5px" }}>交付复核</Tag>
+                    <a href="/app-delivery" style={{ fontWeight: 600 }}>{v}</a>
+                  </Space>
+                ) : r.kind === "blind_gold" ? (
+                  <Space size={4}>
+                    <Tag color="purple" style={{ margin: 0, fontSize: 11, padding: "0 5px" }}>盲标</Tag>
+                    <a href="/blind-gold" style={{ fontWeight: 600 }}>{v}</a>
+                  </Space>
+                ) : (
+                  v
+                ),
+            },
+            { title: "标注员", dataIndex: "user_name", width: 105 },
+            {
+              title: <Tooltip title="指派 / 批量导入时记的分配时间；专项复核按首次开始复核时间">分配/开始</Tooltip>,
               dataIndex: "assigned_at",
-              width: 120,
+              width: 115,
               render: (v: string | null, r: LedgerRow) => (
                 <span style={{ color: r.assigned_logged ? undefined : "#888" }}>{fmtTime(v)}</span>
               ),
             },
             {
-              title: "任务",
-              width: 190,
-              render: (_, r: LedgerRow) => (
-                <Tooltip title={`已提交 ${r.tasks_submitted} / ${r.tasks_total}，审核通过 ${r.tasks_approved}`}>
-                  <Progress
-                    percent={r.tasks_total ? Math.round((r.tasks_submitted / r.tasks_total) * 100) : 0}
-                    size="small"
-                    format={() => `${r.tasks_submitted}/${r.tasks_total}`}
-                  />
-                </Tooltip>
-              ),
+              title: "任务 / 天数进度",
+              width: 205,
+              render: (_, r: LedgerRow) => {
+                const unit = r.task_unit ?? "";
+                const tip =
+                  r.kind === "app_delivery"
+                    ? `端侧主力模型已全确认 ${r.tasks_submitted} / ${r.tasks_total} 天 · 该员累计人工复核全类别 ${r.app_reviewed_total ?? 0} 条${r.app_reviewed_other ? `（含静止/睡眠等非抓挠类 ${r.app_reviewed_other} 条）` : ""}`
+                    : `已提交 ${r.tasks_submitted} / ${r.tasks_total}${unit}，审核通过 ${r.tasks_approved}${unit}`;
+                return (
+                  <Tooltip title={tip}>
+                    <Progress
+                      percent={r.tasks_total ? Math.round((r.tasks_submitted / r.tasks_total) * 100) : 0}
+                      size="small"
+                      format={() => `${r.tasks_submitted}/${r.tasks_total}${unit}`}
+                    />
+                  </Tooltip>
+                );
+              },
             },
             {
               title: <Tooltip title="他名下任务里 AI 给的抓挠片段：还剩几段没人确认 / 总共几段。红 = 还有没确认的">抓挠待确认</Tooltip>,
@@ -274,7 +314,7 @@ export default function Workforce() {
                 return e.hours_left == null ? (
                   <Tooltip title={`还没有 ${missingText(e.missing)} 的实测速度`}><span style={{ color: "#888" }}>数据不够</span></Tooltip>
                 ) : (
-                  <b>{e.hours_left} 小时 ≈ {e.days_left} 天</b>
+                  <b>{fmtRemainEst(e)}</b>
                 );
               },
             },
@@ -310,8 +350,26 @@ export default function Workforce() {
           dataSource={data?.unassigned ?? []}
           pagination={{ pageSize: 10, showSizeChanger: false }}
           columns={[
-            { title: "项目", dataIndex: "project_name", width: 130 },
-            { title: "未分配任务", dataIndex: "tasks_left", width: 100 },
+            {
+              title: "项目 / 专项",
+              dataIndex: "project_name",
+              width: 185,
+              render: (v: string, r: UnassignedRow) =>
+                r.kind === "blind_gold" ? (
+                  <Space size={4}>
+                    <Tag color="purple" style={{ margin: 0, fontSize: 11, padding: "0 5px" }}>盲标</Tag>
+                    <a href="/blind-gold" style={{ fontWeight: 600 }}>{v}</a>
+                  </Space>
+                ) : (
+                  v
+                ),
+            },
+            {
+              title: "未分配任务",
+              dataIndex: "tasks_left",
+              width: 115,
+              render: (n: number, r: UnassignedRow) => (r.kind === "blind_gold" ? `${n} 小时段` : n),
+            },
             {
               title: "抓挠片段（待确认 / 总）",
               width: 160,
@@ -327,7 +385,11 @@ export default function Workforce() {
               width: 170,
               sorter: (a: UnassignedRow, b: UnassignedRow) => (a.hours_left ?? -1) - (b.hours_left ?? -1),
               render: (_, r: UnassignedRow) =>
-                r.hours_left == null ? (
+                r.kind === "blind_gold" ? (
+                  <Tooltip title="零 AI 提示从头观看 1 小时原始视频盲标，按每段约 30 分钟有效工时估算">
+                    <b>{(r.tasks_left * 0.5).toFixed(1)} 小时 ≈ {(r.tasks_left * 0.5 / 6).toFixed(1)} 天</b>
+                  </Tooltip>
+                ) : r.hours_left == null ? (
                   <Tooltip title={`全员都还没有 ${missingText(r.missing)} 的实测速度`}><span style={{ color: "#888" }}>数据不够</span></Tooltip>
                 ) : (
                   <b>{r.hours_left} 小时 ≈ {r.days_left} 天</b>
@@ -423,13 +485,19 @@ export default function Workforce() {
             <Row gutter={[12, 12]}>
               <Col xs={12} sm={8} md={4}>
                 <Statistic
-                  title="累计标注总条数"
+                  title="累计标注/复核总条数"
                   value={ev.totalItems}
                   suffix="条"
                   valueStyle={{ color: "#1677ff", fontSize: 22 }}
                 />
                 <div style={{ fontSize: 11, color: "#888" }}>
-                  片段 {ev.totalSeg} · 疑似 {ev.totalCand}{ev.totalChecked ? ` · 核对 ${ev.totalChecked}` : ""}
+                  {[
+                    ev.totalSeg ? `片段 ${ev.totalSeg}` : null,
+                    ev.totalCand ? `疑似 ${ev.totalCand}` : null,
+                    ev.totalAppReviews ? `交付复核 ${ev.totalAppReviews}` : null,
+                    ev.totalChecked ? `核对 ${ev.totalChecked}` : null,
+                    ev.totalPhotoRatings ? `看图 ${ev.totalPhotoRatings}只` : null,
+                  ].filter(Boolean).join(" · ") || "暂无"}
                 </div>
               </Col>
               <Col xs={12} sm={8} md={4}>
@@ -528,15 +596,41 @@ export default function Workforce() {
                 render: (_, r) => <span><b>{r.activeDays}</b> / {r.workdays} 天</span>,
               },
               {
-                title: "累计标注条数",
+                title: <Tooltip title="包含：项目确认片段 + 判疑似候选 + App数据交付人工复核条数">累计标注/复核</Tooltip>,
                 dataIndex: "totalItems",
-                width: 150,
+                width: 195,
                 sorter: (a, b) => a.totalItems - b.totalItems,
-                render: (n: number, r) => (
-                  <span>
-                    <b>{n}</b> <span style={{ color: "#888", fontSize: 11 }}>({r.totalSeg}段+{r.totalCand}疑)</span>
-                  </span>
-                ),
+                render: (n: number, r) => {
+                  const parts = [
+                    r.totalSeg ? `${r.totalSeg}段` : null,
+                    r.totalCand ? `${r.totalCand}疑` : null,
+                    r.totalAppReviews ? `${r.totalAppReviews}复核` : null,
+                  ].filter(Boolean);
+                  if (n === 0 && r.totalPhotoRatings > 0) {
+                    return <span style={{ color: "#d4b106" }}>看图评级 <b>{r.totalPhotoRatings}</b> 只</span>;
+                  }
+                  return (
+                    <span>
+                      <b>{n}</b>
+                      {parts.length > 0 && <span style={{ color: "#888", fontSize: 11 }}> ({parts.join("+")})</span>}
+                    </span>
+                  );
+                },
+              },
+              {
+                title: <Tooltip title="App 数据交付页人工复核的真实事件条数与复核有效工时">App交付复核</Tooltip>,
+                dataIndex: "totalAppReviews",
+                width: 135,
+                sorter: (a, b) => a.totalAppReviews - b.totalAppReviews,
+                render: (n: number, r) =>
+                  n > 0 ? (
+                    <span>
+                      <b style={{ color: "#69b1ff" }}>{n}</b>{" "}
+                      <span style={{ color: "#888", fontSize: 11 }}>({(r.totalAppSec / 3600).toFixed(1)}h)</span>
+                    </span>
+                  ) : (
+                    <span style={{ color: "#666" }}>-</span>
+                  ),
               },
               {
                 title: <Tooltip title="累计标注条数 ÷ 应出勤工作日（剔除周末/节假日）">工作日日均</Tooltip>,
@@ -667,10 +761,23 @@ export default function Workforce() {
               render: (_, r: DayRow) => (photoSecOf(r) ? <b>{fmtHours(photoSecOf(r))}</b> : <span style={{ color: "#888" }}>-</span>),
             },
             {
-              title: <Tooltip title="App 数据交付页人工复核的片段条数（抓挠 / 非抓挠 / 不确定）">交付复核</Tooltip>,
+              title: <Tooltip title="App 数据交付页人工复核的片段条数（悬停可看抓挠 / 静止 / 睡眠等细分条数）">交付复核</Tooltip>,
               width: 90,
               sorter: (a: DayRow, b: DayRow) => (a.app_reviews ?? 0) - (b.app_reviews ?? 0),
-              render: (_, r: DayRow) => (r.app_reviews ? <b>{r.app_reviews}</b> : <span style={{ color: "#888" }}>-</span>),
+              render: (_, r: DayRow) =>
+                r.app_reviews ? (
+                  <Tooltip
+                    title={
+                      Object.entries(r.app_review_cats ?? {})
+                        .map(([k, v]) => `${k} ${v} 条`)
+                        .join(" · ") || `共复核 ${r.app_reviews} 条`
+                    }
+                  >
+                    <b style={{ color: "#69b1ff" }}>{r.app_reviews}</b>
+                  </Tooltip>
+                ) : (
+                  <span style={{ color: "#888" }}>-</span>
+                ),
             },
             {
               title: <Tooltip title="App 交付人工复核花的有效工时（已计入左边「有效工时」，间隔超过 10 分钟不计）">复核工时</Tooltip>,
@@ -718,6 +825,8 @@ export default function Workforce() {
                           ? { color: "gold", label: "看图" }
                           : kind === "app_delivery"
                             ? { color: "geekblue", label: "交付复核" }
+                          : kind === "blind_gold"
+                            ? { color: "purple", label: "盲标" }
                           : { color: "blue", label: "项目" };
                     return (
                       <Tooltip key={`${kind}:${p.project}`} title={`[${badge.label}] ${p.project}${p.tasks ? `：动了 ${p.tasks} 个任务` : ""}`}>
@@ -787,7 +896,13 @@ export default function Workforce() {
                 <Table.Summary.Cell index={8}>
                   <b>{fmtHours(rows.reduce((n, r) => n + photoSecOf(r), 0))}</b>
                 </Table.Summary.Cell>
-                <Table.Summary.Cell index={9} colSpan={4} />
+                <Table.Summary.Cell index={9}>
+                  <b>{rows.reduce((n, r) => n + (r.app_reviews ?? 0), 0)}</b>
+                </Table.Summary.Cell>
+                <Table.Summary.Cell index={10}>
+                  <b>{fmtHours(rows.reduce((n, r) => n + appDeliverySecOf(r), 0))}</b>
+                </Table.Summary.Cell>
+                <Table.Summary.Cell index={11} colSpan={4} />
               </Table.Summary.Row>
             ) : null;
           }}
@@ -811,6 +926,15 @@ export default function Workforce() {
             {
               title: <Tooltip title="动作之间的间隔累加（超过 10 分钟的不算），约等于真正在标注的时间">有效工时</Tooltip>,
               dataIndex: "total_work_seconds", width: 100, render: (s: number) => fmtHours(s),
+            },
+            {
+              title: <Tooltip title="其中 App 数据交付人工复核的有效工时 · 累计复核条数">交付复核工时</Tooltip>,
+              width: 145,
+              render: (_, u: EffUser) => {
+                const sec = u.days.reduce((n, d) => n + appDeliverySecOf(d), 0);
+                const n = u.days.reduce((k, d) => k + (d.app_reviews ?? 0), 0);
+                return sec || n ? <span style={{ color: "#69b1ff" }}><b>{fmtHours(sec)}</b> · {n} 条</span> : <span style={{ color: "#555" }}>·</span>;
+              },
             },
             {
               title: <Tooltip title="其中看皮肤照片评级的有效工时 · 评了几只狗">看图工时</Tooltip>,
@@ -873,25 +997,49 @@ export default function Workforce() {
           dataSource={data?.estimate ?? []}
           pagination={false}
           columns={[
-            { title: "项目", dataIndex: "project_name", width: 130 },
+            {
+              title: "项目 / 专项",
+              dataIndex: "project_name",
+              width: 175,
+              render: (v: string, r: EstimateRow) =>
+                r.kind === "app_delivery" ? (
+                  <Space size={4}>
+                    <Tag color="geekblue" style={{ margin: 0, fontSize: 11, padding: "0 5px" }}>交付复核</Tag>
+                    <a href="/app-delivery" style={{ fontWeight: 600 }}>{v}</a>
+                  </Space>
+                ) : (
+                  v
+                ),
+            },
             { title: "标注员", dataIndex: "user_name", width: 110 },
             {
               title: "还剩",
-              render: (_, r: EstimateRow) => (
-                <Space size={4} wrap>
-                  <Tag color="orange">未交任务 {r.tasks_left}</Tag>
-                  <Tag color="red">抓挠待确认 {r.scratch_pending}</Tag>
-                  <Tag color="magenta">疑似待判 {r.cand_pending}</Tag>
-                </Space>
-              ),
+              render: (_, r: EstimateRow) =>
+                r.kind === "app_delivery" ? (
+                  <Space size={4} wrap>
+                    <Tag color="geekblue">待全核天数 {r.tasks_left} 天</Tag>
+                    <Tag color="red">抓挠待核 {r.scratch_pending} 条</Tag>
+                  </Space>
+                ) : (
+                  <Space size={4} wrap>
+                    <Tag color="orange">未交任务 {r.tasks_left}</Tag>
+                    <Tag color="red">抓挠待确认 {r.scratch_pending}</Tag>
+                    <Tag color="magenta">疑似待判 {r.cand_pending}</Tag>
+                  </Space>
+                ),
             },
             {
               title: <Tooltip title="用的这个人自己的实测速度；带 * 的是他这一类还没测够（不足 5 条），用的全员中位数">按什么速度算</Tooltip>,
-              render: (_, r: EstimateRow) => (
-                <span style={{ color: "#aaa", fontSize: 12 }}>
-                  抓挠 {fmtSec(r.sec_per_scratch)}{r.using_pool.scratch ? "*" : ""} / 条 · 疑似 {fmtSec(r.sec_per_cand)}{r.using_pool.cand ? "*" : ""} / 条 · 任务 {fmtSec(r.sec_per_task)}{r.using_pool.tasks ? "*" : ""} / 个
-                </span>
-              ),
+              render: (_, r: EstimateRow) =>
+                r.kind === "app_delivery" ? (
+                  <span style={{ color: "#aaa", fontSize: 12 }}>
+                    App交付复核 {fmtSec(r.sec_per_app_review ?? r.sec_per_scratch)}{r.using_pool.scratch ? "*" : ""} / 条（端侧主力模型）
+                  </span>
+                ) : (
+                  <span style={{ color: "#aaa", fontSize: 12 }}>
+                    抓挠 {fmtSec(r.sec_per_scratch)}{r.using_pool.scratch ? "*" : ""} / 条 · 疑似 {fmtSec(r.sec_per_cand)}{r.using_pool.cand ? "*" : ""} / 条 · 任务 {fmtSec(r.sec_per_task)}{r.using_pool.tasks ? "*" : ""} / 个
+                  </span>
+                ),
             },
             {
               title: "预计还要",
@@ -903,7 +1051,7 @@ export default function Workforce() {
                     <span style={{ color: "#888" }}>数据不够</span>
                   </Tooltip>
                 ) : (
-                  <b>{r.hours_left} 小时 ≈ {r.days_left} 天</b>
+                  <b>{fmtRemainEst(r)}</b>
                 ),
             },
           ]}

@@ -42,9 +42,12 @@ SUBMIT_CATEGORY = "提交任务"
 PHOTO_RATE_CATEGORY = "皮肤照片评级"
 PHOTO_FLAG_CATEGORY = "照片拍摄问题"
 PHOTO_PROJECT = "皮肤照片评级"
-# App 数据交付人工复核（NAS JSON：reviews/*.json）
+# App 数据交付人工复核（NAS JSON：reviews/*.json）与盲标黄金集（blind_gold/slots.json）
 APP_DELIVERY_CATEGORY = "App交付复核"
-APP_DELIVERY_PROJECT = "App 交付复核"
+APP_DELIVERY_PROJECT = "App 交付 · 人工复核"
+BLIND_GOLD_CATEGORY = "盲标黄金集"
+BLIND_GOLD_PROJECT = "盲标黄金集 (1h原始段)"
+APP_FLAGSHIP_MODEL = "srv:edge_m2m_16s_3ax_ssl_best@viterbi_strict"
 
 
 def _category(label_name: str) -> str:
@@ -108,36 +111,77 @@ async def _events(db: AsyncSession, lo: datetime, hi: datetime) -> list[tuple[in
             if _dn:
                 uname_map[str(_dn).strip().lower()] = int(_uid)
 
-        def _read_app_reviews() -> list[tuple[int, datetime, str, int | None]]:
+        from app.core.config import settings as _cfg_settings
+        _bg_slots_fp = _Path(_cfg_settings.nas_root) / "_smart_label_meta" / "blind_gold" / "slots.json"
+
+        def _read_app_and_blind_reviews() -> list[tuple[int, datetime, str, int | None]]:
             out_r: list[tuple[int, datetime, str, int | None]] = []
-            if not _REVIEWS_DIR.exists():
-                return out_r
-            for f in _REVIEWS_DIR.glob("*.json"):
-                if f.name.startswith("_"):
-                    continue
-                try:
-                    data = json.loads(f.read_text(encoding="utf-8"))
-                except Exception:
-                    continue
-                for rv in (data.get("items") or {}).values():
-                    if not isinstance(rv, dict):
-                        continue
-                    rev_name = str(rv.get("reviewer") or "").strip().lower()
-                    uid = uname_map.get(rev_name)
-                    if not uid:
-                        continue
-                    ut = str(rv.get("updated_at") or "").strip()
-                    if len(ut) < 19:
+            if _REVIEWS_DIR.exists():
+                for f in _REVIEWS_DIR.glob("*.json"):
+                    if f.name.startswith("_"):
                         continue
                     try:
-                        dt = datetime.strptime(ut[:19], "%Y-%m-%d %H:%M:%S")
-                    except ValueError:
+                        data = json.loads(f.read_text(encoding="utf-8"))
+                    except Exception:
                         continue
-                    if lo <= dt < hi:
-                        out_r.append((uid, dt, APP_DELIVERY_CATEGORY, None))
+                    for rv in (data.get("items") or {}).values():
+                        if not isinstance(rv, dict) or not rv.get("verdict"):
+                            continue
+                        rev_name = str(rv.get("reviewer") or "").strip().lower()
+                        uid = uname_map.get(rev_name)
+                        if not uid:
+                            continue
+                        ut = str(rv.get("updated_at") or "").strip()
+                        if len(ut) < 19:
+                            continue
+                        try:
+                            dt = datetime.strptime(ut[:19], "%Y-%m-%d %H:%M:%S")
+                        except ValueError:
+                            continue
+                        if lo <= dt < hi:
+                            sub_cls = str(rv.get("pred_class_name") or "").strip()
+                            if not sub_cls:
+                                cid_v = rv.get("pred_class_id")
+                                sub_cls = {0: "未佩戴", 1: "静止/休息", 2: "活动", 3: "抓挠"}.get(cid_v, "抓挠")
+                            if rv.get("verdict") == "sleep" and sub_cls == "静止/休息":
+                                sub_cls = "睡眠/静息"
+                            out_r.append((uid, dt, f"{APP_DELIVERY_CATEGORY}::{sub_cls}", None))
+            if _bg_slots_fp.is_file():
+                try:
+                    slots = json.loads(_bg_slots_fp.read_text(encoding="utf-8"))
+                    if isinstance(slots, list):
+                        for sl in slots:
+                            if not isinstance(sl, dict):
+                                continue
+                            for sg in (sl.get("segments") or []):
+                                if not isinstance(sg, dict):
+                                    continue
+                                tb = str(sg.get("touched_by") or sl.get("updated_by") or sl.get("completed_by") or "").strip().lower()
+                                ta = str(sg.get("touched_at") or "").strip()
+                                uid = uname_map.get(tb)
+                                if uid and len(ta) >= 19:
+                                    try:
+                                        dt = datetime.fromisoformat(ta).replace(tzinfo=None)
+                                        if lo <= dt < hi:
+                                            out_r.append((uid, dt, BLIND_GOLD_CATEGORY, None))
+                                    except ValueError:
+                                        pass
+                            if sl.get("completed") and sl.get("completed_by") and sl.get("completed_at"):
+                                cb = str(sl["completed_by"]).strip().lower()
+                                ca = str(sl["completed_at"]).strip()
+                                uid = uname_map.get(cb)
+                                if uid and len(ca) >= 19:
+                                    try:
+                                        dt = datetime.fromisoformat(ca).replace(tzinfo=None)
+                                        if lo <= dt < hi:
+                                            out_r.append((uid, dt, BLIND_GOLD_CATEGORY, None))
+                                    except ValueError:
+                                        pass
+                except Exception:
+                    pass
             return out_r
 
-        ev += await _aio.to_thread(_read_app_reviews)
+        ev += await _aio.to_thread(_read_app_and_blind_reviews)
     except Exception:
         pass
     ev.sort(key=lambda e: (e[0], e[1]))
@@ -239,6 +283,7 @@ async def efficiency(db: AsyncSession, date_from: date, date_to: date) -> list[d
                                                                    "cands": 0, "submits": 0, "photo_ratings": 0,
                                                                    "photo_flags": 0, "app_reviews": 0, "first": None,
                                                                    "last": None, "cats": defaultdict(int),
+                                                                   "app_review_cats": defaultdict(int),
                                                                    "tasks": set(),
                                                                    "projects": defaultdict(lambda: {
                                                                        "kind": "project", "checked": 0,
@@ -271,6 +316,11 @@ async def efficiency(db: AsyncSession, date_from: date, date_to: date) -> list[d
             prev[uid] = t
             continue
 
+        app_sub_cls: str | None = None
+        if cat.startswith(f"{APP_DELIVERY_CATEGORY}::"):
+            app_sub_cls = cat.split("::", 1)[1] or "抓挠"
+            cat = APP_DELIVERY_CATEGORY
+        blind_gold = cat == BLIND_GOLD_CATEGORY
         c = u["categories"][cat]
         c["n"] += 1
         d["actions"] += 1
@@ -287,16 +337,21 @@ async def efficiency(db: AsyncSession, date_from: date, date_to: date) -> list[d
             d["photo_flags"] += 1
         elif app_del:
             d["app_reviews"] += 1
+            sub_k = app_sub_cls or "抓挠"
+            d["app_review_cats"][sub_k] += 1
+            d["cats"][f"复核:{sub_k}"] += 1
         else:
             d["segments"] += 1
             d["cats"][cat] += 1
-        if not photo and not app_del:
+        if not photo and not app_del and not blind_gold and _tid is not None:
             d["tasks"].add(_tid)
-        # 归属判断：看图评级 → photo；App 交付复核 → app_delivery；属于测试集的任务 → test_set；其余 → 普通项目
+        # 归属判断：看图评级 → photo；App 交付复核 → app_delivery；盲标黄金集 → blind_gold；属于测试集的任务 → test_set；其余 → 普通项目
         if photo:
             pj_key = ("photo", PHOTO_PROJECT)
         elif app_del:
             pj_key = ("app_delivery", APP_DELIVERY_PROJECT)
+        elif blind_gold:
+            pj_key = ("blind_gold", BLIND_GOLD_PROJECT)
         else:
             ts_name = (
                 (task_test_by_user_day.get((uid, day_s, int(_tid))) if _tid is not None else None)
@@ -308,7 +363,7 @@ async def efficiency(db: AsyncSession, date_from: date, date_to: date) -> list[d
                 pj_key = ("project", task_proj.get(_tid, "?"))
         pj = d["projects"][pj_key]
         pj["kind"] = pj_key[0]
-        if not photo and not app_del:
+        if not photo and not app_del and not blind_gold and _tid is not None:
             pj["tasks"].add(_tid)
         if cat == CAND_CATEGORY:
             pj["cands"] += 1
@@ -355,6 +410,7 @@ async def efficiency(db: AsyncSession, date_from: date, date_to: date) -> list[d
                  "first": v["first"].strftime("%H:%M") if v["first"] else None,
                  "last": v["last"].strftime("%H:%M") if v["last"] else None,
                  "categories": dict(sorted(v["cats"].items(), key=lambda kv: -kv[1])),
+                 "app_review_cats": dict(sorted(v["app_review_cats"].items(), key=lambda kv: -kv[1])),
                  # 这天动了哪些工作：测试集 / 训练集 / 项目 / 看图评级，按工时+核对数排序
                  "projects": sorted(
                      [{"project": pn, "kind": kind, "checked": x["checked"],
@@ -382,7 +438,7 @@ async def ledger(db: AsyncSession) -> list[dict]:
         .where(Task.assigned_to.is_not(None), Project.is_active.is_(True))
         .group_by(Task.project_id, Task.assigned_to))).all()
     if not rows:
-        return []
+        return await _special_ledger_rows(db)
     pids = {r[0] for r in rows}
     uids = {r[1] for r in rows}
     pnames = dict((await db.execute(select(Project.id, Project.name).where(Project.id.in_(pids)))).all())
@@ -465,7 +521,195 @@ async def ledger(db: AsyncSession) -> list[dict]:
             "done": all_done,
         })
     out.sort(key=lambda r: (r["done"], (r["project_name"] or ""), r["user_name"]), reverse=True)
-    return out
+
+    # 追加「App 交付 · 人工复核」与「盲标黄金集」台账行（置顶展示，纳入人力分配与工时预估）
+    special_rows = await _special_ledger_rows(db)
+    return special_rows + out
+
+
+async def _special_ledger_rows(db: AsyncSession) -> list[dict]:
+    import asyncio as _aio
+    from pathlib import Path as _Path
+    from app.core.config import settings as _cfg_settings
+    import app.api.v1.app_delivery as _ad
+
+    user_rows = (await db.execute(select(User.id, User.username, User.display_name))).all()
+    uname_map: dict[str, int] = {}
+    uid_disp: dict[int, str] = {}
+    for _uid, _un, _dn in user_rows:
+        uid_disp[int(_uid)] = _dn or _un or str(_uid)
+        if _un:
+            uname_map[str(_un).strip().lower()] = int(_uid)
+        if _dn:
+            uname_map[str(_dn).strip().lower()] = int(_uid)
+
+    # 1) 扫描 App 交付复核记录（按人统计总条数、抓挠条数、其他类别条数、首次/最近动手时间）
+    def _scan_reviews_by_user() -> dict[int, dict]:
+        stats: dict[int, dict] = {}
+        if not _ad.REVIEWS_DIR.is_dir():
+            return stats
+        for fp in sorted(_ad.REVIEWS_DIR.glob("*.json")):
+            if fp.name.startswith("_"):
+                continue
+            try:
+                data = json.loads(fp.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            for rv in (data.get("items") or {}).values():
+                if not isinstance(rv, dict) or not rv.get("verdict"):
+                    continue
+                rname = str(rv.get("reviewer") or "").strip().lower()
+                uid = uname_map.get(rname)
+                if not uid:
+                    continue
+                ut = str(rv.get("updated_at") or "").strip()
+                dt: datetime | None = None
+                if len(ut) >= 19:
+                    try:
+                        dt = datetime.strptime(ut[:19], "%Y-%m-%d %H:%M:%S")
+                    except ValueError:
+                        dt = None
+                st = stats.setdefault(uid, {"total": 0, "scratch": 0, "other": 0, "first": None, "last": None})
+                st["total"] += 1
+                cid_v = int(rv.get("pred_class_id") if rv.get("pred_class_id") is not None else 3)
+                if cid_v == 3:
+                    st["scratch"] += 1
+                else:
+                    st["other"] += 1
+                if dt is not None:
+                    if st["first"] is None or dt < st["first"]:
+                        st["first"] = dt
+                    if st["last"] is None or dt > st["last"]:
+                        st["last"] = dt
+        return stats
+
+    rev_by_user = await _aio.to_thread(_scan_reviews_by_user)
+
+    # 2) 读取端侧主力模型的日历复核进度（命中内存缓存 <1ms）
+    ck = (APP_FLAGSHIP_MODEL, "bridge_short", True)
+    hit = _ad._REVIEWS_SUMMARY_CACHE.get(ck)
+    if hit:
+        summ = hit[1]
+    else:
+        try:
+            summ = await _ad._refresh_reviews_summary(ck)
+        except Exception:
+            summ = {"by_date": {}}
+    by_date = summ.get("by_date") or {}
+    days_total = 0
+    days_done = 0
+    tot_sc = 0
+    rev_sc = 0
+    for _ds, info in by_date.items():
+        dogs = (info or {}).get("dogs") or {}
+        if not dogs:
+            continue
+        days_total += 1
+        d_tot = sum(int(d.get("total_scratches") or 0) for d in dogs.values())
+        d_rev = sum(int(d.get("reviewed_scratches") or 0) for d in dogs.values())
+        d_pend = max(0, d_tot - d_rev)
+        tot_sc += d_tot
+        rev_sc += min(d_tot, d_rev)
+        if d_pend == 0:
+            days_done += 1
+    pend_sc = max(0, tot_sc - rev_sc)
+
+    special: list[dict] = []
+    if rev_by_user:
+        # 按复核条数排序，主复核人承担当前主力模型剩余待核进度；其他参与 >=20 条的人也列出已完成贡献
+        ranked = sorted(rev_by_user.items(), key=lambda kv: -kv[1]["total"])
+        for idx, (uid, st) in enumerate(ranked):
+            if idx > 0 and st["total"] < 20:
+                continue
+            is_primary = (idx == 0)
+            first_dt: datetime | None = st["first"]
+            last_dt: datetime | None = st["last"]
+            row_pend = pend_sc if is_primary else 0
+            row_done = (row_pend == 0 and days_total > 0) if is_primary else True
+            fin_dt = (last_dt if row_done else None)
+            special.append({
+                "project_id": -101 if is_primary else (-1000 - uid),
+                "project_name": APP_DELIVERY_PROJECT,
+                "kind": "app_delivery",
+                "task_unit": "天",
+                "user_id": uid,
+                "user_name": uid_disp.get(uid, str(uid)),
+                "tasks_total": days_total if is_primary else st["total"],
+                "tasks_submitted": days_done if is_primary else st["total"],
+                "tasks_approved": days_done if is_primary else st["total"],
+                "scratch_total": tot_sc if is_primary else st["scratch"],
+                "scratch_pending": row_pend,
+                "cand_total": 0,
+                "cand_pending": 0,
+                "app_reviewed_total": st["total"],
+                "app_reviewed_other": st["other"],
+                "assigned_at": _iso(first_dt),
+                "assigned_logged": True,
+                "first_touch": _iso(first_dt),
+                "last_touch": _iso(last_dt),
+                "finished_at": _iso(fin_dt),
+                "days_used": round(((fin_dt or datetime.now()) - first_dt).total_seconds() / 86400, 1) if first_dt else None,
+                "done": row_done,
+            })
+
+    # 3) 盲标黄金集：已有人动手或完成的时段计入台账
+    bg_fp = _Path(_cfg_settings.nas_root) / "_smart_label_meta" / "blind_gold" / "slots.json"
+    if bg_fp.is_file():
+        try:
+            slots = json.loads(bg_fp.read_text(encoding="utf-8"))
+            if isinstance(slots, list) and slots:
+                by_bg_user: dict[int, dict] = {}
+                for sl in slots:
+                    if not isinstance(sl, dict):
+                        continue
+                    who = str(sl.get("completed_by") or sl.get("updated_by") or "").strip().lower()
+                    uid = uname_map.get(who)
+                    if not uid:
+                        continue
+                    b = by_bg_user.setdefault(uid, {"tot": 0, "done": 0, "segs": 0, "first": None, "last": None})
+                    b["tot"] += 1
+                    if sl.get("completed"):
+                        b["done"] += 1
+                    b["segs"] += len(sl.get("segments") or [])
+                    for ts_s in (sl.get("created_at"), sl.get("updated_at"), sl.get("completed_at")):
+                        if ts_s and len(str(ts_s)) >= 19:
+                            try:
+                                dt = datetime.fromisoformat(str(ts_s)).replace(tzinfo=None)
+                                if b["first"] is None or dt < b["first"]:
+                                    b["first"] = dt
+                                if b["last"] is None or dt > b["last"]:
+                                    b["last"] = dt
+                            except ValueError:
+                                pass
+                for uid, b in by_bg_user.items():
+                    all_d = b["done"] >= b["tot"]
+                    f_dt = b["first"]
+                    l_dt = b["last"]
+                    special.append({
+                        "project_id": -200 - uid,
+                        "project_name": BLIND_GOLD_PROJECT,
+                        "kind": "blind_gold",
+                        "task_unit": "小时",
+                        "user_id": uid,
+                        "user_name": uid_disp.get(uid, str(uid)),
+                        "tasks_total": b["tot"],
+                        "tasks_submitted": b["done"],
+                        "tasks_approved": b["done"],
+                        "scratch_total": b["segs"],
+                        "scratch_pending": 0,
+                        "cand_total": 0,
+                        "cand_pending": 0,
+                        "assigned_at": _iso(f_dt),
+                        "assigned_logged": True,
+                        "first_touch": _iso(f_dt),
+                        "last_touch": _iso(l_dt),
+                        "finished_at": _iso(l_dt if all_d else None),
+                        "days_used": round((((l_dt if all_d else None) or datetime.now()) - f_dt).total_seconds() / 86400, 1) if f_dt else None,
+                        "done": all_d,
+                    })
+        except Exception:
+            pass
+    return special
 
 
 async def unassigned_workload(db: AsyncSession) -> list[dict]:
@@ -477,8 +721,9 @@ async def unassigned_workload(db: AsyncSession) -> list[dict]:
         .where(Task.assigned_to.is_(None), Project.is_active.is_(True),
                Task.status.in_((TaskStatus.PENDING_ASSIGN, TaskStatus.IN_PROGRESS, TaskStatus.REJECTED)))
         .group_by(Task.project_id, Project.name))).all()
+    bg_unass = _blind_gold_unassigned_rows()
     if not rows:
-        return []
+        return bg_unass
     pids = [r[0] for r in rows]
     is_scratch = LabelDefinition.display_name.like(f"{SCRATCH_PREFIX}%")
     pend = ((AnnotationLabelItem.source_type == LabelItemSource.ai_generated)
@@ -506,7 +751,37 @@ async def unassigned_workload(db: AsyncSession) -> list[dict]:
                     "scratch_total": s_total, "scratch_pending": s_pend,
                     "cand_total": c_total, "cand_pending": c_pend})
     out.sort(key=lambda r: r["project_name"], reverse=True)
-    return out
+    return bg_unass + out
+
+
+def _blind_gold_unassigned_rows() -> list[dict]:
+    from pathlib import Path as _Path
+    from app.core.config import settings as _cfg_settings
+    bg_fp = _Path(_cfg_settings.nas_root) / "_smart_label_meta" / "blind_gold" / "slots.json"
+    if not bg_fp.is_file():
+        return []
+    try:
+        slots = json.loads(bg_fp.read_text(encoding="utf-8"))
+        if not isinstance(slots, list):
+            return []
+        pending_slots = [
+            s for s in slots
+            if isinstance(s, dict) and not s.get("completed") and not s.get("updated_by")
+        ]
+        if not pending_slots:
+            return []
+        return [{
+            "project_id": -102,
+            "project_name": BLIND_GOLD_PROJECT,
+            "kind": "blind_gold",
+            "tasks_left": len(pending_slots),
+            "scratch_total": 0,
+            "scratch_pending": 0,
+            "cand_total": 0,
+            "cand_pending": 0,
+        }]
+    except Exception:
+        return []
 
 
 def pool_rates(eff: list[dict]) -> dict[str, float | None]:
@@ -517,7 +792,7 @@ def pool_rates(eff: list[dict]) -> dict[str, float | None]:
                 return c["median_seconds"]
         return None
     return {cat: _median([v for v in (med_of(e, cat) for e in eff) if v is not None])
-            for cat in (SCRATCH_PREFIX, CAND_CATEGORY, SUBMIT_CATEGORY)}
+            for cat in (SCRATCH_PREFIX, CAND_CATEGORY, SUBMIT_CATEGORY, APP_DELIVERY_CATEGORY)}
 
 
 def hours_for(rates: dict[str, float | None], tasks_left: int, scratch_pending: int, cand_pending: int) -> dict:
@@ -546,13 +821,33 @@ def estimate(ledger_rows: list[dict], eff: list[dict]) -> list[dict]:
 
     by_uid = {e["user_id"]: e for e in eff}
     pool = {cat: _median([v for v in (med_of(e, cat) for e in eff) if v is not None])
-            for cat in (SCRATCH_PREFIX, CAND_CATEGORY, SUBMIT_CATEGORY)}
+            for cat in (SCRATCH_PREFIX, CAND_CATEGORY, SUBMIT_CATEGORY, APP_DELIVERY_CATEGORY)}
     # 每个任务除了抓挠/疑似之外的收尾（看别的类别、提交）：拿「提交任务」那一类的中位间隔当每任务固定开销
     out = []
     for r in ledger_rows:
         if r["done"]:
             continue
         u = by_uid.get(r["user_id"])
+        if r.get("kind") == "app_delivery":
+            own_app = med_of(u, APP_DELIVERY_CATEGORY)
+            app_sec = own_app or pool[APP_DELIVERY_CATEGORY] or med_of(u, SCRATCH_PREFIX) or pool[SCRATCH_PREFIX]
+            pend_n = int(r.get("scratch_pending") or 0)
+            total_s = (pend_n * app_sec) if app_sec is not None else None
+            tasks_left = max(0, int(r.get("tasks_total") or 0) - int(r.get("tasks_submitted") or 0))
+            out.append({
+                "project_id": r["project_id"], "project_name": r["project_name"],
+                "kind": "app_delivery",
+                "user_id": r["user_id"], "user_name": r["user_name"],
+                "tasks_left": tasks_left, "scratch_pending": pend_n, "cand_pending": 0,
+                "sec_per_scratch": app_sec, "sec_per_cand": None, "sec_per_task": None,
+                "sec_per_app_review": app_sec,
+                "using_pool": {"scratch": own_app is None, "cand": False, "tasks": False},
+                "minutes_left": round(total_s / 60, 1) if total_s is not None else None,
+                "hours_left": round(total_s / 3600, 2) if total_s is not None else None,
+                "days_left": round(total_s / 3600 / 6, 2) if total_s is not None else None,
+                "missing": [] if app_sec is not None else ["scratch"],
+            })
+            continue
         s_sec = med_of(u, SCRATCH_PREFIX) or pool[SCRATCH_PREFIX]
         c_sec = med_of(u, CAND_CATEGORY) or pool[CAND_CATEGORY]
         t_sec = med_of(u, SUBMIT_CATEGORY) or pool[SUBMIT_CATEGORY]

@@ -38,10 +38,21 @@ export interface PhotoRatingRow {
   rated_at: string | null; grade: string; folder: string; dog_folder: string;
   user_id: number; user_name: string;
 }
+export interface AppReviewWorkRow {
+  reviewed_at: string | null;
+  date: string;
+  site: string;
+  dog_name: string;
+  pred_class_name: string;
+  verdict: string;
+  user_id: number;
+  user_name: string;
+}
 export interface AnnotatorWork {
   submissions: AnnotatorWorkRow[];
   candidate_decisions: CandidateDecisionRow[];
   photo_ratings?: PhotoRatingRow[];
+  app_reviews?: AppReviewWorkRow[];
 }
 
 /** 每个项目的完成度：任务交了几个、抓挠片段还有几段没确认、疑似还有几条没判 */
@@ -85,6 +96,10 @@ export const listAnnotatorWork = (dateFrom: string, dateTo: string, userId?: num
 export interface LedgerRow {
   project_id: number;
   project_name: string;
+  kind?: "project" | "app_delivery" | "blind_gold";
+  task_unit?: string;
+  app_reviewed_total?: number;
+  app_reviewed_other?: number;
   user_id: number;
   user_name: string;
   tasks_total: number;
@@ -132,8 +147,10 @@ export interface EffDay {
   last: string | null;
   /** 片段按大类各几段 */
   categories: Record<string, number>;
+  /** App 交付复核按行为类别各几条 */
+  app_review_cats?: Record<string, number>;
   /** 这天动了哪些项目，各做了多少（有效工时按"间隔归后一个动作"分到项目上），工时多的在前 */
-  projects: { project: string; kind?: "test_set" | "train_set" | "project" | "photo"; checked?: number;
+  projects: { project: string; kind?: "test_set" | "train_set" | "project" | "photo" | "app_delivery" | "blind_gold"; checked?: number;
     segments: number; cands: number; submits: number; work_seconds: number; tasks: number;
     photo_ratings?: number; photo_flags?: number; app_reviews?: number }[];
 }
@@ -148,6 +165,9 @@ export interface EffUser {
 export interface EstimateRow {
   project_id: number;
   project_name: string;
+  kind?: "project" | "app_delivery" | "blind_gold";
+  sec_per_app_review?: number | null;
+  minutes_left?: number | null;
   user_id: number;
   user_name: string;
   tasks_left: number;
@@ -164,6 +184,7 @@ export interface EstimateRow {
 export interface UnassignedRow {
   project_id: number;
   project_name: string;
+  kind?: "project" | "app_delivery" | "blind_gold";
   tasks_left: number;
   scratch_total: number;
   scratch_pending: number;

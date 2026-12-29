@@ -240,7 +240,70 @@ async def annotator_work(db: AsyncSession, date_from: date, date_to: date,
         "rated_at": _iso(t), "grade": g, "folder": f, "dog_folder": dog,
         "user_id": uid, "user_name": dn or un,
     } for t, g, f, dog, uid, dn, un in (await db.execute(rq)).all()]
-    return {"submissions": submissions, "candidate_decisions": decisions, "photo_ratings": ratings}
+    # App 数据交付人工复核（NAS reviews/*.json）：按复核时间 updated_at 归入 [date_from, date_to]
+    app_reviews: list[dict] = []
+    try:
+        import asyncio as _aio
+        import json as _json
+        from app.api.v1.app_delivery import REVIEWS_DIR as _REVIEWS_DIR
+        u_all = (await db.execute(select(User.id, User.username, User.display_name))).all()
+        umap: dict[str, tuple[int, str]] = {}
+        for _uid, _un, _dn in u_all:
+            label_u = _dn or _un or str(_uid)
+            if _un:
+                umap[str(_un).strip().lower()] = (int(_uid), label_u)
+            if _dn:
+                umap[str(_dn).strip().lower()] = (int(_uid), label_u)
+        lo_local = datetime.combine(date_from, datetime.min.time())
+        hi_local = datetime.combine(date_to + timedelta(days=1), datetime.min.time())
+
+        def _scan_app_revs() -> list[dict]:
+            rows_r: list[dict] = []
+            if not _REVIEWS_DIR.is_dir():
+                return rows_r
+            for fp in sorted(_REVIEWS_DIR.glob("*.json")):
+                if fp.name.startswith("_"):
+                    continue
+                try:
+                    d = _json.loads(fp.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                for rv in (d.get("items") or {}).values():
+                    if not isinstance(rv, dict) or not rv.get("verdict"):
+                        continue
+                    rname = str(rv.get("reviewer") or "").strip().lower()
+                    hit_u = umap.get(rname)
+                    if not hit_u:
+                        continue
+                    ruid, rdisp = hit_u
+                    if user_id is not None and ruid != user_id:
+                        continue
+                    ut = str(rv.get("updated_at") or "").strip()
+                    if len(ut) < 19:
+                        continue
+                    try:
+                        dt = datetime.strptime(ut[:19], "%Y-%m-%d %H:%M:%S")
+                    except ValueError:
+                        continue
+                    if lo_local <= dt < hi_local:
+                        rows_r.append({
+                            "reviewed_at": dt.isoformat(timespec="seconds"),
+                            "date": str(rv.get("date") or fp.stem),
+                            "site": str(rv.get("site") or ""),
+                            "dog_name": str(rv.get("dog_name") or ""),
+                            "pred_class_name": str(rv.get("pred_class_name") or "抓挠"),
+                            "verdict": str(rv.get("verdict") or ""),
+                            "user_id": ruid,
+                            "user_name": rdisp,
+                        })
+            rows_r.sort(key=lambda x: x["reviewed_at"])
+            return rows_r
+
+        app_reviews = await _aio.to_thread(_scan_app_revs)
+    except Exception:
+        pass
+
+    return {"submissions": submissions, "candidate_decisions": decisions, "photo_ratings": ratings, "app_reviews": app_reviews}
 
 
 async def project_progress(db: AsyncSession, only_active: bool = True) -> list[dict]:
