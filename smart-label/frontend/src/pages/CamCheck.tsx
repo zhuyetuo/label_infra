@@ -18,10 +18,12 @@ function sessionTime(key: string): string {
   return m ? `${m[2]}:${m[3]}:${m[4]}` : key;
 }
 
-/** 一路画面的第一帧当缩略图。media token 要单独换，换不到就只显示文件名 */
-function CamThumb({ mediaId }: { mediaId: number | null }) {
+/** 一路画面的第一帧当缩略图，点击可弹出播放器直接拖动/倍速回看 */
+function CamThumb({ mediaId, title }: { mediaId: number | null; title?: string }) {
   const [url, setUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  const [playing, setPlaying] = useState(false);
+  const [rate, setRate] = useState(2);
 
   useEffect(() => {
     let alive = true;
@@ -45,17 +47,72 @@ function CamThumb({ mediaId }: { mediaId: number | null }) {
     );
   }
   return (
-    <video
-      src={url}
-      muted
-      playsInline
-      preload="metadata"
-      onLoadedMetadata={(e) => {
-        // 跳到第 1 秒：第 0 帧常常是黑的
-        if (e.currentTarget.duration > 1) e.currentTarget.currentTime = 1;
-      }}
-      style={{ width: "100%", aspectRatio: "16 / 9", objectFit: "cover", background: "#111", borderRadius: 4 }}
-    />
+    <>
+      <div
+        onClick={() => setPlaying(true)}
+        title="点击放大播放视频（支持拖动进度条与倍速）"
+        style={{ position: "relative", cursor: "pointer", borderRadius: 4, overflow: "hidden" }}
+      >
+        <video
+          src={url}
+          muted
+          playsInline
+          preload="metadata"
+          onLoadedMetadata={(e) => {
+            // 跳到第 1 秒：第 0 帧常常是黑的
+            if (e.currentTarget.duration > 1) e.currentTarget.currentTime = 1;
+          }}
+          style={{ width: "100%", aspectRatio: "16 / 9", objectFit: "cover", background: "#111", display: "block" }}
+        />
+        <div
+          style={{
+            position: "absolute", left: 6, bottom: 6,
+            background: "rgba(0,0,0,0.62)", color: "#fff", fontSize: 11,
+            padding: "2px 8px", borderRadius: 12, pointerEvents: "none",
+          }}
+        >
+          ▶ 点击播放
+        </div>
+      </div>
+      <Modal
+        open={playing}
+        title={title || "机位视频回放"}
+        footer={
+          <Space>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>倍速：</Typography.Text>
+            {[1, 2, 4, 8].map((r) => (
+              <Button
+                key={r}
+                size="small"
+                type={rate === r ? "primary" : "default"}
+                onClick={() => {
+                  setRate(r);
+                  const v = document.getElementById(`cam-modal-video-${mediaId}`) as HTMLVideoElement | null;
+                  if (v) v.playbackRate = r;
+                }}
+              >
+                {r}x
+              </Button>
+            ))}
+          </Space>
+        }
+        width={960}
+        destroyOnClose
+        onCancel={() => setPlaying(false)}
+      >
+        <video
+          id={`cam-modal-video-${mediaId}`}
+          src={url}
+          controls
+          autoPlay
+          playsInline
+          onLoadedMetadata={(e) => {
+            e.currentTarget.playbackRate = rate;
+          }}
+          style={{ width: "100%", maxHeight: "70vh", background: "#000", borderRadius: 6 }}
+        />
+      </Modal>
+    </>
   );
 }
 
@@ -278,7 +335,7 @@ function SegmentCard({ segment, onChanged }: {
             </div>
             {/* 这一间应该是哪只狗：大头像叠在画面右上角，直接跟画面里那只比，看纠正有没有生效 */}
             <div style={{ position: "relative" }}>
-              <CamThumb mediaId={c.media_id} />
+              <CamThumb mediaId={c.media_id} title={`${sessionTime(segment.segment_key)} · ${segment.site_name} · ${c.room_options.find((o) => o.value === (map[c.recorded_cam] ?? c.real_cam))?.label ?? `cam${c.recorded_cam}`}（录制 cam${c.recorded_cam}）`} />
               <div style={{ position: "absolute", top: 8, right: 8, display: "flex", gap: 6 }}>
                 {(dogsByCam.get(c.recorded_cam) ?? []).map((g) => {
                   const withDog = g.samples.find((s) => s.dog_id != null) ?? g.samples[0];
@@ -430,6 +487,20 @@ export default function CamCheck() {
             onChange={setDate}
             placeholder="选择日期"
           />
+          {segments.length > 0 && (
+            <Select
+              showSearch
+              optionFilterProp="label"
+              style={{ width: 220 }}
+              value={Math.min(page, segments.length)}
+              onChange={(pIdx) => setPage(pIdx)}
+              placeholder="选择时间段"
+              options={segments.map((seg, idx) => ({
+                value: idx + 1,
+                label: `${sessionTime(seg.segment_key).slice(0, 5)} · ${seg.site_name.replace("狗场", "")}（${seg.cams.length}路）`,
+              }))}
+            />
+          )}
           <Button onClick={() => refetch()}>刷新</Button>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
             摄像头重插后，文件名里的 cam 号可能已经不是原来那间；看画面改一次，
@@ -479,6 +550,26 @@ export default function CamCheck() {
           <Empty description="这一天没有需要核对的场次" />
         ) : (
           <>
+            {segments.length > 1 && (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 12, alignItems: "center" }}>
+                <Typography.Text type="secondary" style={{ fontSize: 12, marginRight: 4 }}>快捷跳转时段：</Typography.Text>
+                {segments.map((seg, idx) => {
+                  const active = Math.min(page, segments.length) === idx + 1;
+                  const hhmm = sessionTime(seg.segment_key).slice(0, 5);
+                  return (
+                    <Button
+                      key={seg.segment_key}
+                      size="small"
+                      type={active ? "primary" : "default"}
+                      style={{ paddingInline: 8, height: 24, fontSize: 12 }}
+                      onClick={() => setPage(idx + 1)}
+                    >
+                      {hhmm}
+                    </Button>
+                  );
+                })}
+              </div>
+            )}
             {current && (
               <SegmentCard
                 key={current.segment_key}

@@ -51,6 +51,8 @@ export interface TestItem {
   n_conflict?: number;
   /** 窗口内相邻同类（间隔 ≤1.5s）可合并组数 */
   n_mergeable?: number;
+  /** 近期服务端高精度模型在无抓挠窗口内高置信检出的疑似人工漏标 */
+  suspect_miss?: { count: number; max_conf: number; dur_sec: number; models: string[]; start_ms?: number; end_ms?: number } | null;
   /** 窗口里有多少时间标了东西（0~1）。测试数据要窗口内全标 */
   label_cover: number;
   /** 窗口里的疑似片段：{类别: {pending/confirmed/rejected/uncertain: 条数}} */
@@ -59,6 +61,8 @@ export interface TestItem {
   leaf?: Record<string, number>;
   /** 人工核对过这一段 */
   checked?: boolean;
+  checked_by?: number | null;
+  checked_by_name?: string | null;
   checked_at?: string | null;
   note: string | null;
 }
@@ -249,3 +253,51 @@ export const getEvalCache = <T = unknown>(setId: number, key: string) =>
   request.get<never, { hit: boolean; data: T | null }>(`/model-tests/sets/${setId}/eval-cache`, { params: { key } });
 export const saveEvalCache = (setId: number, key: string, data: unknown) =>
   request.put<never, { saved: boolean }>(`/model-tests/sets/${setId}/eval-cache`, { key, data });
+
+export interface TestSetConflict {
+  item_id: number;
+  task_id: number | null;
+  sample_code: string;
+  dog_name: string | null;
+  label_a: string;
+  label_b: string;
+  start_ms: number;
+  end_ms: number;
+  seconds: number;
+  win_start_ms: number | null;
+  win_end_ms: number | null;
+}
+
+export interface TestSetOverlap {
+  item_id: number;
+  task_id: number | null;
+  sample_code: string;
+  dog_name: string | null;
+  label: string;
+  start_ms: number;
+  end_ms: number;
+  seconds: number;
+  win_start_ms: number | null;
+  win_end_ms: number | null;
+}
+
+export interface TestSetHealth {
+  n_items: number;
+  n_samples: number;
+  total_window_sec: number;
+  total_labeled_sec: number;
+  sample_rate_hz: Record<string, number>;
+  n_sample_rate_unknown: number;
+  labels: Record<string, number>;
+  label_seconds: Record<string, number>;
+  n_empty_windows: number;
+  n_short_windows: number;
+  n_conflicts: number;
+  conflict_sec: number;
+  conflicts: TestSetConflict[];
+  n_same_overlaps: number;
+  same_overlaps: TestSetOverlap[];
+}
+
+export const getTestSetHealth = (setId: number) =>
+  request.get<never, TestSetHealth>(`/model-tests/sets/${setId}/health`);

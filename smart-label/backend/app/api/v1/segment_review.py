@@ -1763,3 +1763,752 @@ async def split(item_id: int, body: SplitIn, db: AsyncSession = Depends(get_db),
     return ok({"left": {"id": it.id, "start_time_ms": it.start_time_ms, "end_time_ms": it.end_time_ms},
                "right": {"id": right.id, "start_time_ms": right.start_time_ms, "end_time_ms": right.end_time_ms},
                "label_id": it.label_id})
+
+
+@router.post("/{item_id}/ai-split")
+async def ai_split_item(
+    item_id: int,
+    mode: str = "auto",
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """用最新专模（小型犬用 #92 纯小狗3轴专模，中大型犬用 #91 全场景6轴）自动把超长脏片段细分成抓挠 + 活动子段。"""
+    from app.models.dog import Dog
+    from app.models.sample import Sample
+    from app.services import dog_name_service as DN
+    from app.services.model_eval_service import (
+        SampleInferenceRun,
+        _run_segments,
+        start_eval_run,
+        eval_run_progress,
+    )
+    import asyncio
+
+    item, task = await _load(db, item_id, user)
+    S, E = int(item.start_time_ms), int(item.end_time_ms)
+    min_ms = 2500 if mode == "bark" else 4000
+    if E - S < min_ms:
+        raise HTTPException(400, f"片段时长不足 {min_ms / 1000:.1f} 秒，无需 AI 自动细分")
+
+    smp = await db.get(Sample, task.sample_id)
+    if not smp:
+        raise HTTPException(404, "样本不存在")
+
+    # 检查项目标签：若显式 mode=bark，或当前片段本身已是「吠叫」标签，走 0.25s 3轴脉冲包络切吠叫通道
+    from app.models.label import LabelDefinition as _LD
+    _plbls = (await db.execute(select(_LD).where(_LD.project_id == task.project_id))).scalars().all()
+    _bark_lid = next((int(x.id) for x in _plbls if "吠叫" in x.display_name), None)
+    _still_lid = next((int(x.id) for x in _plbls if "静止" in x.display_name or "休息" in x.display_name), None)
+    _act_lid_fast = next((int(x.id) for x in _plbls if x.display_name == "活动"), None) or next((int(x.id) for x in _plbls if "活动" in x.display_name), int(item.label_id))
+    _use_bark = (mode == "bark") or (mode == "auto" and _bark_lid is not None and int(item.label_id) == _bark_lid)
+
+    if _use_bark:
+        import csv as _csv
+        import math as _math
+        from datetime import datetime as _dt
+        from pathlib import Path as _Path
+        from app.core.config import settings as _settings
+
+        if not smp.imu_csv_path:
+            raise HTTPException(400, "该样本缺少 IMU CSV，无法按波形切分吠叫")
+        csv_full = _Path(_settings.nas_root) / smp.imu_csv_path.lstrip("/")
+        if not csv_full.is_file():
+            raise HTTPException(404, "IMU CSV 文件不存在")
+
+        ts_b: list[int] = []
+        mag_b: list[float] = []
+        t0_dt = None
+        with csv_full.open("r", encoding="utf-8", errors="ignore") as _f:
+            rdr = _csv.DictReader(_f)
+            cols = rdr.fieldnames or []
+            tc = next((c for c in cols if "time" in c.lower() or "ts" in c.lower()), None)
+            ac = [c for c in cols if "acc" in c.lower()][:3]
+            if tc and len(ac) == 3:
+                for row in rdr:
+                    try:
+                        raw_t = row[tc]
+                        if t0_dt is None:
+                            t0_dt = _dt.fromisoformat(raw_t.replace("Z", "+00:00"))
+                        dt_cur = _dt.fromisoformat(raw_t.replace("Z", "+00:00"))
+                        rel_ms = int((dt_cur - t0_dt).total_seconds() * 1000)
+                        if rel_ms < S - 500:
+                            continue
+                        if rel_ms > E + 500:
+                            break
+                        ax, ay, az = float(row[ac[0]]), float(row[ac[1]]), float(row[ac[2]])
+                        ts_b.append(rel_ms)
+                        mag_b.append(_math.sqrt(ax * ax + ay * ay + az * az))
+                    except Exception:
+                        continue
+
+        if len(ts_b) < 15:
+            raise HTTPException(400, "该时段 IMU 采样点过少，无法切分吠叫")
+
+        # 0.25s 滑窗计算 3 轴合成加速度标准差，提取高能吠叫脉冲段
+        bin_ms = 250
+        bins_t: list[int] = []
+        bins_std: list[float] = []
+        il, ir, nb = 0, 0, len(ts_b)
+        ct = S
+        while ct < E:
+            ce = min(E, ct + bin_ms)
+            while il < nb and ts_b[il] < ct:
+                il += 1
+            while ir < nb and ts_b[ir] < ce:
+                ir += 1
+            vals = mag_b[il:ir]
+            if len(vals) >= 3:
+                mu = sum(vals) / len(vals)
+                sd = _math.sqrt(sum((v - mu) ** 2 for v in vals) / len(vals))
+            else:
+                sd = 0.0
+            bins_t.append(ct)
+            bins_std.append(sd)
+            ct += bin_ms
+
+        # 脉冲阈值：0.14g（真实吠叫 0.2~1.7g，静默停顿 <0.06g）
+        raw_barks: list[tuple[int, int]] = []
+        in_b = False
+        bs = S
+        for idx_b, sd in enumerate(bins_std):
+            t_cur = bins_t[idx_b]
+            if sd >= 0.14:
+                if not in_b:
+                    bs = t_cur
+                    in_b = True
+            else:
+                if in_b:
+                    raw_barks.append((bs, min(E, t_cur)))
+                    in_b = False
+        if in_b:
+            raw_barks.append((bs, E))
+
+        # 合并间隔 < 450ms 的相邻脉冲，保留时长 >= 350ms 的有效吠叫段
+        merged_barks: list[tuple[int, int]] = []
+        for ba, bb in raw_barks:
+            if merged_barks and ba - merged_barks[-1][1] < 450:
+                merged_barks[-1] = (merged_barks[-1][0], max(merged_barks[-1][1], bb))
+            else:
+                merged_barks.append((ba, bb))
+        merged_barks = [(ba, bb) for ba, bb in merged_barks if bb - ba >= 350]
+
+        def _gap_mean_std(ga: int, gb: int) -> float:
+            vs = [bins_std[j] for j, tj in enumerate(bins_t) if ga <= tj < gb]
+            return (sum(vs) / len(vs)) if vs else 0.0
+
+        target_bark_lid = _bark_lid if _bark_lid is not None else int(item.label_id)
+        pieces_b: list[tuple[int, int, int, str]] = []
+        cur_b = S
+        for ba, bb in merged_barks:
+            if ba - cur_b >= 1500:
+                g_std = _gap_mean_std(cur_b, ba)
+                if g_std <= 0.065 and _still_lid is not None:
+                    pieces_b.append((cur_b, ba, _still_lid, "静止/休息"))
+                else:
+                    pieces_b.append((cur_b, ba, _act_lid_fast, "活动"))
+            pieces_b.append((ba, bb, target_bark_lid, "吠叫"))
+            cur_b = max(cur_b, bb)
+        if E - cur_b >= 1500:
+            g_std = _gap_mean_std(cur_b, E)
+            if g_std <= 0.065 and _still_lid is not None:
+                pieces_b.append((cur_b, E, _still_lid, "静止/休息"))
+            else:
+                pieces_b.append((cur_b, E, _act_lid_fast, "活动"))
+
+        if not pieces_b:
+            return ok({"replaced_id": item.id, "model": "0.25s脉冲包络(吠叫)", "n_created": 0, "n_bark": 0, "items": [], "note": "未检测到明显吠叫脉冲"})
+
+        # 复用统一树形目录 + 防候选复活写入逻辑
+        rec_id = item.annotation_record_id
+        created_by = item.created_by or user.id
+        sibs = (await db.execute(select(AnnotationLabelItem).where(
+            AnnotationLabelItem.annotation_record_id == rec_id,
+            AnnotationLabelItem.id != item.id,
+            AnnotationLabelItem.start_time_ms < E,
+            AnnotationLabelItem.end_time_ms > S,
+        ))).scalars().all()
+        def _iou_b(a1: int, b1: int, a2: int, b2: int) -> float:
+            inter = max(0, min(b1, b2) - max(a1, a2))
+            union = max(b1, b2) - min(a1, a2)
+            return (inter / union) if union > 0 else 0.0
+
+        from app.models.ai_candidate import AiCandidate, CandidateStatus
+        replaced_cands: list[int] = []
+        if item.from_candidate_id is not None:
+            replaced_cands.append(int(item.from_candidate_id))
+        kept_sibs: list[AnnotationLabelItem] = []
+        for sb in sibs:
+            if int(sb.label_id) == int(item.label_id) and _iou_b(S, E, int(sb.start_time_ms), int(sb.end_time_ms)) >= 0.80:
+                if sb.from_candidate_id is not None:
+                    replaced_cands.append(int(sb.from_candidate_id))
+                await db.delete(sb)
+            else:
+                kept_sibs.append(sb)
+
+        span_tag = f"{S // 1000}-{E // 1000}"
+        prev_lbl = str(item.ai_model_label or "")
+        if prev_lbl.startswith("S:"):
+            cand_lin = f"{prev_lbl}>{span_tag}"
+            if len(cand_lin) > 40:
+                parts = cand_lin[2:].split(">")
+                while len("S:" + ">".join(parts)) > 40 and len(parts) > 1:
+                    parts.pop(0)
+                cand_lin = "S:" + ">".join(parts)
+            lineage_label = cand_lin[:40]
+        else:
+            lineage_label = f"S:{span_tag}"[:40]
+        orig_ai_lid = int(item.ai_label_id or item.label_id)
+
+        await db.delete(item)
+        new_items: list[AnnotationLabelItem] = []
+        kept_pieces: list[tuple[int, int, int, str]] = []
+        for a, b, lid, kind in pieces_b:
+            if any(int(sb.label_id) == lid and _iou_b(int(a), int(b), int(sb.start_time_ms), int(sb.end_time_ms)) >= 0.85 for sb in kept_sibs):
+                continue
+            ni = AnnotationLabelItem(
+                annotation_record_id=rec_id,
+                label_id=lid,
+                ai_label_id=orig_ai_lid,
+                start_time_ms=int(a),
+                end_time_ms=int(b),
+                source_type=LabelItemSource.ai_generated,
+                is_modified=False,
+                ai_confirmed=False,
+                ai_model_label=lineage_label,
+                created_by=created_by,
+            )
+            db.add(ni)
+            new_items.append(ni)
+            kept_pieces.append((a, b, lid, kind))
+
+        if replaced_cands:
+            for cid in set(replaced_cands):
+                c_obj = await db.get(AiCandidate, cid)
+                if c_obj is not None:
+                    c_obj.status = CandidateStatus.rejected
+                    c_obj.decided_by = user.id
+                    c_obj.decided_at = datetime.now(timezone.utc)
+
+        await db.commit()
+        for ni in new_items:
+            await db.refresh(ni)
+
+        n_bark = sum(1 for _, _, _, k in kept_pieces if k == "吠叫")
+        n_still = sum(1 for _, _, _, k in kept_pieces if k == "静止/休息")
+        n_act = sum(1 for _, _, _, k in kept_pieces if k == "活动")
+        return ok({
+            "replaced_id": item_id,
+            "model": "0.25s脉冲包络(吠叫)",
+            "n_created": len(new_items),
+            "n_scratch": 0,
+            "n_shake": 0,
+            "n_bark": n_bark,
+            "n_still": n_still,
+            "n_activity": n_act,
+            "items": [
+                {"id": ni.id, "start_time_ms": ni.start_time_ms, "end_time_ms": ni.end_time_ms, "label_id": ni.label_id, "kind": k}
+                for ni, (_, _, _, k) in zip(new_items, kept_pieces)
+            ],
+        })
+
+    # 按狗体型自动选专模
+    idx = await DN.dog_index(db)
+    prof = await DN.dog_profiles(db)
+    did = await DN.sample_dog_id(db, smp.sample_code, smp.dog_id, smp.video_cam1_path, idx=idx, profiles=prof)
+    dog = await db.get(Dog, did) if did else None
+    is_small = bool(dog and dog.size == "小")
+    mode_sc = "srv:train93@viterbi_strict" if is_small else "srv:train92@viterbi_strict"
+    mode_sh = "srv:train92@viterbi_strict"  # #91 9分类模型，甩头/抖身 F1 82.8% 全场第一
+    model_label = "#92小狗+#91甩头" if is_small else "#91全场景"
+    needed_modes = list(dict.fromkeys([mode_sc, mode_sh]))
+
+    # 查缓存，缺哪个就即时补跑哪个
+    existing_runs: dict[str, SampleInferenceRun] = {}
+    for m in needed_modes:
+        r = (await db.execute(select(SampleInferenceRun).where(
+            SampleInferenceRun.sample_id == smp.id,
+            SampleInferenceRun.model_tag == "dl_cnn_best",
+            SampleInferenceRun.mode == m,
+        ))).scalar_one_or_none()
+        if r is not None:
+            existing_runs[m] = r
+
+    missing_modes = [m for m in needed_modes if m not in existing_runs]
+    if missing_modes:
+        started = await start_eval_run([smp.id], missing_modes, force=False)
+        if started:
+            for _ in range(90):
+                await asyncio.sleep(1)
+                prog = eval_run_progress()
+                if prog.get("status") in ("done", "idle", "failed", "cancelled") or (prog.get("total", 0) > 0 and prog.get("done", 0) >= prog.get("total", 0)):
+                    break
+        for m in missing_modes:
+            r = (await db.execute(select(SampleInferenceRun).where(
+                SampleInferenceRun.sample_id == smp.id,
+                SampleInferenceRun.model_tag == "dl_cnn_best",
+                SampleInferenceRun.mode == m,
+            ))).scalar_one_or_none()
+            if r is not None:
+                existing_runs[m] = r
+
+    run_sc = existing_runs.get(mode_sc)
+    if run_sc is None:
+        raise HTTPException(502, f"模型 {model_label} 推理失败或正忙，请稍后重试")
+
+    pred_sc_all, _, _ = await _run_segments([smp], {smp.id: run_sc}, None)
+    raw_sc = pred_sc_all.get(smp.id, [])
+
+    run_sh = existing_runs.get(mode_sh)
+    if run_sh is not None and run_sh.id == run_sc.id:
+        raw_sh = raw_sc
+    elif run_sh is not None:
+        pred_sh_all, _, _ = await _run_segments([smp], {smp.id: run_sh}, None)
+        raw_sh = pred_sh_all.get(smp.id, [])
+    else:
+        raw_sh = []
+
+    def _merge_spans(spans: list[tuple[int, int]], gap_ms: int) -> list[tuple[int, int]]:
+        spans.sort()
+        out: list[tuple[int, int]] = []
+        for a, b in spans:
+            if out and a <= out[-1][1] + gap_ms:
+                out[-1] = (out[-1][0], max(out[-1][1], b))
+            else:
+                out.append((a, b))
+        return out
+
+    sc_spans: list[tuple[int, int]] = []
+    for seg in raw_sc:
+        a, b = max(int(seg.start_ms), S), min(int(seg.end_ms), E)
+        if b - a >= 500 and "抓挠" in str(getattr(seg, "label", "") or ""):
+            sc_spans.append((a, b))
+    merged_sc = _merge_spans(sc_spans, 500)
+
+    # 若严格模式 0 检出，自动退回宽松模式（viterbi_precise）再捞一次疑似抓挠
+    if not merged_sc and "@viterbi_strict" in mode_sc:
+        mode_fb = mode_sc.replace("@viterbi_strict", "@viterbi_precise")
+        run_fb = (await db.execute(select(SampleInferenceRun).where(
+            SampleInferenceRun.sample_id == smp.id,
+            SampleInferenceRun.model_tag == "dl_cnn_best",
+            SampleInferenceRun.mode == mode_fb,
+        ))).scalar_one_or_none()
+        if run_fb is None:
+            started_fb = await start_eval_run([smp.id], [mode_fb], force=False)
+            if started_fb:
+                for _ in range(45):
+                    await asyncio.sleep(1)
+                    prog = eval_run_progress()
+                    if prog.get("status") in ("done", "idle", "failed", "cancelled") or (prog.get("total", 0) > 0 and prog.get("done", 0) >= prog.get("total", 0)):
+                        break
+            run_fb = (await db.execute(select(SampleInferenceRun).where(
+                SampleInferenceRun.sample_id == smp.id,
+                SampleInferenceRun.model_tag == "dl_cnn_best",
+                SampleInferenceRun.mode == mode_fb,
+            ))).scalar_one_or_none()
+        if run_fb is not None:
+            pred_fb_all, _, _ = await _run_segments([smp], {smp.id: run_fb}, None)
+            fb_spans: list[tuple[int, int]] = []
+            for seg in pred_fb_all.get(smp.id, []):
+                a, b = max(int(seg.start_ms), S), min(int(seg.end_ms), E)
+                if b - a >= 500 and "抓挠" in str(getattr(seg, "label", "") or ""):
+                    fb_spans.append((a, b))
+            if fb_spans:
+                merged_sc = _merge_spans(fb_spans, 500)
+                model_label = f"{model_label}(宽松补捞)"
+
+    sh_spans: list[tuple[int, int]] = []
+    for seg in raw_sh:
+        a, b = max(int(seg.start_ms), S), min(int(seg.end_ms), E)
+        lbl_str = str(getattr(seg, "label", "") or "")
+        if b - a >= 300 and ("甩头" in lbl_str or "抖身" in lbl_str or "甩身体" in lbl_str):
+            sh_spans.append((a, b))
+
+    # 补充：直接扫 3 轴加速度高能尖峰（Viterbi 4s 窗常会吞掉抓挠中夹杂的 1s 短甩身）
+    ts_ms_list: list[int] = []
+    xyz_list: list[tuple[float, float, float]] = []
+    try:
+        if smp.imu_csv_path:
+            import csv as _csv
+            import math as _math
+            from datetime import datetime as _dt
+            from pathlib import Path as _Path
+            from app.core.config import settings as _settings
+            csv_full = _Path(_settings.nas_root) / smp.imu_csv_path.lstrip("/")
+            if csv_full.is_file():
+                mag_list: list[float] = []
+                t0_dt = None
+                with csv_full.open("r", encoding="utf-8", errors="ignore") as _f:
+                    rdr = _csv.DictReader(_f)
+                    cols = rdr.fieldnames or []
+                    tc = next((c for c in cols if "time" in c.lower() or "ts" in c.lower()), None)
+                    ac = [c for c in cols if "acc" in c.lower()][:3]
+                    if tc and len(ac) == 3:
+                        for row in rdr:
+                            try:
+                                raw_t = row[tc]
+                                if t0_dt is None:
+                                    t0_dt = _dt.fromisoformat(raw_t.replace("Z", "+00:00"))
+                                dt_cur = _dt.fromisoformat(raw_t.replace("Z", "+00:00"))
+                                rel_ms = int((dt_cur - t0_dt).total_seconds() * 1000)
+                                if rel_ms < S - 1000:
+                                    continue
+                                if rel_ms > E + 1000:
+                                    break
+                                ax, ay, az = float(row[ac[0]]), float(row[ac[1]]), float(row[ac[2]])
+                                ts_ms_list.append(rel_ms)
+                                mag_list.append(_math.sqrt(ax * ax + ay * ay + az * az))
+                                xyz_list.append((ax, ay, az))
+                            except Exception:
+                                continue
+                if len(mag_list) >= 20:
+                    smags = sorted(mag_list)
+                    p90 = smags[int(len(smags) * 0.90)]
+                    # 0.5s 滑窗步长 0.25s 检测高能甩身尖峰
+                    win_ms, step_ms = 500, 250
+                    idx_l, idx_r = 0, 0
+                    n_pts = len(ts_ms_list)
+                    raw_bursts: list[tuple[int, int]] = []
+                    cur_t = S
+                    while cur_t + win_ms <= E:
+                        while idx_l < n_pts and ts_ms_list[idx_l] < cur_t:
+                            idx_l += 1
+                        while idx_r < n_pts and ts_ms_list[idx_r] < cur_t + win_ms:
+                            idx_r += 1
+                        if idx_r - idx_l >= 5:
+                            w = mag_list[idx_l:idx_r]
+                            mx = max(w)
+                            mean = sum(w) / len(w)
+                            sd = _math.sqrt(sum((v - mean) ** 2 for v in w) / len(w))
+                            if ((mx >= 3.5 and sd >= 0.70) or mx >= 4.5) and mx >= max(3.2, 2.0 * p90):
+                                raw_bursts.append((max(S, cur_t - 200), min(E, cur_t + win_ms + 200)))
+                        cur_t += step_ms
+                    for ba, bb in _merge_spans(raw_bursts, 600):
+                        if 400 <= (bb - ba) <= 4000:
+                            sh_spans.append((ba, bb))
+    except Exception:
+        pass
+
+    merged_sh = _merge_spans(sh_spans, 500)
+
+    # 找本项目的「活动」与「甩头/抖身」标签 id
+    proj_labels = (await db.execute(
+        select(LabelDefinition).where(LabelDefinition.project_id == task.project_id)
+    )).scalars().all()
+    act_lid = next((int(x.id) for x in proj_labels if x.display_name == "活动"), None)
+    if act_lid is None:
+        raise HTTPException(400, "当前项目缺少「活动」标签，无法自动拆分")
+    shake_lid = next(
+        (int(x.id) for x in proj_labels if x.display_name in ("甩头/抖身", "甩身体", "甩头", "抖身", "甩头/抖身-甩头")),
+        None,
+    )
+    if shake_lid is None:
+        shake_lid = next(
+            (int(x.id) for x in proj_labels if "甩头" in x.display_name or "抖身" in x.display_name or "甩身" in x.display_name),
+            None,
+        )
+
+    # 若原段本身就是抓挠子类别（如 抓挠-头颈耳），保留原细分标签；若原段是「活动」等非抓挠段，则自动贴项目里的「抓挠」标签
+    orig_lbl_name = next((x.display_name for x in proj_labels if int(x.id) == int(item.label_id)), "")
+    if "抓挠" in orig_lbl_name:
+        scratch_lid = int(item.label_id)
+    else:
+        scratch_lid = (
+            next((int(x.id) for x in proj_labels if x.display_name == "抓挠"), None)
+            or next((int(x.id) for x in proj_labels if "抓挠" in x.display_name), int(item.label_id))
+        )
+
+    # 若项目有「甩头/抖身」标签，把甩身子从抓挠里优先切出来，避免抓挠夹杂甩身子
+    events: list[tuple[int, int, int, str]] = []
+    if shake_lid is not None and merged_sh:
+        for sa, sb in merged_sh:
+            events.append((sa, sb, shake_lid, "甩头/抖身"))
+        # 从抓挠区间里扣掉甩头/抖身区间
+        for a, b in merged_sc:
+            parts = [(a, b)]
+            for sa, sb in merged_sh:
+                nxt: list[tuple[int, int]] = []
+                for pa, pb in parts:
+                    if sb <= pa or sa >= pb:
+                        nxt.append((pa, pb))
+                    else:
+                        if sa - pa >= 500:
+                            nxt.append((pa, sa))
+                        if pb - sb >= 500:
+                            nxt.append((sb, pb))
+                parts = nxt
+            for pa, pb in parts:
+                events.append((pa, pb, scratch_lid, "抓挠"))
+    else:
+        for a, b in merged_sc:
+            events.append((a, b, scratch_lid, "抓挠"))
+
+    # Step 2: 短时包络切谷（解决 4s CNN 窗粘连 0.6~2s 停顿间隙的问题，把连续多阵抓挠切回独立单阵）
+    if len(ts_ms_list) >= 30 and len(xyz_list) == len(ts_ms_list):
+        import math as _m2
+        refined_events: list[tuple[int, int, int, str]] = []
+        n_all = len(ts_ms_list)
+        for ea, eb, elid, ekind in events:
+            if ekind != "抓挠" or (eb - ea) < 8000:
+                refined_events.append((ea, eb, elid, ekind))
+                continue
+            # 0.5s 滑窗、0.1s 步长计算 3 轴合成振荡标准差
+            grid_t: list[int] = []
+            env_v: list[float] = []
+            il, ir = 0, 0
+            while il < n_all and ts_ms_list[il] < ea:
+                il += 1
+            cur_g = ea
+            while cur_g + 400 <= eb:
+                while il < n_all and ts_ms_list[il] < cur_g:
+                    il += 1
+                while ir < n_all and ts_ms_list[ir] < cur_g + 500:
+                    ir += 1
+                if ir - il >= 5:
+                    cnt = ir - il
+                    sx = sy = sz = 0.0
+                    for k in range(il, ir):
+                        x0, y0, z0 = xyz_list[k]
+                        sx += x0; sy += y0; sz += z0
+                    mx, my, mz = sx / cnt, sy / cnt, sz / cnt
+                    vx = vy = vz = 0.0
+                    for k in range(il, ir):
+                        x0, y0, z0 = xyz_list[k]
+                        vx += (x0 - mx) ** 2; vy += (y0 - my) ** 2; vz += (z0 - mz) ** 2
+                    env_v.append(_m2.sqrt((vx + vy + vz) / cnt))
+                else:
+                    env_v.append(0.0)
+                grid_t.append(cur_g)
+                cur_g += 100
+            if len(env_v) >= 20:
+                senv = sorted(env_v)
+                p75 = senv[int(len(senv) * 0.75)]
+                thr = max(0.14, p75 * 0.48)
+                bursts: list[tuple[int, int]] = []
+                in_b, b0 = False, ea
+                for gt, ev in zip(grid_t, env_v):
+                    if ev >= thr and not in_b:
+                        in_b, b0 = True, gt
+                    elif ev < thr and in_b:
+                        in_b = False
+                        bursts.append((b0, min(eb, gt + 400)))
+                if in_b:
+                    bursts.append((b0, eb))
+                # 合并 < 500ms 的极短抖动间隙，过滤 < 1200ms 的碎点
+                mb: list[tuple[int, int]] = []
+                for ba, bb in bursts:
+                    if mb and ba - mb[-1][1] < 500:
+                        mb[-1] = (mb[-1][0], max(mb[-1][1], bb))
+                    else:
+                        mb.append((ba, bb))
+                mb = [(ba, bb) for ba, bb in mb if bb - ba >= 1200]
+                if len(mb) >= 2:
+                    for ba, bb in mb:
+                        refined_events.append((ba, bb, elid, ekind))
+                    continue
+            refined_events.append((ea, eb, elid, ekind))
+        events = refined_events
+
+    events.sort(key=lambda x: (x[0], x[1]))
+
+    pieces: list[tuple[int, int, int, str]] = []
+    cur = S
+    for a, b, lid, kind in events:
+        if a - cur >= 1000:
+            pieces.append((cur, a, act_lid, "活动"))
+        pieces.append((a, b, lid, kind))
+        cur = max(cur, b)
+    if E - cur >= 1000:
+        pieces.append((cur, E, act_lid, "活动"))
+    if not pieces:
+        pieces.append((S, E, act_lid, "活动"))
+
+    rec_id = item.annotation_record_id
+    created_by = item.created_by or user.id
+
+    # 先查同记录下与 [S, E] 重叠的已有片段，清理同类的完全重复副本并避免新拆子段产生重复
+    sibs = (await db.execute(select(AnnotationLabelItem).where(
+        AnnotationLabelItem.annotation_record_id == rec_id,
+        AnnotationLabelItem.id != item.id,
+        AnnotationLabelItem.start_time_ms < E,
+        AnnotationLabelItem.end_time_ms > S,
+    ))).scalars().all()
+
+    def _iou(a1: int, b1: int, a2: int, b2: int) -> float:
+        inter = max(0, min(b1, b2) - max(a1, a2))
+        union = max(b1, b2) - min(a1, a2)
+        return (inter / union) if union > 0 else 0.0
+
+    # 收集被替换片段及同类重叠旧段的 from_candidate_id，防止打开工作台时「补回确认过的候选」把它复活
+    from app.models.ai_candidate import AiCandidate, CandidateStatus
+    replaced_cands: list[int] = []
+    if item.from_candidate_id is not None:
+        replaced_cands.append(int(item.from_candidate_id))
+
+    kept_sibs: list[AnnotationLabelItem] = []
+    for sb in sibs:
+        if int(sb.label_id) == int(item.label_id) and _iou(S, E, int(sb.start_time_ms), int(sb.end_time_ms)) >= 0.80:
+            if sb.from_candidate_id is not None:
+                replaced_cands.append(int(sb.from_candidate_id))
+            await db.delete(sb)
+        else:
+            kept_sibs.append(sb)
+
+    # 记录多级细分谱系（S:18-52 → S:18-52>33-52 → S:...，≤40字符）并保留原类别 ai_label_id 防止非抓挠子段被筛掉
+    span_tag = f"{S // 1000}-{E // 1000}"
+    prev_lbl = str(item.ai_model_label or "")
+    if prev_lbl.startswith("S:"):
+        cand_lineage = f"{prev_lbl}>{span_tag}"
+        if len(cand_lineage) > 40:
+            parts = cand_lineage[2:].split(">")
+            while len("S:" + ">".join(parts)) > 40 and len(parts) > 1:
+                parts.pop(0)
+            cand_lineage = "S:" + ">".join(parts)
+        lineage_label = cand_lineage[:40]
+    else:
+        lineage_label = f"S:{span_tag}"[:40]
+    orig_ai_lid = int(item.ai_label_id or item.label_id)
+
+    await db.delete(item)
+    new_items: list[AnnotationLabelItem] = []
+    kept_pieces: list[tuple[int, int, int, str]] = []
+    for a, b, lid, kind in pieces:
+        # 已有同类高度重合段（IoU >= 0.85）则跳过，不制造重复段
+        if any(int(sb.label_id) == lid and _iou(int(a), int(b), int(sb.start_time_ms), int(sb.end_time_ms)) >= 0.85 for sb in kept_sibs):
+            continue
+        ni = AnnotationLabelItem(
+            annotation_record_id=rec_id,
+            label_id=lid,
+            ai_label_id=orig_ai_lid,
+            start_time_ms=int(a),
+            end_time_ms=int(b),
+            source_type=LabelItemSource.ai_generated,
+            is_modified=False,
+            ai_confirmed=False,
+            ai_model_label=lineage_label,
+            created_by=created_by,
+        )
+        db.add(ni)
+        new_items.append(ni)
+        kept_pieces.append((a, b, lid, kind))
+    pieces = kept_pieces
+
+    # 继承或排除候选，杜绝刷新后复活原段
+    if replaced_cands:
+        uniq_cands = list(dict.fromkeys(replaced_cands))
+        if new_items:
+            new_items[0].from_candidate_id = uniq_cands[0]
+            extra_cands = uniq_cands[1:]
+        else:
+            extra_cands = uniq_cands
+        for cid in extra_cands:
+            cand = await db.get(AiCandidate, cid)
+            if cand is not None and cand.status == CandidateStatus.confirmed:
+                cand.status = CandidateStatus.rejected
+                cand.decided_by, cand.decided_at = user.id, _decided_at()
+
+    await db.commit()
+    for ni in new_items:
+        await db.refresh(ni)
+
+    n_sc = sum(1 for x in pieces if x[3] == "抓挠")
+    n_sh = sum(1 for x in pieces if x[3] == "甩头/抖身")
+    n_act = sum(1 for x in pieces if x[3] == "活动")
+    return ok({
+        "n_scratch": n_sc,
+        "n_shake": n_sh,
+        "n_activity": n_act,
+        "model_label": model_label,
+        "created_ids": [ni.id for ni in new_items],
+    })
+
+
+class AiSplitRevertIn(BaseModel):
+    item_ids: list[int] = Field(..., min_length=1)
+
+
+@router.post("/ai-split-revert")
+async def ai_split_revert(
+    body: AiSplitRevertIn,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """把 AI细分 目录下的多条子段合回原来的 1 条片段（支持 L2→L1 逐级还原）。"""
+    items = (await db.execute(
+        select(AnnotationLabelItem).where(AnnotationLabelItem.id.in_(body.item_ids))
+    )).scalars().all()
+    if not items:
+        raise HTTPException(404, "未找到要还原的子段")
+    rec_ids = {int(x.annotation_record_id) for x in items}
+    if len(rec_ids) != 1:
+        raise HTTPException(400, "子段不属于同一条标注记录")
+    rec_id = next(iter(rec_ids))
+    # 找到共同的目录前缀，连同当前列表里被筛选藏起来的同目录子段一起查全并合并
+    prev_lbl = str(items[0].ai_model_label or "")
+    restored_model_lbl: str | None = None
+    tag_s_ms: int | None = None
+    tag_e_ms: int | None = None
+    if prev_lbl.startswith("S:"):
+        # 取所有传入子段的最短公共前缀作为被还原目录
+        all_parts = [[p for p in str(x.ai_model_label or "")[2:].split(">") if p] for x in items if str(x.ai_model_label or "").startswith("S:")]
+        min_len = min((len(p) for p in all_parts), default=0)
+        prefix_parts = all_parts[0][:min_len] if (all_parts and min_len > 0) else []
+        if prefix_parts:
+            grp_prefix = "S:" + ">".join(prefix_parts)
+            # 把同一目录下所有子段（含被筛选隐藏的）一并查出来
+            all_sibs = (await db.execute(
+                select(AnnotationLabelItem).where(
+                    AnnotationLabelItem.annotation_record_id == rec_id,
+                    or_(
+                        AnnotationLabelItem.ai_model_label == grp_prefix,
+                        AnnotationLabelItem.ai_model_label.like(f"{grp_prefix}>%"),
+                    ),
+                )
+            )).scalars().all()
+            if all_sibs:
+                items = list({int(x.id): x for x in [*items, *all_sibs]}.values())
+            last_seg = prefix_parts[-1]
+            if "-" in last_seg:
+                try:
+                    a_s, b_s = last_seg.split("-", 1)
+                    tag_s_ms, tag_e_ms = int(a_s) * 1000, int(b_s) * 1000
+                except Exception:
+                    pass
+            if len(prefix_parts) > 1:
+                restored_model_lbl = "S:" + ">".join(prefix_parts[:-1])
+
+    min_s = min(int(x.start_time_ms) for x in items)
+    max_e = max(int(x.end_time_ms) for x in items)
+    # 若曾删过其中某条子段或裁掉短间隙，用目录记录的原起止兜底还原完整区间
+    if tag_s_ms is not None and tag_s_ms < min_s:
+        min_s = tag_s_ms
+    if tag_e_ms is not None and tag_e_ms > max_e:
+        max_e = tag_e_ms
+    # 还原类别：优先用保留的 ai_label_id（即原段类别）
+    orig_lid = next((int(x.ai_label_id) for x in items if x.ai_label_id is not None), int(items[0].label_id))
+    from app.models.ai_candidate import AiCandidate, CandidateStatus
+    cands = list(dict.fromkeys(int(x.from_candidate_id) for x in items if x.from_candidate_id is not None))
+    created_by = items[0].created_by or user.id
+    for x in items:
+        await db.delete(x)
+    restored = AnnotationLabelItem(
+        annotation_record_id=rec_id,
+        label_id=orig_lid,
+        ai_label_id=orig_lid if restored_model_lbl else None,
+        from_candidate_id=cands[0] if cands else None,
+        start_time_ms=min_s,
+        end_time_ms=max_e,
+        source_type=LabelItemSource.human_added if not restored_model_lbl else LabelItemSource.ai_generated,
+        is_modified=False,
+        ai_confirmed=False,
+        ai_model_label=restored_model_lbl,
+        created_by=created_by,
+    )
+    for cid in cands[1:]:
+        cand = await db.get(AiCandidate, cid)
+        if cand is not None and cand.status == CandidateStatus.confirmed:
+            cand.status = CandidateStatus.rejected
+            cand.decided_by, cand.decided_at = user.id, _decided_at()
+    db.add(restored)
+    await db.commit()
+    await db.refresh(restored)
+    return ok({"id": restored.id, "start_time_ms": min_s, "end_time_ms": max_e, "label_id": orig_lid})

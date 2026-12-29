@@ -48,6 +48,8 @@ export default function DataPoolPanel({
   const curator = role === "admin" || role === "super_admin" || role === "reviewer";
 
   const [projectIds, setProjectIds] = useState<number[]>([]);
+  const [sites, setSites] = useState<string[]>([]);
+  const [dogSizes, setDogSizes] = useState<string[]>([]);
   const [dogIds, setDogIds] = useState<number[]>([]);
   const [range, setRange] = useState<[Dayjs | null, Dayjs | null] | null>(null);
   const [hzs, setHzs] = useState<number[]>([]);
@@ -66,6 +68,8 @@ export default function DataPoolPanel({
   const filters: PoolFilter = useMemo(
     () => ({
       project_ids: projectIds.length ? projectIds : undefined,
+      sites: sites.length ? sites : undefined,
+      dog_sizes: dogSizes.length ? dogSizes : undefined,
       dog_ids: dogIds.length ? dogIds : undefined,
       date_from: range?.[0]?.format("YYYY-MM-DD") ?? null,
       date_to: range?.[1]?.format("YYYY-MM-DD") ?? null,
@@ -76,12 +80,12 @@ export default function DataPoolPanel({
       reviewed_from: revRange?.[0]?.format("YYYY-MM-DD") ?? null,
       reviewed_to: revRange?.[1]?.format("YYYY-MM-DD") ?? null,
     }),
-    [projectIds, dogIds, range, hzs, minSec, pickLabels, reviewerIds, revRange],
+    [projectIds, sites, dogSizes, dogIds, range, hzs, minSec, pickLabels, reviewerIds, revRange],
   );
   // 类别下拉的选项不能跟着类别筛选变（选了一个别的就没了）：统计另拉一份不带类别的
   const noLabel = useMemo(() => ({ ...filters, label_names: undefined }), [filters]);
   const anyFilter = !!(
-    filters.project_ids || filters.dog_ids || filters.date_from || filters.date_to || filters.label_names
+    filters.project_ids || filters.sites || filters.dog_sizes || filters.dog_ids || filters.date_from || filters.date_to || filters.label_names
     || filters.reviewer_ids || filters.reviewed_from || filters.reviewed_to
   );
 
@@ -89,6 +93,8 @@ export default function DataPoolPanel({
   // 狗 / 日期 / 采样率同理（不去掉自己那条的话，选了一个别的选项就全没了）
   const facet = (drop: Partial<PoolFilter>) => ({ ...filters, ...drop });
   const { data: sumNoProject } = useQuery({ queryKey: ["data-pool", "summary", facet({ project_ids: undefined })], queryFn: () => poolSummary(facet({ project_ids: undefined })) });
+  const { data: sumNoSite } = useQuery({ queryKey: ["data-pool", "summary", facet({ sites: undefined })], queryFn: () => poolSummary(facet({ sites: undefined })) });
+  const { data: sumNoSize } = useQuery({ queryKey: ["data-pool", "summary", facet({ dog_sizes: undefined })], queryFn: () => poolSummary(facet({ dog_sizes: undefined })) });
   const { data: sumNoDog } = useQuery({ queryKey: ["data-pool", "summary", facet({ dog_ids: undefined })], queryFn: () => poolSummary(facet({ dog_ids: undefined })) });
   const { data: sumNoDate } = useQuery({ queryKey: ["data-pool", "summary", facet({ date_from: null, date_to: null })], queryFn: () => poolSummary(facet({ date_from: null, date_to: null })) });
   const { data: sumNoReviewer } = useQuery({ queryKey: ["data-pool", "summary", facet({ reviewer_ids: undefined })], queryFn: () => poolSummary(facet({ reviewer_ids: undefined })) });
@@ -105,11 +111,29 @@ export default function DataPoolPanel({
     const keep = projectIds.filter((id) => !have.has(id)).map((id) => ({ value: id, label: `${projects?.find((p) => p.id === id)?.name ?? `#${id}`}（0 段）` }));
     return [...[...have.values()].map((b) => ({ value: b.id as number, label: `${b.name}（${b.n} 段）` })), ...keep];
   }, [sumNoProject, projectIds, projects]);
+  const siteOptions = useMemo(() => {
+    const have = new Map((sumNoSite?.by_site ?? []).filter((b) => b.id != null).map((b) => [String(b.id), b]));
+    const keep = sites.filter((k) => !have.has(k)).map((k) => ({ value: k, label: `${k}（0 段）` }));
+    return [...[...have.values()].map((b) => ({ value: String(b.id), label: `${b.name}（${b.n} 段）` })), ...keep];
+  }, [sumNoSite, sites]);
+  const sizeOptions = useMemo(() => {
+    const order: Record<string, number> = { "大": 0, "中": 1, "小": 2 };
+    const labelOf = (k: string) => (k === "大" ? "大型犬" : k === "中" ? "中型犬" : k === "小" ? "小型犬" : k);
+    const have = new Map((sumNoSize?.by_size ?? []).map((b) => [b.name, b]));
+    const rows = [...have.values()].sort((a, b) => (order[a.name] ?? 9) - (order[b.name] ?? 9));
+    const keep = dogSizes.filter((k) => !have.has(k)).map((k) => ({ value: k, label: `${labelOf(k)}（0 段）` }));
+    return [...rows.map((b) => ({ value: b.name, label: `${labelOf(b.name)}（${b.n} 段）` })), ...keep];
+  }, [sumNoSize, dogSizes]);
   const dogOptions = useMemo(() => {
-    const have = new Map((sumNoDog?.by_dog ?? []).filter((b) => b.id != null).map((b) => [b.id as number, b]));
-    const code = (id: number) => dogs?.find((d) => d.id === id)?.dog_code;
-    const keep = dogIds.filter((id) => !have.has(id)).map((id) => ({ value: id, label: `${code(id) ?? `#${id}`}（0 段）` }));
-    return [...[...have.values()].map((b) => ({ value: b.id as number, label: `${code(b.id as number) ?? ""} ${b.name}（${b.n} 段）`.trim() })), ...keep];
+    const have = new Map((sumNoDog?.by_dog ?? []).filter((b) => typeof b.id === "number").map((b) => [b.id as number, b]));
+    const meta = (id: number) => {
+      const d = dogs?.find((x) => x.id === id);
+      if (!d) return "";
+      const parts = [d.size ? `${d.size}型` : "", d.site ? d.site.replace(/佛山|深圳|公司|狗场/g, "") : ""].filter(Boolean);
+      return parts.length ? `[${parts.join("·")}]` : "";
+    };
+    const keep = dogIds.filter((id) => !have.has(id)).map((id) => ({ value: id, label: `${dogs?.find((d) => d.id === id)?.name ?? `#${id}`}（0 段）` }));
+    return [...[...have.values()].map((b) => ({ value: b.id as number, label: `${b.name} ${meta(b.id as number)}（${b.n} 段）`.replace(/\s+/g, " ").trim() })), ...keep];
   }, [sumNoDog, dogIds, dogs]);
   const datesWithData = useMemo(() => new Set((sumNoDate?.by_date ?? []).map((b) => b.name)), [sumNoDate]);
   const hzOptions = useMemo(() => {
@@ -208,6 +232,8 @@ export default function DataPoolPanel({
       name: dsName.trim(),
       scope: "pool" as const,
       project_ids: filters.project_ids,
+      sites: filters.sites,
+      dog_sizes: filters.dog_sizes,
       dog_ids: filters.dog_ids,
       date_from: filters.date_from,
       date_to: filters.date_to,
@@ -278,8 +304,28 @@ export default function DataPoolPanel({
         <Select
           mode="multiple"
           allowClear
+          placeholder="场地"
+          style={{ minWidth: 170 }}
+          value={sites}
+          onChange={setSites}
+          optionFilterProp="label"
+          options={siteOptions}
+        />
+        <Select
+          mode="multiple"
+          allowClear
+          placeholder="狗体型"
+          style={{ minWidth: 140 }}
+          value={dogSizes}
+          onChange={setDogSizes}
+          optionFilterProp="label"
+          options={sizeOptions}
+        />
+        <Select
+          mode="multiple"
+          allowClear
           placeholder="狗"
-          style={{ minWidth: 160 }}
+          style={{ minWidth: 180 }}
           value={dogIds}
           onChange={setDogIds}
           optionFilterProp="label"
@@ -358,10 +404,12 @@ export default function DataPoolPanel({
           children: (
             <PoolCharts
               sum={sum}
-              picked={{ labels: pickLabels, projects: projectIds, dogs: dogIds, hzs }}
+              picked={{ labels: pickLabels, projects: projectIds, dogs: dogIds, sites, sizes: dogSizes, hzs }}
               onPickRoot={(n) => setPickLabels([n])}
               onPickLabel={(n) => setPickLabels([n])}
               onPickProject={(id) => setProjectIds([id])}
+              onPickSite={(sk) => setSites([sk])}
+              onPickSize={(sz) => setDogSizes([sz])}
               onPickDog={(id) => setDogIds([id])}
               onPickHz={(hz) => setHzs([hz])}
               onPickDate={(d) => setRange([dayjs(d), dayjs(d)])}
@@ -478,8 +526,22 @@ export default function DataPoolPanel({
               </Typography.Text>
             ),
           },
-          { title: "项目", dataIndex: "project_name", width: 160, ellipsis: true },
-          { title: "狗", dataIndex: "dog_name", width: 100, render: (v: string | null) => v ?? "-" },
+          { title: "项目", dataIndex: "project_name", width: 150, ellipsis: true },
+          {
+            title: "场地",
+            dataIndex: "site_name",
+            width: 110,
+            ellipsis: true,
+            render: (v: string | null | undefined) => v ? v.replace(/佛山|深圳|公司|狗场/g, "") : "-",
+          },
+          {
+            title: "狗",
+            dataIndex: "dog_name",
+            width: 115,
+            render: (v: string | null, r: PoolItem) => v
+              ? <span>{v}{r.dog_size ? <Tag style={{ marginLeft: 4, fontSize: 11, lineHeight: "16px", padding: "0 4px" }}>{r.dog_size}</Tag> : null}</span>
+              : "-",
+          },
           { title: "日期", dataIndex: "session_date", width: 100, render: (v: string | null) => v ?? "-" },
           { title: "采样率", dataIndex: "hz", width: 70, render: (v: number) => `${v}Hz` },
           {

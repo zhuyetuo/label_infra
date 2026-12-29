@@ -1,3 +1,4 @@
+import { useSearchParams } from "react-router-dom";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert, Button, DatePicker, Input, InputNumber, Progress, Segmented, Select, Space, Table, Tag, Tooltip,
@@ -419,21 +420,42 @@ function HumanCompare() {
  *   - 两个版本互比：A/B 互相参照，不需要标注，回答"换模型之后哪里变了"
  * 默认还是老的那一个；从项目页点「两版对比」进来直接落在第二种。
  */
+const CMP_MODE_KEY = "smart_label_cmp_mode";
+
 export default function ModelCompare({
-  initialMode = "human",
+  initialMode,
   initialProjectId,
 }: {
   initialMode?: "human" | "ab";
   initialProjectId?: number;
 }) {
-  const [mode, setMode] = useState<"human" | "ab">(initialMode);
-  useEffect(() => setMode(initialMode), [initialMode]);
+  const [sp, setSp] = useSearchParams();
+  const [mode, setMode] = useState<"human" | "ab">(() => {
+    if (sp.get("ab") === "1") return "ab";
+    if (sp.get("ab") === "0") return "human";
+    if (initialMode === "ab") return "ab";
+    try {
+      const saved = localStorage.getItem(CMP_MODE_KEY);
+      if (saved === "ab" || saved === "human") return saved;
+    } catch {}
+    return initialMode ?? "human";
+  });
+  const handleModeChange = (v: "human" | "ab") => {
+    setMode(v);
+    try {
+      localStorage.setItem(CMP_MODE_KEY, v);
+    } catch {}
+    const next = new URLSearchParams(sp);
+    if (v === "ab") next.set("ab", "1");
+    else next.set("ab", "0");
+    setSp(next, { replace: true });
+  };
   return (
     <div>
       <Segmented
         style={{ marginBottom: 12 }}
         value={mode}
-        onChange={(v) => setMode(v as "human" | "ab")}
+        onChange={(v) => handleModeChange(v as "human" | "ab")}
         options={[
           { label: "跟人工标注比", value: "human" },
           { label: "两个版本互比", value: "ab" },

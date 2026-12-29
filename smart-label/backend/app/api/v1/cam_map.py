@@ -104,3 +104,32 @@ async def reset_mapping(session_key: str, db: AsyncSession = Depends(get_db)):
     except ValueError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from None
     return ok(result)
+
+
+class DefaultCamMapIn(BaseModel):
+    site: str = "bolangwang"
+    mapping: dict[int, int]
+    effective_from: str | None = None
+
+
+@router.get("/default")
+async def get_default_cam_map(
+    site: str = Query("bolangwang"),
+    db: AsyncSession = Depends(get_db),
+):
+    return ok(await cam_map_service.get_default_mapping(db, site))
+
+
+@router.put("/default")
+async def save_default_cam_map(
+    body: DefaultCamMapIn,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(require_role(UserRole.admin, UserRole.super_admin)),
+):
+    try:
+        res = await cam_map_service.save_default_mapping(
+            db, body.site, body.mapping, body.effective_from, user.id
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return ok(res)

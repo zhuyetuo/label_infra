@@ -18,7 +18,11 @@ router = APIRouter(prefix="/media", tags=["media"])
 
 @router.post("/{file_id}/token")
 async def get_media_token(
-    file_id: int, view: str = "", user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
+    file_id: int,
+    view: str = "",
+    ttl_hours: int | None = None,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """
     <video>/<img> 标签无法带 Authorization 头，前端进入任务页时先换一个短期媒体token，
@@ -52,7 +56,7 @@ async def get_media_token(
     v = variant_for(user, want_mask=(view == "mask"))
     if v == "":
         await privacy_mask.pick_video(db, user, media.relative_path)
-    token = issue_media_token(file_id, v)
+    token = issue_media_token(file_id, v, ttl_hours=ttl_hours)
     return ok({"token": token})
 
 

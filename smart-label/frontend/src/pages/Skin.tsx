@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import {
   Alert, Card, Button, Checkbox, DatePicker, Descriptions, Input, InputNumber, Modal, Popconfirm, Progress, Radio, Select, Space, Spin, Table, Tabs, Tag, Tooltip, Typography, message,
   Segmented, Switch,
@@ -12,6 +13,7 @@ import PhotoGallery from "@/components/PhotoGallery";
 import SkinAccuracy from "@/components/SkinAccuracy";
 import { MlResults, MlSimulate, MlTraining } from "@/components/SkinMl";
 import { SkinModelTrainTab, SkinModelTestTab } from "@/components/SkinSuite";
+import SkinSimTab from "@/components/SkinSimTab";
 import { MlFeatureTable } from "@/components/SkinMlExplain";
 import { SkinStandardHelp, useStandardInset } from "@/components/SkinStandard";
 import DeviceTimeline from "@/components/DeviceTimeline";
@@ -124,7 +126,10 @@ function SkinFull() {
   const [sCValue, setSCValue] = useState<number | null>(null);
   const [sCTierHint, setSCTierHint] = useState<string | null>(null);
   // 顶层两大评估模块：照片评估（人工看图评级 + 后续扩展 AI 自动看图评估） / 项圈评估（PM 规则版 + ML 模型版）
+  const [skinParams, setSkinParams] = useSearchParams();
   const [mainMode, setMainMode] = useState<"photo" | "collar">(() => {
+    const u = skinParams.get("mode");
+    if (u === "photo" || u === "collar") return u;
     try {
       const saved = window.localStorage.getItem("smart-label:skin-main-mode");
       return saved === "photo" ? "photo" : "collar";
@@ -137,25 +142,35 @@ function SkinFull() {
     try { window.localStorage.setItem("smart-label:skin-main-mode", m); } catch {}
   };
   const [photoTab, setPhotoTab] = useState<"manual" | "ai">(() => {
+    const u = skinParams.get("photoTab");
+    if (u === "ai" || u === "manual") return u;
     try { return window.localStorage.getItem("smart-label:skin-photo-tab") === "ai" ? "ai" : "manual"; } catch { return "manual"; }
   });
 
   // 项圈评估下分两个版本：PM 版（规则/跟踪/问答/周报）和 ML 版（模型训练/测试）
-  const ML_TABS = new Set(["suite-pool", "suite-train", "suite-test", "suite-timeline", "suite-legacy", "ml-results", "ml-features", "ml-sim", "ml-train", "ml"]);
+  const ML_TABS = new Set(["suite-pool", "suite-train", "suite-test", "suite-sim", "suite-timeline", "suite-legacy", "ml-results", "ml-features", "ml-sim", "ml-train", "ml"]);
   const [version, setVersion] = useState<"pm" | "ml">(() => {
+    const u = skinParams.get("ver");
+    if (u === "ml" || u === "pm") return u;
     try { return window.localStorage.getItem("smart-label:skin-version") === "ml" ? "ml" : "pm"; } catch { return "pm"; }
   });
   // PM 版里再分两块：auto = 每天每只狗自动跑出来的长期跟踪；manual = 自己编数据验算规则
   const [pmMode, setPmMode] = useState<"auto" | "manual">(() => {
+    const u = skinParams.get("pmMode");
+    if (u === "manual" || u === "auto") return u;
     try { return window.localStorage.getItem("smart-label:skin-pm-mode") === "manual" ? "manual" : "auto"; } catch { return "auto"; }
   });
   const [pmTab, setPmTab] = useState(() => {
+    const u = skinParams.get("pmTab");
+    if (u) return u;
     try { return window.localStorage.getItem("smart-label:skin-pm-tab") || "tracking"; } catch { return "tracking"; }
   });
   // 跟踪表点「去填问答」时在弹窗里填：看完不填直接关掉也能回到那张表，
   // 不像切 tab 那样把跟踪表的滚动位置和筛选弄丢
   const [qModal, setQModal] = useState(false);
   const [mlTab, setMlTab] = useState(() => {
+    const u = skinParams.get("mlTab");
+    if (u) return u;
     try { return window.localStorage.getItem("smart-label:skin-ml-tab") || "suite-train"; } catch { return "suite-train"; }
   });
   useEffect(() => {
@@ -166,7 +181,23 @@ function SkinFull() {
       window.localStorage.setItem("smart-label:skin-pm-tab", pmTab);
       window.localStorage.setItem("smart-label:skin-ml-tab", mlTab);
     } catch {}
-  }, [photoTab, version, pmMode, pmTab, mlTab]);
+    const next = new URLSearchParams();
+    next.set("mode", mainMode);
+    if (mainMode === "photo") {
+      next.set("photoTab", photoTab);
+    } else {
+      next.set("ver", version);
+      if (version === "pm") {
+        next.set("pmMode", pmMode);
+        next.set("pmTab", pmTab);
+      } else {
+        next.set("mlTab", mlTab);
+      }
+    }
+    if (next.toString() !== skinParams.toString()) {
+      setSkinParams(next, { replace: true });
+    }
+  }, [mainMode, photoTab, version, pmMode, pmTab, mlTab, skinParams, setSkinParams]);
   const [suiteRefreshKey, setSuiteRefreshKey] = useState(0);
   const tab = version === "pm" ? pmTab : mlTab;
   // 各 tab 之间跳转（比如 ML 对比 → 填写问答）时顺带切到对应模块与版本
@@ -305,6 +336,7 @@ function SkinFull() {
             items={(version === "ml" ? [
               { key: "suite-train", label: "模型训练", children: <SkinModelTrainTab onModelChanged={() => setSuiteRefreshKey((k) => k + 1)} /> },
               { key: "suite-test", label: "模型测试", children: <SkinModelTestTab key={suiteRefreshKey} /> },
+              { key: "suite-sim", label: "🧪 千犬压力模拟", children: <SkinSimTab onJumpTab={setTab} /> },
               {
                 key: "suite-legacy",
                 label: "旧版",
@@ -1572,6 +1604,7 @@ function TrackingTab(p: { opts: SkinOptions; onGotoQ: (date: string, dog: string
         task={wsTask}
         labels={wsLabels}
         focusLabelName="抓挠"
+        hideCandidates
         readOnly={!(wsTask?.status === "IN_PROGRESS" && wsTask?.locked_by === userId)}
         onClose={() => {
           setWsTask(null);

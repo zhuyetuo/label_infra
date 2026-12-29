@@ -5,14 +5,15 @@
  * 打分复用「模型对比」那套（/model-eval）：按整个样本、按事件配对算精确率 / 召回率。
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useSearchParams } from "react-router-dom";
 import {
-  Alert, Button, Checkbox, Collapse, DatePicker, Empty, Input, InputNumber, Modal, Popconfirm, Popover, Progress, Radio, Segmented, Select, Slider, Space, Table, Tabs, Tag, Tooltip, TreeSelect, Typography, message,
+  Alert, Button, Checkbox, Collapse, DatePicker, Descriptions, Empty, Input, InputNumber, Modal, Popconfirm, Popover, Progress, Radio, Segmented, Select, Slider, Space, Table, Tabs, Tag, Tooltip, TreeSelect, Typography, message,
 } from "antd";
 import type { Dayjs } from "dayjs";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   addTestItems, batchPromoteTestItems, batchRemoveTestItems, checkAllTestItems, checkTestItem, composeApply, composePreview, copyTestSet, createTestSet, dedupeTestSet, deleteTestItem, deleteTestSet, freezeTestSet, getEvalCache, getLabelTree, mergeAdjacentTestSet, promoteTestItemToPool, publishTestReport, saveEvalCache, updateTestSet,
-  getTaskSegments, getTestItems, getTestSeen, listTestSets,
+  getTaskSegments, getTestItems, getTestSeen, getTestSetHealth, listTestSets,
   type ComposeBody, type ComposeStats, type Coverage, type TaskSeg, type TestItem, type TestSet,
 } from "@/api/modelTests";
 import { listDogs, type Dog } from "@/api/dogs";
@@ -2832,7 +2833,201 @@ function SeenTab({ setId }: { setId: number }) {
 }
 
 // ───────────────────────── 一批测试集 ─────────────────────────
+
+function HealthTab({
+  setId,
+  colors,
+  opening,
+  onOpenTask,
+}: {
+  setId: number;
+  colors: Record<string, string>;
+  opening: number | null;
+  onOpenTask: (taskId: number, seekMs: number, win?: { winStartMs?: number; winEndMs?: number; itemId?: number }) => void;
+}) {
+  const [distMode, setDistMode] = useState<"count" | "sec">("count");
+  const { data: h, isFetching, refetch } = useQuery({
+    queryKey: ["test-set-health", setId],
+    queryFn: () => getTestSetHealth(setId),
+  });
+  if (isFetching && !h) return <Typography.Text type="secondary">正在体检测试集...</Typography.Text>;
+  if (!h) return null;
+
+  const hzKeys = Object.keys(h.sample_rate_hz ?? {}).sort((a, b) => Number(b) - Number(a));
+  const isMixedHz = hzKeys.length > 1 || h.n_sample_rate_unknown > 0;
+  const labelEntries = Object.entries(h.labels ?? {});
+  const fmtSec = (s: number) => (s >= 60 ? `${(s / 60).toFixed(1)}分` : `${s.toFixed(1)}秒`);
+
+  return (
+    <Space direction="vertical" style={{ width: "100%" }} size={12}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+        <Space wrap size={6}>
+          {hzKeys.length > 0 ? (
+            <Tag color={isMixedHz ? "orange" : hzKeys[0] === "50" ? "green" : "cyan"} style={{ margin: 0 }}>
+              {isMixedHz ? `混合采样率: ${hzKeys.map((k) => `${k}Hz(${h.sample_rate_hz[k]})`).join(" / ")}` : `纯 ${hzKeys[0]}Hz`}
+            </Tag>
+          ) : (
+            <Tag color="default" style={{ margin: 0 }}>采样率未知</Tag>
+          )}
+          {h.n_conflicts > 0 ? (
+            <Tag color="red" style={{ margin: 0 }}>类别冲突 {h.n_conflicts} 处（{h.conflict_sec}s）</Tag>
+          ) : (
+            <Tag color="green" style={{ margin: 0 }}>✓ 无类别冲突</Tag>
+          )}
+          {h.n_same_overlaps > 0 ? (
+            <Tag color="orange" style={{ margin: 0 }}>同类别重叠 {h.n_same_overlaps} 处</Tag>
+          ) : (
+            <Tag color="green" style={{ margin: 0 }}>✓ 无同类别重叠</Tag>
+          )}
+          {h.n_empty_windows > 0 && (
+            <Tag color="gold" style={{ margin: 0 }}>空窗 {h.n_empty_windows} 个</Tag>
+          )}
+        </Space>
+        <Button size="small" loading={isFetching} onClick={() => refetch()}>重新体检</Button>
+      </div>
+
+      <Descriptions size="small" column={3} bordered>
+        <Descriptions.Item label="窗口总数 / 样本">{h.n_items} 段 / {h.n_samples} 样本</Descriptions.Item>
+        <Descriptions.Item label="窗口总时长">{(h.total_window_sec / 3600).toFixed(2)} 小时（{Math.round(h.total_window_sec / 60)} 分钟）</Descriptions.Item>
+        <Descriptions.Item label="有效标注时长">{(h.total_labeled_sec / 3600).toFixed(2)} 小时（{Math.round(h.total_labeled_sec / 60)} 分钟）</Descriptions.Item>
+        <Descriptions.Item label="空窗 / 极短窗(&lt;5s)">{h.n_empty_windows} / {h.n_short_windows}</Descriptions.Item>
+        <Descriptions.Item label="类别冲突">
+          <span style={{ color: h.n_conflicts ? "#ff4d4f" : "#52c41a", fontWeight: 600 }}>
+            {h.n_conflicts} 处{h.conflict_sec > 0 ? `（共 ${h.conflict_sec}s）` : ""}
+          </span>
+        </Descriptions.Item>
+        <Descriptions.Item label="同类别重叠">
+          <span style={{ color: h.n_same_overlaps ? "#faad14" : "#52c41a", fontWeight: 600 }}>
+            {h.n_same_overlaps} 处
+          </span>
+        </Descriptions.Item>
+        <Descriptions.Item
+          label={
+            <Space size={6}>
+              <span>类别分布</span>
+              <Segmented
+                size="small"
+                value={distMode}
+                onChange={(v) => setDistMode(v as "count" | "sec")}
+                options={[
+                  { label: "按段数", value: "count" },
+                  { label: "按时长", value: "sec" },
+                ]}
+              />
+            </Space>
+          }
+          span={3}
+        >
+          <Space size={4} wrap>
+            {labelEntries.length === 0 ? (
+              <Typography.Text type="secondary">暂无标注</Typography.Text>
+            ) : (
+              labelEntries
+                .sort((a, b) =>
+                  distMode === "sec"
+                    ? (h.label_seconds[b[0]] ?? 0) - (h.label_seconds[a[0]] ?? 0)
+                    : b[1] - a[1]
+                )
+                .map(([k, cnt]) => (
+                  <Tag key={k} color={colors[k]} style={{ margin: 0 }}>
+                    {k} {distMode === "sec" ? fmtSec(h.label_seconds[k] ?? 0) : `${cnt}段`}
+                  </Tag>
+                ))
+            )}
+          </Space>
+        </Descriptions.Item>
+      </Descriptions>
+
+      {h.conflicts.length > 0 && (
+        <div>
+          <Typography.Text strong style={{ color: "#ff7875" }}>
+            类别冲突明细（{h.n_conflicts} 处，同轨不同类别时间重叠，建议回工作台改起止）
+          </Typography.Text>
+          <Table
+            style={{ marginTop: 6 }}
+            size="small"
+            rowKey={(r) => `${r.item_id}-${r.start_ms}-${r.label_a}-${r.label_b}`}
+            dataSource={h.conflicts}
+            pagination={{ pageSize: 10, size: "small" }}
+            columns={[
+              { title: "任务", dataIndex: "task_id", width: 80, render: (v) => (v ? `#${v}` : "-") },
+              { title: "狗", dataIndex: "dog_name", width: 95, render: (v) => v || "-" },
+              { title: "样本", dataIndex: "sample_code", ellipsis: true },
+              {
+                title: "冲突类别",
+                width: 210,
+                render: (_, r) => (
+                  <Space size={4} wrap>
+                    <Tag color={colors[r.label_a]} style={{ margin: 0 }}>{r.label_a}</Tag>
+                    <Tag color={colors[r.label_b]} style={{ margin: 0 }}>{r.label_b}</Tag>
+                  </Space>
+                ),
+              },
+              { title: "重叠(秒)", dataIndex: "seconds", width: 85 },
+              {
+                title: "操作",
+                width: 75,
+                render: (_, r) =>
+                  r.task_id ? (
+                    <Button
+                      size="small"
+                      type="link"
+                      style={{ padding: 0 }}
+                      loading={opening === r.task_id}
+                      onClick={() => onOpenTask(r.task_id!, r.start_ms, { winStartMs: r.win_start_ms ?? undefined, winEndMs: r.win_end_ms ?? undefined, itemId: r.item_id })}
+                    >
+                      去修
+                    </Button>
+                  ) : null,
+              },
+            ]}
+          />
+        </div>
+      )}
+
+      {h.same_overlaps.length > 0 && (
+        <div>
+          <Typography.Text strong style={{ color: "#faad14" }}>
+            同类别重叠明细（{h.n_same_overlaps} 处，可用「片段」页一键去重或点「去修」查看）
+          </Typography.Text>
+          <Table
+            style={{ marginTop: 6 }}
+            size="small"
+            rowKey={(r) => `${r.item_id}-${r.start_ms}-${r.label}`}
+            dataSource={h.same_overlaps}
+            pagination={{ pageSize: 10, size: "small" }}
+            columns={[
+              { title: "任务", dataIndex: "task_id", width: 80, render: (v) => (v ? `#${v}` : "-") },
+              { title: "狗", dataIndex: "dog_name", width: 95, render: (v) => v || "-" },
+              { title: "样本", dataIndex: "sample_code", ellipsis: true },
+              { title: "类别", dataIndex: "label", width: 150, render: (v) => <Tag color={colors[v]} style={{ margin: 0 }}>{v}</Tag> },
+              { title: "重叠(秒)", dataIndex: "seconds", width: 85 },
+              {
+                title: "操作",
+                width: 75,
+                render: (_, r) =>
+                  r.task_id ? (
+                    <Button
+                      size="small"
+                      type="link"
+                      style={{ padding: 0 }}
+                      loading={opening === r.task_id}
+                      onClick={() => onOpenTask(r.task_id!, r.start_ms, { winStartMs: r.win_start_ms ?? undefined, winEndMs: r.win_end_ms ?? undefined, itemId: r.item_id })}
+                    >
+                      去修
+                    </Button>
+                  ) : null,
+              },
+            ]}
+          />
+        </div>
+      )}
+    </Space>
+  );
+}
+
 function SetDetail({ setId, setMeta }: { setId: number; setMeta?: TestSet | null }) {
+  const [urlParams, setUrlParams] = useSearchParams();
   const qc = useQueryClient();
   const [adding, setAdding] = useState(false);
   const [composing, setComposing] = useState(false);
@@ -2897,8 +3092,8 @@ function SetDetail({ setId, setMeta }: { setId: number; setMeta?: TestSet | null
   };
   const [checkingAll, setCheckingAll] = useState(false);
   const [itemCheckFilter, setItemCheckFilter] = useState<"all" | "unchecked" | "checked">("all");
-  const [itemCleanFilter, setItemCleanFilter] = useState<"all" | "dedupe" | "merge">("all");
-  const [itemSort, setItemSort] = useState<"default" | "dedupe" | "merge">("default");
+  const [itemCleanFilter, setItemCleanFilter] = useState<"all" | "dedupe" | "merge" | "suspect_miss">("all");
+  const [itemSort, setItemSort] = useState<"default" | "dedupe" | "merge" | "suspect_miss">("default");
   const [cleaning, setCleaning] = useState<"" | "dedupe" | "merge">("");
   const smartClean = useSmartCleanRunner(() => {
     qc.invalidateQueries({ queryKey: ["model-test-items", setId] });
@@ -2934,9 +3129,14 @@ function SetDetail({ setId, setMeta }: { setId: number; setMeta?: TestSet | null
     }
   };
   const [detailTab, setDetailTab] = useState<string>(() => {
+    const u = urlParams.get("subTab");
+    if (u) return u;
     try { return localStorage.getItem("smart-label:model-test-tab") || "plan"; } catch { return "plan"; }
   });
   const onDetailTabChange = (k: string) => {
+    const next = new URLSearchParams(urlParams);
+    next.set("subTab", k);
+    setUrlParams(next, { replace: true });
     setDetailTab(k);
     try { localStorage.setItem("smart-label:model-test-tab", k); } catch { /* ignore */ }
   };
@@ -2955,6 +3155,20 @@ function SetDetail({ setId, setMeta }: { setId: number; setMeta?: TestSet | null
       setWsItemId(opts?.itemId ?? null);
       setWsWasApproved(t.status === "APPROVED");
       setWsTask(t);
+      // 同步到 URL：刷新页面或分享链接都能直接回到同一个工作台窗口
+      const next = new URLSearchParams(urlParams);
+      next.set("task", String(taskId));
+      if (opts?.itemId != null) next.set("item", String(opts.itemId));
+      else next.delete("item");
+      next.set("seek", String(Math.round(seekMs)));
+      if (opts?.winStartMs != null && opts?.winEndMs != null) {
+        next.set("ws", String(Math.round(opts.winStartMs)));
+        next.set("we", String(Math.round(opts.winEndMs)));
+      } else {
+        next.delete("ws");
+        next.delete("we");
+      }
+      setUrlParams(next, { replace: true });
     } finally {
       setOpening(null);
     }
@@ -2963,9 +3177,51 @@ function SetDetail({ setId, setMeta }: { setId: number; setMeta?: TestSet | null
     setWsTask(null);
     setWsItemId(null);
     setWsWasApproved(false);
+    const next = new URLSearchParams(urlParams);
+    next.delete("item");
+    next.delete("task");
+    next.delete("seek");
+    next.delete("ws");
+    next.delete("we");
+    setUrlParams(next, { replace: true });
     // 标了东西回来，覆盖率 / 配额表跟着变
     qc.invalidateQueries({ queryKey: ["model-test-items", setId] });
   };
+  // 刷新或点分享链接进来时，自动恢复打开对应的工作台窗口
+  const restoredItemRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!data?.items) return;
+    const itemParam = urlParams.get("item");
+    const taskParam = urlParams.get("task");
+    if (!itemParam && !taskParam) return;
+    const key = `${setId}|${itemParam ?? ""}|${taskParam ?? ""}`;
+    if (restoredItemRef.current === key) return;
+    restoredItemRef.current = key;
+    const seekParam = urlParams.get("seek");
+    const seekNum = seekParam != null && seekParam !== "" && !Number.isNaN(Number(seekParam)) ? Number(seekParam) : null;
+    if (itemParam) {
+      const found = data.items.find((x) => String(x.id) === itemParam);
+      if (found) {
+        void openTask(found.task_id, seekNum ?? found.start_ms, {
+          winStartMs: found.start_ms,
+          winEndMs: found.end_ms,
+          itemId: found.id,
+        });
+        return;
+      }
+    }
+    if (taskParam && !Number.isNaN(Number(taskParam))) {
+      const wsParam = urlParams.get("ws");
+      const weParam = urlParams.get("we");
+      const hasWin = wsParam != null && weParam != null && !Number.isNaN(Number(wsParam)) && !Number.isNaN(Number(weParam));
+      void openTask(
+        Number(taskParam),
+        seekNum ?? (hasWin ? Number(wsParam) : 0),
+        hasWin ? { winStartMs: Number(wsParam), winEndMs: Number(weParam) } : undefined,
+      );
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data?.items, setId]);
   const promoteItem = async (itemId: number, restoreApproved = false) => {
     setPromoting(itemId);
     try {
@@ -3010,6 +3266,7 @@ function SetDetail({ setId, setMeta }: { setId: number; setMeta?: TestSet | null
   const dedupeWinCount = data.items.filter((i) => (i.n_dedupe ?? 0) > 0 || (i.n_conflict ?? 0) > 0).length;
   const dedupeAutoWinCount = data.items.filter((i) => (i.n_dedupe ?? 0) > 0).length;
   const mergeWinCount = data.items.filter((i) => (i.n_mergeable ?? 0) > 0).length;
+  const suspectMissWinCount = data.items.filter((i) => !!i.suspect_miss).length;
   const totalMergeGroups = data.items.reduce((s, i) => s + (i.n_mergeable ?? 0), 0);
   const pendingCandsOf = (r: TestItem) =>
     Object.values(r.cands ?? {}).reduce((sum, v) => sum + (v.pending ?? 0), 0);
@@ -3025,6 +3282,7 @@ function SetDetail({ setId, setMeta }: { setId: number; setMeta?: TestSet | null
       if (itemSiteFilter && (i.site || "未知场地") !== itemSiteFilter) return false;
       if (itemCleanFilter === "dedupe" && !((i.n_dedupe ?? 0) > 0 || (i.n_conflict ?? 0) > 0)) return false;
       if (itemCleanFilter === "merge" && !(i.n_mergeable ?? 0)) return false;
+      if (itemCleanFilter === "suspect_miss" && !i.suspect_miss) return false;
       return true;
     })
     .sort((a, b) => {
@@ -3033,6 +3291,9 @@ function SetDetail({ setId, setMeta }: { setId: number; setMeta?: TestSet | null
       }
       if (itemSort === "merge") {
         return (b.n_mergeable ?? 0) - (a.n_mergeable ?? 0);
+      }
+      if (itemSort === "suspect_miss") {
+        return (b.suspect_miss?.max_conf ?? 0) - (a.suspect_miss?.max_conf ?? 0);
       }
       return 0;
     });
@@ -3093,9 +3354,13 @@ function SetDetail({ setId, setMeta }: { setId: number; setMeta?: TestSet | null
                     <Segmented
                       size="small"
                       value={itemCleanFilter}
-                      onChange={(v) => setItemCleanFilter(v as "all" | "dedupe" | "merge")}
+                      onChange={(v) => setItemCleanFilter(v as "all" | "dedupe" | "merge" | "suspect_miss")}
                       options={[
                         { label: "全部质量", value: "all" },
+                        {
+                          label: <span style={{ color: suspectMissWinCount > 0 ? "#eb2f96" : undefined, fontWeight: suspectMissWinCount > 0 ? 600 : 400 }}>🔍 疑似漏标 {suspectMissWinCount}</span>,
+                          value: "suspect_miss",
+                        },
                         {
                           label: <span style={{ color: dedupeWinCount > 0 ? "#fa8c16" : undefined }}>可去重 {dedupeWinCount}</span>,
                           value: "dedupe",
@@ -3114,6 +3379,7 @@ function SetDetail({ setId, setMeta }: { setId: number; setMeta?: TestSet | null
                       options={[
                         { value: "default", label: "默认排序" },
                         { value: "dedupe", label: "可去重排前" },
+                        { value: "suspect_miss", label: "疑似漏标排前" },
                         { value: "merge", label: "可合并排前" },
                       ]}
                     />
@@ -3222,19 +3488,24 @@ function SetDetail({ setId, setMeta }: { setId: number; setMeta?: TestSet | null
                 columns={[
                   {
                     title: <Tooltip title="人工看过这段窗口、疑似片段和 AI 预标都确认无误后勾上。测试集打分默认只用已核对的段">核对</Tooltip>,
-                    width: 126,
+                    width: 152,
                     render: (_, r) => {
                       const pendCand = pendingCandsOf(r);
                       const pendAi = r.n_ai_pending ?? 0;
                       const parts: string[] = [];
                       if (pendCand > 0) parts.push(`${pendCand} 疑似`);
                       if (pendAi > 0) parts.push(`${pendAi} 待确认`);
+                      const shortAt = r.checked_at ? r.checked_at.replace("T", " ").slice(5, 16) : "";
+                      const fullAt = r.checked_at ? r.checked_at.replace("T", " ").slice(0, 16) : "";
                       return (
-                        <Space size={5}>
-                          <Checkbox checked={!!r.checked} disabled={frozen} onChange={(e) => toggleCheck(r.id, e.target.checked)} />
-                          {r.checked ? (
-                            <Tag color="green" style={{ marginInlineEnd: 0, fontSize: 11 }}>✓ 已核对</Tag>
-                          ) : parts.length > 0 ? (
+                        <div style={{ lineHeight: 1.3 }}>
+                          <Space size={5}>
+                            <Checkbox checked={!!r.checked} disabled={frozen} onChange={(e) => toggleCheck(r.id, e.target.checked)} />
+                            {r.checked ? (
+                              <Tooltip title={[r.checked_by_name ? `核对人：${r.checked_by_name}` : null, fullAt ? `时间：${fullAt}` : null].filter(Boolean).join(" · ") || "已核对"}>
+                                <Tag color="green" style={{ marginInlineEnd: 0, fontSize: 11 }}>✓ 已核对</Tag>
+                              </Tooltip>
+                            ) : parts.length > 0 ? (
                             <Tooltip title={`窗口内还有 ${parts.join("、")} 未处理，点右侧「看 / 标」处理完后点「保存并标记已核对」`}>
                               <Tag color="orange" style={{ marginInlineEnd: 0, fontSize: 11 }}>余 {parts.join("·")}</Tag>
                             </Tooltip>
@@ -3243,7 +3514,13 @@ function SetDetail({ setId, setMeta }: { setId: number; setMeta?: TestSet | null
                               <Tag color="blue" style={{ marginInlineEnd: 0, fontSize: 11 }}>待核对</Tag>
                             </Tooltip>
                           )}
-                        </Space>
+                          </Space>
+                          {r.checked && (r.checked_by_name || shortAt) && (
+                            <div style={{ fontSize: 11, color: "#8b949e", marginLeft: 21, marginTop: 2, whiteSpace: "nowrap" }}>
+                              {[r.checked_by_name, shortAt].filter(Boolean).join(" ")}
+                            </div>
+                          )}
+                        </div>
                       );
                     },
                   },
@@ -3300,6 +3577,24 @@ function SetDetail({ setId, setMeta }: { setId: number; setMeta?: TestSet | null
                         </Tooltip>))}
                       {!Object.keys(r.labels).length && !Object.values(r.cands ?? {}).some((v) => (v.pending ?? 0) > 0)
                         && <span style={{ color: "#ff4d4f" }}>窗口里没有标注</span>}
+                      {r.suspect_miss && (
+                        <Tooltip title={`近期 ${r.suspect_miss.count} 个模型（${r.suspect_miss.models.join(", ")}）高置信判为抓挠：峰值 ${Math.round(r.suspect_miss.max_conf * 100)}% / 持续 ${r.suspect_miss.dur_sec}s，当前窗口未标抓挠，点击直接循环播放该段核对`}>
+                          <Tag
+                            color="magenta"
+                            style={{ marginInlineEnd: 0, fontSize: 11, cursor: "pointer", fontWeight: 600 }}
+                            onClick={() => void openTask(r.task_id, r.suspect_miss?.start_ms ?? r.start_ms, {
+                              winStartMs: r.start_ms,
+                              winEndMs: r.end_ms,
+                              itemId: r.id,
+                              loopRange: r.suspect_miss?.start_ms != null && r.suspect_miss?.end_ms != null
+                                ? { startMs: r.suspect_miss.start_ms, endMs: r.suspect_miss.end_ms }
+                                : undefined,
+                            })}
+                          >
+                            🔍 疑似漏标 {Math.round(r.suspect_miss.max_conf * 100)}% · {r.suspect_miss.dur_sec}s
+                          </Tag>
+                        </Tooltip>
+                      )}
                       {(r.n_dedupe ?? 0) > 0 && (!frozen ? (
                         <Popconfirm
                           title={`对这条任务 #${r.task_id} 执行单条去重？`}
@@ -3400,6 +3695,7 @@ function SetDetail({ setId, setMeta }: { setId: number; setMeta?: TestSet | null
             </Space>
           ),
         },
+        { key: "health", label: "质量体检", children: <HealthTab setId={setId} colors={colors} opening={opening} onOpenTask={openTask} /> },
         { key: "seen", label: "模型见没见过", children: <SeenTab setId={setId} /> },
         { key: "eval", label: "打分", children: (
           <EvalTab setId={setId} testSet={{
@@ -3456,9 +3752,13 @@ function SetDetail({ setId, setMeta }: { setId: number; setMeta?: TestSet | null
 // ───────────────────────── 页面 ─────────────────────────
 export default function ModelTest() {
   const qc = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [mainTab, setMainTab] = useState<string>(() => searchParams.get("mainTab") || "sets");
   const { data } = useQuery({ queryKey: ["model-test-sets"], queryFn: listTestSets });
   const sets = data?.sets ?? [];
   const [cur, setCurState] = useState<number | null>(() => {
+    const fromUrl = Number(searchParams.get("set"));
+    if (Number.isInteger(fromUrl) && fromUrl > 0) return fromUrl;
     try {
       const v = Number(localStorage.getItem("smart-label:model-test-cur-set"));
       return Number.isInteger(v) && v > 0 ? v : null;
@@ -3471,6 +3771,16 @@ export default function ModelTest() {
       else localStorage.setItem("smart-label:model-test-cur-set", String(id));
     } catch { /* ignore */ }
   };
+  useEffect(() => {
+    const next = new URLSearchParams(searchParams);
+    if (mainTab !== "sets") next.set("mainTab", mainTab);
+    else next.delete("mainTab");
+    if (cur != null) next.set("set", String(cur));
+    else next.delete("set");
+    if (next.toString() !== searchParams.toString()) {
+      setSearchParams(next, { replace: true });
+    }
+  }, [cur, mainTab, searchParams, setSearchParams]);
   const [name, setName] = useState("");
   const [copyOf, setCopyOf] = useState<TestSet | null>(null);
   const [copyName, setCopyName] = useState("");
@@ -3530,20 +3840,91 @@ export default function ModelTest() {
   );
   const curSet = sets.find((s) => s.id === cur) ?? null;
 
+  const testSetTagsOf = (nm: string): { label: string; color: string }[] => {
+    const out: { label: string; color: string }[] = [];
+    if (nm.includes("防误报")) out.push({ label: "防误报测试", color: "volcano" });
+    else if (nm.includes("独立测试集")) out.push({ label: "独立测试集", color: "blue" });
+    else if (nm.includes("11-27")) {
+      out.push({ label: "历史基准 11.27", color: "orange" });
+      out.push({ label: "狗场·佛山博朗旺", color: "geekblue" });
+      out.push({ label: "中大型犬", color: "gold" });
+      out.push({ label: "全部6只狗", color: "purple" });
+      return out;
+    }
+
+    if (nm.includes("博朗旺")) out.push({ label: "狗场·佛山博朗旺", color: "geekblue" });
+    else if (nm.includes("深圳") || nm.includes("雷诺")) out.push({ label: "狗场·深圳雷诺", color: "cyan" });
+    else if (nm.includes("影棚")) out.push({ label: "公司影棚", color: "purple" });
+
+    if (nm.includes("小型犬")) out.push({ label: "小型犬", color: "lime" });
+    else if (nm.includes("中大型犬")) out.push({ label: "中大型犬", color: "gold" });
+    else if (nm.includes("饮水")) out.push({ label: "饮水", color: "blue" });
+    else if (nm.includes("进食")) out.push({ label: "进食", color: "orange" });
+    else if (nm.includes("啃咬")) out.push({ label: "啃咬", color: "red" });
+    else if (nm.includes("舔")) out.push({ label: "舔毛", color: "magenta" });
+    else if (nm.includes("甩头") || nm.includes("抖身")) out.push({ label: "甩头抖身", color: "green" });
+    return out;
+  };
+
+  const noteTagsOf = (note?: string | null): { label: string; color: string }[] => {
+    if (!note) return [];
+    const out: { label: string; color: string }[] = [];
+    if (note.includes("50Hz")) out.push({ label: "50Hz", color: "green" });
+    else if (note.includes("100Hz")) out.push({ label: "100Hz", color: "cyan" });
+
+    // 提取括号内的具体狗名，例如 (秃子+板凳+年糕+闪电) / (bibi+小满)
+    const mDog = note.match(/[（(]([^()（）]*\+[^()（）]*)[)）]/);
+    if (mDog) out.push({ label: `🐶 ${mDog[1]}`, color: "purple" });
+    else {
+      const mCnt = note.match(/(\d+只狗)/);
+      if (mCnt) out.push({ label: `🐶 ${mCnt[1]}`, color: "purple" });
+    }
+
+    if (note.includes("甩头/抖身+蹭")) out.push({ label: "甩头/抖身+蹭", color: "green" });
+    else if (note.includes("啃身体+啃咬物体")) out.push({ label: "啃身体+啃咬物体", color: "red" });
+
+    if (note.includes("误报率")) out.push({ label: "测抓挠误报", color: "volcano" });
+    if (note.includes("均衡")) out.push({ label: "均衡评测", color: "blue" });
+    if (note.includes("没有用来训练") || note.includes("没有见过")) out.push({ label: "未见基准", color: "gold" });
+    if (note.includes("避开黑屏")) out.push({ label: "无黑屏", color: "lime" });
+    if (note.includes("历史测试窗")) out.push({ label: "无重叠", color: "geekblue" });
+    return out;
+  };
+
   return (
     <div>
-      <Tabs items={[
+      <Tabs activeKey={mainTab} onChange={setMainTab} items={[
         {
           key: "sets", label: "测试集", children: (
             <Space direction="vertical" style={{ width: "100%" }} size={12}>
               {/* 选一个测试集：几十个也不用滚 */}
               <Space wrap size={[12, 8]}>
-                <Select showSearch optionFilterProp="label" style={{ minWidth: 380 }} value={cur ?? undefined} onChange={setCur}
+                <Select showSearch optionFilterProp="label" style={{ minWidth: 420 }} value={cur ?? undefined} onChange={setCur}
                   placeholder="选测试集"
                   options={sets.map((s) => ({
                     value: s.id,
                     label: `${s.is_demo ? "[示例] " : ""}${s.name} · ${s.n_items} 段${s.seen_ref && s.n_items > 0 ? ` · 没见过 ${s.n_unseen ?? 0}` : ""}${s.creator_name ? ` · ${s.creator_name}` : ""}${s.frozen ? " · 已冻结" : ""}`,
-                  }))} />
+                    _set: s,
+                  }))}
+                  optionRender={(opt) => {
+                    const s = (opt.data as { _set?: TestSet })._set;
+                    if (!s) return opt.label;
+                    const tags = testSetTagsOf(s.name);
+                    return (
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "2px 0" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap", minWidth: 0 }}>
+                          {tags.length > 0 ? tags.map((t) => (
+                            <Tag key={t.label} color={t.color} style={{ margin: 0, fontSize: 11, lineHeight: "17px", padding: "0 5px" }}>
+                              {t.label}
+                            </Tag>
+                          )) : <span style={{ fontWeight: 600 }}>{s.name}</span>}
+                        </div>
+                        <span style={{ color: "#8c8c8c", fontSize: 11, whiteSpace: "nowrap" }}>
+                          {s.n_items}段{s.seen_ref && s.n_items > 0 ? ` · 没见过${s.n_unseen ?? 0}` : ""}
+                        </span>
+                      </div>
+                    );
+                  }} />
                 {curSet && actions(curSet)}
                 <Popover trigger="click" placement="bottom" content={
                   <Space>
@@ -3554,7 +3935,10 @@ export default function ModelTest() {
                 </Popover>
               </Space>
               {curSet && (
-                <Space wrap size={[8, 4]} style={{ fontSize: 12 }}>
+                <Space wrap size={[6, 4]} style={{ fontSize: 12 }}>
+                  {testSetTagsOf(curSet.name).map((t) => (
+                    <Tag key={t.label} color={t.color} style={{ marginInlineEnd: 0 }}>{t.label}</Tag>
+                  ))}
                   {curSet.is_demo && <Tag color="purple" style={{ marginInlineEnd: 0 }}>系统示例</Tag>}
                   {curSet.creator_name && <Typography.Text type="secondary">创建人：{curSet.creator_name}</Typography.Text>}
                   {curSet.created_at && <Typography.Text type="secondary">创建于：{curSet.created_at.slice(0, 16).replace("T", " ")}</Typography.Text>}
@@ -3584,13 +3968,34 @@ export default function ModelTest() {
                     onRow={(s) => ({ onClick: () => setCur(s.id), style: { cursor: "pointer" } })}
                     columns={[
                       {
-                        title: "名字", width: 210,
-                        render: (_, s) => (
-                          <Space size={6} wrap>
-                            <b>{s.name}</b>
-                            {s.is_demo && <Tag color="purple" style={{ marginInlineEnd: 0 }}>系统示例</Tag>}
-                          </Space>
-                        ),
+                        title: "名字", width: 270,
+                        render: (_, s) => {
+                          const tags = testSetTagsOf(s.name);
+                          const showRawName = tags.length < 2;
+                          return (
+                            <Tooltip title={s.name}>
+                              <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 4 }}>
+                                {tags.map((t) => (
+                                  <Tag
+                                    key={t.label}
+                                    color={t.color}
+                                    style={{ margin: 0, fontSize: 12, fontWeight: 600, lineHeight: "20px", padding: "1px 7px" }}
+                                  >
+                                    {t.label}
+                                  </Tag>
+                                ))}
+                                {showRawName && (
+                                  <span style={{ fontWeight: 600, color: "#f0f0f0" }}>{s.name}</span>
+                                )}
+                                {s.is_demo && (
+                                  <Tag color="purple" style={{ margin: 0, fontSize: 11, lineHeight: "18px", padding: "0 5px" }}>
+                                    系统示例
+                                  </Tag>
+                                )}
+                              </div>
+                            </Tooltip>
+                          );
+                        },
                       },
                       {
                         title: "创建人 / 时间", width: 155,
@@ -3623,8 +4028,31 @@ export default function ModelTest() {
                           </Tooltip>
                         ) : <span style={{ color: "#888" }}>—</span>),
                       },
-                      { title: "状态", width: 120, render: (_, s) => (s.frozen ? <Tag color="blue">已冻结 {s.frozen_at?.slice(5, 16).replace("T", " ")}</Tag> : <Tag>可编辑</Tag>) },
-                      { title: "备注", dataIndex: "note", ellipsis: true },
+                      { title: "状态", width: 120, render: (_, s) => (s.frozen ? <Tag color="blue">已冻结 {s.frozen_at?.slice(5, 16).replace("T", " ")}</Tag> : <Tag color="cyan">可编辑</Tag>) },
+                      {
+                        title: "备注",
+                        dataIndex: "note",
+                        render: (val: string | null) => {
+                          if (!val) return <span style={{ color: "#666" }}>—</span>;
+                          const tags = noteTagsOf(val);
+                          if (!tags.length) return <Typography.Text ellipsis={{ tooltip: val }}>{val}</Typography.Text>;
+                          return (
+                            <Tooltip title={val}>
+                              <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                                {tags.map((t) => (
+                                  <Tag
+                                    key={t.label}
+                                    color={t.color}
+                                    style={{ margin: 0, fontSize: 11, lineHeight: "17px", padding: "0 5px" }}
+                                  >
+                                    {t.label}
+                                  </Tag>
+                                ))}
+                              </div>
+                            </Tooltip>
+                          );
+                        },
+                      },
                       { title: "", width: 220, render: (_, s) => actions(s) },
                     ]}
                   />),

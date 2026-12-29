@@ -28,6 +28,7 @@ export interface SkinPoolRow {
   missing_hours: number;
   quality_tier: "green" | "yellow" | "red";
   event_count: number;
+  rest_interrupted_count?: number;
   duration_min: number;
   pm_c_value: number | null;
   pm_c_tier: string;
@@ -131,6 +132,7 @@ export interface SkinSuiteDisagreement {
   quality_tier: "green" | "yellow" | "red";
   event_count: number;
   scratch_dur_sec?: number;
+  rest_interrupted_count?: number;
   scratch_per_h: number;
   rel_count_ratio: number;
   pm_tier: string;
@@ -148,6 +150,7 @@ export interface SkinSuiteTimelineDay {
   quality_tier: "green" | "yellow" | "red";
   event_count: number;
   scratch_dur_sec?: number;
+  rest_interrupted_count?: number;
   scratch_per_h: number;
   rel_count_ratio: number;
   vet_grade: string | null;
@@ -284,6 +287,7 @@ export interface SkinDailyResultRow {
   quality_tier: "green" | "yellow" | "red";
   event_count: number;
   scratch_dur_sec?: number;
+  rest_interrupted_count?: number;
   scratch_per_h: number;
   ema3_scratch_per_h: number;
   rel_count_ratio: number;
@@ -297,6 +301,9 @@ export interface SkinDailyResultRow {
   valid_days_30d?: number;
   vet_grade: string | null;
   human_tier: string | null;
+  m2_acc?: number | null;
+  m30_acc?: number | null;
+  m60_acc?: number | null;
 }
 
 export interface SkinDailyResultsResp {

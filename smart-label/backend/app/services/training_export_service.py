@@ -338,6 +338,8 @@ async def export_dataset(
     reduce_targets: dict[str, float] | None = None,
     dry_run: bool = False,
     dog_ids: list[int] | None = None,
+    sites: list[str] | None = None,
+    dog_sizes: list[str] | None = None,
     sample_hz: list[float] | None = None,
     only_labels: list[str] | None = None,
     min_seg_sec: float | None = None,
@@ -388,8 +390,10 @@ async def export_dataset(
         # 整份取：任务本身得审过
         statuses = [TaskStatus.APPROVED] + ([TaskStatus.SUBMITTED] if include_submitted else [])
         q = q.where(Task.status.in_(statuses))
-    if dog_ids:
-        q = q.where(Sample.dog_id.in_(dog_ids))
+    if sites or dog_ids or dog_sizes:
+        from app.services import data_pool as _dp_svc
+        _sids = await _dp_svc.matching_sample_ids(db, sites=sites, dog_ids=dog_ids, dog_sizes=dog_sizes)
+        q = q.where(Sample.id.in_(_sids or [-1]))
     if project_ids:
         q = q.where(Task.project_id.in_(project_ids))
     else:
@@ -922,7 +926,9 @@ def read_segments(name: str, limit: int = 5000) -> dict:
                     sec = round((b_ - a_).total_seconds(), 2)
                 except ValueError:
                     pass
+                leaf_lbl = labels[-1] if labels else ""
                 rows.append({
+                    "seg_key": f"{t.get('id')}|{start}|{end}|{leaf_lbl}",
                     "task_id": t.get("id"),
                     "sample_code": code,
                     # 根那一级：老前端只认这个字段，别改它的含义
@@ -1178,18 +1184,370 @@ def delete_dataset(name: str) -> None:
     shutil.rmtree(full)
 
 
+_DIRTY_CACHE: dict[str, tuple[float, int, int]] = {}
+
+
+def dirty_reason_of(label: str | None, seconds: float | None) -> tuple[str | None, str | None]:
+    """基于物理时长常识识别疑似脏数据片段，返回 (原因文案, 级别 error|warning)。"""
+    if seconds is None:
+        return None, None
+    lb = str(label or "")
+    sec = float(seconds)
+    if "抓挠" in lb:
+        if sec >= 60.0:
+            return "抓挠超长 ≥60s（极高概率走路/蹦跳误标）", "error"
+        if sec >= 25.0:
+            return "抓挠偏长 ≥25s（建议核对）", "warning"
+    if ("甩头" in lb or "抖身" in lb or "甩身体" in lb) and sec >= 10.0:
+        return "甩头/抖身超长 ≥10s", "warning"
+    if 0 < sec < 0.5:
+        return "超短碎片 <0.5s", "warning"
+    return None, None
+
+
+def _count_dirty_in_dataset(ds_dir: str) -> tuple[int, int]:
+    jp = os.path.join(ds_dir, "merged_tmp.json")
+    if not os.path.isfile(jp):
+        return 0, 0
+    try:
+        mt = os.path.getmtime(jp)
+    except OSError:
+        return 0, 0
+    cached = _DIRTY_CACHE.get(jp)
+    if cached and cached[0] == mt:
+        return cached[1], cached[2]
+    n_dirty = 0
+    n_severe = 0
+    try:
+        with open(jp, encoding="utf-8") as f:
+            tasks = json.load(f)
+        for t in (tasks if isinstance(tasks, list) else []):
+            for ann in (t.get("annotations") or []):
+                for r in (ann.get("result") or []):
+                    val = r.get("value") or {}
+                    lbs = val.get("timeserieslabels") or val.get("labels") or []
+                    if not lbs:
+                        continue
+                    st, en = val.get("start"), val.get("end")
+                    dur = 0.0
+                    if isinstance(st, (int, float)) and isinstance(en, (int, float)):
+                        dur = float(en - st)
+                        if dur > 10000:
+                            dur /= 1000.0
+                    elif isinstance(st, str) and isinstance(en, str):
+                        try:
+                            t0 = datetime.fromisoformat(st.replace("Z", "+00:00"))
+                            t1 = datetime.fromisoformat(en.replace("Z", "+00:00"))
+                            dur = (t1 - t0).total_seconds()
+                        except Exception:
+                            pass
+                    reason, sev = dirty_reason_of(lbs[0], dur)
+                    if reason:
+                        n_dirty += 1
+                        if sev == "error":
+                            n_severe += 1
+    except Exception:
+        return 0, 0
+    _DIRTY_CACHE[jp] = (mt, n_dirty, n_severe)
+    return n_dirty, n_severe
+
+
 def list_datasets() -> list[dict]:
     root = os.path.join(settings.nas_root, TRAIN_DIR)
     if not os.path.isdir(root):
         return []
     out = []
     for d in sorted(os.listdir(root), reverse=True):
-        p = os.path.join(root, d, "meta.json")
+        ds_dir = os.path.join(root, d)
+        p = os.path.join(ds_dir, "meta.json")
         if not os.path.isfile(p):
             continue
         try:
             with open(p, encoding="utf-8") as f:
-                out.append(json.load(f))
+                item = json.load(f)
+            nd, ns = _count_dirty_in_dataset(ds_dir)
+            item["n_dirty"] = nd
+            item["n_dirty_severe"] = ns
+            out.append(item)
         except (OSError, ValueError):
             continue
     return out
+
+
+def _review_path(name: str) -> str:
+    if not _NAME_RE.match(name):
+        raise TrainingExportError("数据集名不合法")
+    return os.path.join(settings.nas_root, TRAIN_DIR, name, "review.json")
+
+
+def load_checked_keys(name: str) -> set[str]:
+    rp = _review_path(name)
+    if not os.path.isfile(rp):
+        return set()
+    try:
+        with open(rp, encoding="utf-8") as f:
+            data = json.load(f)
+        return set(data.get("checked") or [])
+    except Exception:
+        return set()
+
+
+def _global_review_path() -> str:
+    return os.path.join(settings.nas_root, TRAIN_DIR, "_global_checked.json")
+
+
+def load_global_checked() -> dict:
+    """读取全局已核对记录（跨所有训练集生效，按 item_id 和 seg_key 双索引）。"""
+    gp = _global_review_path()
+    if os.path.isfile(gp):
+        try:
+            with open(gp, encoding="utf-8") as f:
+                d = json.load(f)
+            return {
+                "keys": dict(d.get("keys") or {}),
+                "item_ids": dict(d.get("item_ids") or {}),
+            }
+        except Exception:
+            pass
+    # 首次初始化：把各数据集已有的 review.json 汇总进全局索引
+    out: dict = {"keys": {}, "item_ids": {}}
+    root = os.path.join(settings.nas_root, TRAIN_DIR)
+    if os.path.isdir(root):
+        for nm in os.listdir(root):
+            rp = os.path.join(root, nm, "review.json")
+            if not os.path.isfile(rp):
+                continue
+            try:
+                ck = json.load(open(rp, encoding="utf-8")).get("checked") or []
+                for k in ck:
+                    out["keys"].setdefault(k, {"source": nm})
+            except Exception:
+                continue
+    return out
+
+
+def _safe_write_json(path: str, obj: dict) -> None:
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+
+
+def _with_file_lock(lock_path: str, fn):
+    import fcntl
+    with open(lock_path, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            return fn()
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def load_checked_meta(name: str) -> dict[str, dict]:
+    rp = _review_path(name)
+    if not os.path.isfile(rp):
+        return {}
+    try:
+        with open(rp, encoding="utf-8") as f:
+            d = json.load(f)
+        m = d.get("meta")
+        return dict(m) if isinstance(m, dict) else {}
+    except Exception:
+        return {}
+
+
+def update_global_checked(
+    source_name: str,
+    keys: list[str],
+    checked: bool,
+    item_ids: list[int] | None = None,
+    user_id: int | None = None,
+    user_name: str | None = None,
+) -> None:
+    gp = _global_review_path()
+    def _do():
+        data = load_global_checked()
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+        rec = {"source": source_name, "at": now_str}
+        if user_name:
+            rec["by"] = user_name
+        if user_id is not None:
+            rec["by_id"] = int(user_id)
+        if checked:
+            for k in keys:
+                data["keys"][k] = dict(rec)
+            for iid in (item_ids or []):
+                data["item_ids"][str(int(iid))] = dict(rec)
+        else:
+            for k in keys:
+                data["keys"].pop(k, None)
+            for iid in (item_ids or []):
+                data["item_ids"].pop(str(int(iid)), None)
+        _safe_write_json(gp, data)
+    _with_file_lock(gp + ".lock", _do)
+
+
+def set_checked_keys(
+    name: str,
+    keys: list[str],
+    checked: bool,
+    item_ids: list[int] | None = None,
+    user_id: int | None = None,
+    user_name: str | None = None,
+) -> int:
+    rp = _review_path(name)
+    if not os.path.isdir(os.path.dirname(rp)):
+        raise TrainingExportError("数据集不存在")
+    def _do():
+        cur = load_checked_keys(name)
+        meta = load_checked_meta(name)
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+        rec = {"at": now_str}
+        if user_name:
+            rec["by"] = user_name
+        if user_id is not None:
+            rec["by_id"] = int(user_id)
+        if checked:
+            cur.update(keys)
+            for k in keys:
+                meta[k] = dict(rec)
+        else:
+            cur.difference_update(keys)
+            for k in keys:
+                meta.pop(k, None)
+        _safe_write_json(rp, {"checked": sorted(cur), "meta": meta})
+        return len(cur)
+    n = _with_file_lock(rp + ".lock", _do)
+    try:
+        update_global_checked(name, keys, checked, item_ids=item_ids, user_id=user_id, user_name=user_name)
+    except Exception:
+        pass
+    return n
+
+
+def remove_segments_from_dataset(name: str, keys: list[str]) -> dict:
+    """直接从已导出的 merged_tmp.json 里拿掉指定片段，并实时重算 meta.json。"""
+    if not _NAME_RE.match(name):
+        raise TrainingExportError("数据集名不合法")
+    if not keys:
+        raise TrainingExportError("未指定要拿掉的片段")
+    base = os.path.join(settings.nas_root, TRAIN_DIR, name)
+    jp = os.path.join(base, "merged_tmp.json")
+    mp = os.path.join(base, "meta.json")
+    if not os.path.isfile(jp) or not os.path.isfile(mp):
+        raise TrainingExportError("这个数据集没有导出文件或 meta.json")
+
+    key_set = set(keys)
+    with open(jp, encoding="utf-8") as f:
+        tasks = json.load(f)
+    with open(mp, encoding="utf-8") as f:
+        meta = json.load(f)
+
+    removed = 0
+    new_tasks = []
+    labels: dict[str, int] = {}
+    label_sec: dict[str, float] = {}
+    tree_map: dict[str, dict] = {}
+    total_sec = 0.0
+    n_segments = 0
+
+    for t in tasks:
+        tid = t.get("id")
+        task_has_seg = False
+        new_anns = []
+        for ann in t.get("annotations") or []:
+            new_res = []
+            for seg in ann.get("result") or []:
+                v = seg.get("value") or {}
+                chain = v.get("timeserieslabels") or []
+                start, end = v.get("start") or "", v.get("end") or ""
+                leaf = chain[-1] if chain else ""
+                k = f"{tid}|{start}|{end}|{leaf}"
+                if k in key_set:
+                    removed += 1
+                    continue
+                new_res.append(seg)
+                task_has_seg = True
+                n_segments += 1
+                sec = 0.0
+                if v.get("start_ms") is not None and v.get("end_ms") is not None:
+                    sec = max(0.0, (float(v["end_ms"]) - float(v["start_ms"])) / 1000.0)
+                else:
+                    try:
+                        a_ = datetime.strptime(start, "%Y-%m-%d %H:%M:%S.%f")
+                        b_ = datetime.strptime(end, "%Y-%m-%d %H:%M:%S.%f")
+                        sec = max(0.0, (b_ - a_).total_seconds())
+                    except ValueError:
+                        sec = 0.0
+                total_sec += sec
+                if leaf:
+                    labels[leaf] = labels.get(leaf, 0) + 1
+                    label_sec[leaf] = label_sec.get(leaf, 0.0) + sec
+                    root = chain[0]
+                    rn = tree_map.setdefault(root, {"n": 0, "sec": 0.0, "children": {}})
+                    rn["n"] += 1
+                    rn["sec"] += sec
+                    if len(chain) > 1:
+                        cn = rn["children"].setdefault(leaf, {"n": 0, "sec": 0.0})
+                        cn["n"] += 1
+                        cn["sec"] += sec
+            if new_res:
+                new_anns.append({**ann, "result": new_res})
+        if task_has_seg:
+            new_tasks.append({**t, "annotations": new_anns})
+
+    if removed == 0:
+        return {
+            "removed": 0,
+            "n_tasks": meta.get("n_tasks", len(new_tasks)),
+            "n_segments": meta.get("n_segments", n_segments),
+            "total_hours": meta.get("total_hours", round(total_sec / 3600.0, 2)),
+        }
+
+    labels = dict(sorted(labels.items(), key=lambda x: -x[1]))
+    label_sec_r = {k: round(label_sec[k], 1) for k in labels}
+    label_tree = []
+    for root, info in sorted(tree_map.items(), key=lambda x: -x[1]["n"]):
+        node: dict = {"label": root, "n": info["n"], "sec": round(info["sec"], 1), "depth": 1}
+        if info["children"]:
+            node["children"] = [
+                {"label": ck, "n": cv["n"], "sec": round(cv["sec"], 1), "depth": 2}
+                for ck, cv in sorted(info["children"].items(), key=lambda x: -x[1]["n"])
+            ]
+        label_tree.append(node)
+
+    meta["n_tasks"] = len(new_tasks)
+    meta["n_segments"] = n_segments
+    meta["total_hours"] = round(total_sec / 3600.0, 2)
+    meta["labels"] = labels
+    meta["label_seconds"] = label_sec_r
+    meta["label_tree"] = label_tree
+
+    tmp_j = jp + ".tmp"
+    with open(tmp_j, "w", encoding="utf-8") as f:
+        json.dump(new_tasks, f, ensure_ascii=False)
+    os.replace(tmp_j, jp)
+
+    tmp_m = mp + ".tmp"
+    with open(tmp_m, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_m, mp)
+
+    # 同步清理 review.json 里被拿掉的 key
+    set_checked_keys(name, list(key_set), False)
+
+    return {
+        "removed": removed,
+        "n_tasks": meta["n_tasks"],
+        "n_segments": meta["n_segments"],
+        "total_hours": meta["total_hours"],
+    }

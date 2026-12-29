@@ -1,3 +1,4 @@
+import { useSearchParams } from "react-router-dom";
 import { useEffect, useMemo, useState } from "react";
 import {
   Alert,
@@ -245,7 +246,12 @@ function getMonthHeaders(startStr: string, endStr: string): Array<{ label: strin
 }
 
 export default function OnesProject() {
-  const [activeTab, setActiveTab] = useState<string>("roadmap");
+  const [onesParams, setOnesParams] = useSearchParams();
+  const [activeTab, setActiveTabState] = useState<string>(() => onesParams.get("tab") || "roadmap");
+  const setActiveTab = (k: string) => {
+    setActiveTabState(k);
+    setOnesParams(k && k !== "roadmap" ? { tab: k } : {}, { replace: true });
+  };
   const [data, setData] = useState<OnesOverview | null>(null);
   const [plan, setPlan] = useState<ProjectPlan | null>(null);
   const [loading, setLoading] = useState(false);

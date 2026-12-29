@@ -5,8 +5,16 @@ export const PREVIEW_MASK_KEY = "privacy-preview-mask";
 const wantMask = () => {
   try { return localStorage.getItem(PREVIEW_MASK_KEY) === "1"; } catch { return false; }
 };
-export const getMediaToken = (fileId: number) =>
-  request.post<never, { token: string }>(`/media/${fileId}/token`, undefined, wantMask() ? { params: { view: "mask" } } : undefined);
+export const getMediaToken = (fileId: number, ttlHours?: number) => {
+  const params: Record<string, string | number> = {};
+  if (wantMask()) params.view = "mask";
+  if (ttlHours != null) params.ttl_hours = ttlHours;
+  return request.post<never, { token: string }>(
+    `/media/${fileId}/token`,
+    undefined,
+    Object.keys(params).length ? { params } : undefined
+  );
+};
 
 export const mediaStreamUrl = (fileId: number, token: string) =>
   `${mediaOrigin()}/api/v1/media/${fileId}/stream?token=${token}`;

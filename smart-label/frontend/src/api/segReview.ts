@@ -226,3 +226,17 @@ export const segSplit = (id: number, atMs: number) =>
 /** 退回给我、还没改好的片段条数（总数 + 按项目）。标注员的红色数字用 */
 export const segReturnedSummary = () =>
   request.get<never, { total: number; by_project: Record<number, number> }>("/segments/returned-summary");
+
+/** 用 AI 专模自动把超长脏片段细分成抓挠 + 活动子段 */
+export const segAiSplit = (itemId: number, mode: "auto" | "bark" = "auto") =>
+  request.post<
+    never,
+    { n_scratch: number; n_shake?: number; n_bark?: number; n_still?: number; n_activity: number; model_label?: string; model?: string; created_ids?: number[] }
+  >(`/segments/${itemId}/ai-split`, undefined, mode === "bark" ? { params: { mode: "bark" } } : undefined);
+
+/** 把 AI细分 目录下的多条子段合回原来的 1 条片段 */
+export const segAiSplitRevert = (itemIds: number[]) =>
+  request.post<never, { id: number; start_time_ms: number; end_time_ms: number; label_id: number }>(
+    "/segments/ai-split-revert",
+    { item_ids: itemIds },
+  );

@@ -136,6 +136,8 @@ export const bulkCreateTasks = (body: {
   assigned_to?: number;
   // 可以是 stable/viterbi/raw，也可以是端侧模型 edge:<标签>
   infer_mode?: string | null;
+  // 辅补漏模型：主模型跑完按顺序再跑，只补漏检的前景行为
+  aux_infer_modes?: string[];
 }) =>
   request.post<never, { created: number; skipped: number; skipped_sample_ids: number[] }>(
     "/tasks/bulk",

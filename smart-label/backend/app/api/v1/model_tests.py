@@ -1172,3 +1172,189 @@ async def put_eval_cache(set_id: int, body: EvalCachePutIn, db: AsyncSession = D
 
     await asyncio.to_thread(_write)
     return ok({"saved": True})
+
+
+@router.get("/sets/{set_id}/health")
+async def get_set_health(set_id: int, db: AsyncSession = Depends(get_db)):
+    """测试集质量体检：采样率、类别段数与时长、类别冲突（同轨不同类重叠）、同类别重叠、空窗统计。"""
+    from app.models.label import LabelDefinition
+    from app.models.sample import Sample
+    from app.services import data_pool
+
+    await _set_or_404(db, set_id)
+    items = (await db.execute(
+        select(ModelTestItem).where(ModelTestItem.set_id == set_id).order_by(ModelTestItem.id)
+    )).scalars().all()
+    if not items:
+        return ok({
+            "n_items": 0, "n_samples": 0, "total_window_sec": 0.0, "total_labeled_sec": 0.0,
+            "sample_rate_hz": {}, "n_sample_rate_unknown": 0,
+            "labels": {}, "label_seconds": {},
+            "n_empty_windows": 0, "n_short_windows": 0,
+            "n_conflicts": 0, "conflict_sec": 0.0, "conflicts": [],
+            "n_same_overlaps": 0, "same_overlaps": [],
+        })
+
+    sample_ids = list({i.sample_id for i in items})
+    samples = {
+        s.id: s for s in (await db.execute(select(Sample).where(Sample.id.in_(sample_ids)))).scalars().all()
+    }
+    resolve_dog, _ = await data_pool.load_dog_resolver(db)
+
+    # 每个样本最新一个任务（或 item 绑定的 task_id）
+    task_ids = list({i.task_id for i in items if i.task_id is not None})
+    if not task_ids:
+        t_rows = (await db.execute(select(Task).where(Task.sample_id.in_(sample_ids)))).scalars().all()
+        task_by_sample: dict[int, Task] = {}
+        for t in t_rows:
+            cur_t = task_by_sample.get(t.sample_id)
+            if cur_t is None or t.id > cur_t.id:
+                task_by_sample[t.sample_id] = t
+        task_ids = [t.id for t in task_by_sample.values()]
+    else:
+        t_rows = (await db.execute(select(Task).where(Task.id.in_(task_ids)))).scalars().all()
+        task_by_sample = {t.sample_id: t for t in t_rows}
+
+    # 拉这些任务最新一轮的全部标注片段及标签定义
+    ann_by_task: dict[int, list[tuple[AnnotationLabelItem, LabelDefinition]]] = {}
+    all_defs: dict[int, LabelDefinition] = {}
+    if task_ids:
+        rows = (await db.execute(
+            select(AnnotationLabelItem, AnnotationRecord.task_id, LabelDefinition)
+            .join(AnnotationRecord, AnnotationRecord.id == AnnotationLabelItem.annotation_record_id)
+            .join(Task, (Task.id == AnnotationRecord.task_id) & (Task.round_no == AnnotationRecord.round_no))
+            .join(LabelDefinition, LabelDefinition.id == AnnotationLabelItem.label_id)
+            .where(AnnotationRecord.task_id.in_(task_ids))
+        )).all()
+        for it, tid, ld in rows:
+            ann_by_task.setdefault(int(tid), []).append((it, ld))
+            all_defs[ld.id] = ld
+
+    def _is_ancestor(a_id: int, b_id: int) -> bool:
+        cur = all_defs.get(b_id)
+        seen = set()
+        while cur is not None and cur.parent_id is not None and cur.parent_id not in seen:
+            if cur.parent_id == a_id:
+                return True
+            seen.add(cur.parent_id)
+            cur = all_defs.get(cur.parent_id)
+        return False
+
+    sr_counts: dict[str, int] = {}
+    sr_unknown = 0
+    labels: dict[str, int] = {}
+    label_sec: dict[str, float] = {}
+    total_win_sec = 0.0
+    total_lab_sec = 0.0
+    n_empty = 0
+    n_short = 0
+    conflicts: list[dict] = []
+    same_overlaps: list[dict] = []
+
+    for it in items:
+        smp = samples.get(it.sample_id)
+        if smp is not None and smp.imu_sample_rate_hz:
+            k = str(int(smp.imu_sample_rate_hz))
+            sr_counts[k] = sr_counts.get(k, 0) + 1
+        else:
+            sr_unknown += 1
+
+        tid = it.task_id or (task_by_sample.get(it.sample_id).id if task_by_sample.get(it.sample_id) else None)
+        w_a = it.start_ms if it.start_ms is not None else 0
+        w_b = it.end_ms if it.end_ms is not None else 10**12
+        if it.start_ms is not None and it.end_ms is not None:
+            w_dur = max(0.0, (it.end_ms - it.start_ms) / 1000.0)
+            total_win_sec += w_dur
+            if w_dur < 5.0:
+                n_short += 1
+
+        raw_segs = ann_by_task.get(int(tid), []) if tid is not None else []
+        in_win: list[tuple[int, int, LabelDefinition]] = []
+        for seg, ld in raw_segs:
+            if getattr(seg, "uncertain", False):
+                continue
+            a = max(w_a, int(seg.start_time_ms))
+            b = min(w_b, int(seg.end_time_ms))
+            if b <= a:
+                continue
+            in_win.append((a, b, ld))
+            sec = (b - a) / 1000.0
+            total_lab_sec += sec
+            nm = ld.display_name
+            labels[nm] = labels.get(nm, 0) + 1
+            label_sec[nm] = label_sec.get(nm, 0.0) + sec
+
+        if not in_win:
+            n_empty += 1
+            continue
+
+        _, dog = resolve_dog(smp) if smp is not None else (None, None)
+        dog_name = dog.name if dog else None
+        scode = smp.sample_code if smp else ""
+
+        in_win.sort(key=lambda x: x[0])
+        for idx_a in range(len(in_win)):
+            a1, b1, ld1 = in_win[idx_a]
+            for idx_b in range(idx_a + 1, len(in_win)):
+                a2, b2, ld2 = in_win[idx_b]
+                if a2 >= b1:
+                    break
+                ov_ms = min(b1, b2) - max(a1, a2)
+                if ov_ms < 200:
+                    continue
+                if ld1.id == ld2.id:
+                    same_overlaps.append({
+                        "item_id": it.id,
+                        "task_id": tid,
+                        "sample_code": scode,
+                        "dog_name": dog_name,
+                        "label": ld1.display_name,
+                        "start_ms": max(a1, a2),
+                        "end_ms": min(b1, b2),
+                        "seconds": round(ov_ms / 1000.0, 2),
+                        "win_start_ms": it.start_ms,
+                        "win_end_ms": it.end_ms,
+                    })
+                else:
+                    # 忽略父子级嵌套（如 抓挠 + 抓挠-躯干）及不同互斥轨（如 姿态 + 行为）
+                    t1 = getattr(ld1, "track", None)
+                    t2 = getattr(ld2, "track", None)
+                    if t1 and t2 and t1 != t2:
+                        continue
+                    if _is_ancestor(ld1.id, ld2.id) or _is_ancestor(ld2.id, ld1.id):
+                        continue
+                    conflicts.append({
+                        "item_id": it.id,
+                        "task_id": tid,
+                        "sample_code": scode,
+                        "dog_name": dog_name,
+                        "label_a": ld1.display_name,
+                        "label_b": ld2.display_name,
+                        "start_ms": max(a1, a2),
+                        "end_ms": min(b1, b2),
+                        "seconds": round(ov_ms / 1000.0, 2),
+                        "win_start_ms": it.start_ms,
+                        "win_end_ms": it.end_ms,
+                    })
+
+    labels = dict(sorted(labels.items(), key=lambda x: -x[1]))
+    label_sec = {k: round(label_sec[k], 1) for k in labels}
+    conflict_sec = round(sum(c["seconds"] for c in conflicts), 2)
+
+    return ok({
+        "n_items": len(items),
+        "n_samples": len(sample_ids),
+        "total_window_sec": round(total_win_sec, 1),
+        "total_labeled_sec": round(total_lab_sec, 1),
+        "sample_rate_hz": sr_counts,
+        "n_sample_rate_unknown": sr_unknown,
+        "labels": labels,
+        "label_seconds": label_sec,
+        "n_empty_windows": n_empty,
+        "n_short_windows": n_short,
+        "n_conflicts": len(conflicts),
+        "conflict_sec": conflict_sec,
+        "conflicts": conflicts[:200],
+        "n_same_overlaps": len(same_overlaps),
+        "same_overlaps": same_overlaps[:200],
+    })

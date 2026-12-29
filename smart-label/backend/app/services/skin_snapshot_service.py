@@ -231,7 +231,39 @@ def _parse_ts(ts: Any) -> datetime | None:
 
 
 
-_ACTIVE_SEG_KEYS = ("行走", "奔跑", "跑跳", "甩头", "摇摆", "进食", "饮水", "舔舐", "吠叫")
+_ACTIVE_SEG_KEYS = (
+    "活动", "行走", "奔跑", "跑跳", "玩耍",
+    "甩头", "甩头/抖身", "摇摆",
+    "进食", "饮水", "舔", "舔舐", "啃", "啃咬物体",
+    "吠叫", "人狗互动", "蹭", "嗅闻",
+)
+
+
+def _extract_active_points(segs_map: dict) -> list[datetime]:
+    """收集所有非静息活动时间点（含长活动段的起点/每5分钟插值点/终点），防止在长「活动」段中间抓挠被误算成打断睡眠。"""
+    pts: list[datetime] = []
+    for k, segs in (segs_map or {}).items():
+        if not segs:
+            continue
+        if not (k in _ACTIVE_SEG_KEYS or any(k.startswith(p + "-") for p in _ACTIVE_SEG_KEYS)):
+            continue
+        min_dur = 30.0 if (k == "活动" or k.startswith("活动-")) else 10.0
+        for seg in segs:
+            a_act = _parse_ts(seg.get("start_ts"))
+            b_act = _parse_ts(seg.get("end_ts"))
+            if a_act and b_act and (b_act - a_act).total_seconds() < min_dur:
+                # 忽略睡醒抓挠前短暂的 1~10s 翻身/起身微动，只把持续活动算作非睡眠
+                continue
+            if b_act:
+                pts.append(b_act)
+            if a_act:
+                pts.append(a_act)
+                if b_act and (b_act - a_act).total_seconds() > 300.0:
+                    cur = a_act + timedelta(seconds=300)
+                    while cur < b_act:
+                        pts.append(cur)
+                        cur += timedelta(seconds=300)
+    return pts
 
 
 def _count_rest_interrupted(evs: list[tuple], active_ends: list) -> int:
@@ -319,12 +351,7 @@ def _extract_sample_events(res: dict) -> dict:
         a, b = _parse_ts(seg.get("start_ts")), _parse_ts(seg.get("end_ts"))
         if a and b and b > a:
             evs_out.append([a.isoformat(), b.isoformat(), round((b - a).total_seconds(), 2)])
-    act_out = []
-    for ak in _ACTIVE_SEG_KEYS:
-        for seg in segs_map.get(ak) or []:
-            b_act = _parse_ts(seg.get("end_ts"))
-            if b_act:
-                act_out.append(b_act.isoformat())
+    act_out = [dt.isoformat() for dt in _extract_active_points(segs_map)]
     return {"wear_sec": round(wear_sec, 1), "events": evs_out, "active_ends": act_out}
 
 
@@ -398,6 +425,25 @@ async def _infer_samples_cached(
     return results
 
 
+_SAMPLE_TIME_RE = re.compile(r"(\d{8})[_-](\d{2})(\d{2})(\d{2})")
+
+
+def _logical_date_str(sample_code: str, session_date: date, day_start_hour: int = 0) -> str:
+    """方案 A 睡眠完整日切日：day_start_hour=6 时，00:00~05:59 归入前一天，
+    使日期 D 覆盖 [D 06:00, D+1 06:00) 完整白天 + 完整一整夜。"""
+    if day_start_hour <= 0:
+        return str(session_date)
+    m = _SAMPLE_TIME_RE.search(str(sample_code or ""))
+    if m:
+        try:
+            hh = int(m.group(2))
+            if hh < day_start_hour:
+                return str(session_date - timedelta(days=1))
+        except Exception:
+            pass
+    return str(session_date)
+
+
 def _update_snap(snap_id: str, patch: dict) -> None:
     snaps = _read_snaps()
     for s in snaps:
@@ -407,7 +453,7 @@ def _update_snap(snap_id: str, patch: dict) -> None:
             return
 
 
-async def _run_snapshot_job(snap_id: str, behavior_spec: str, date_from: str, date_to: str) -> None:
+async def _run_snapshot_job(snap_id: str, behavior_spec: str, date_from: str, date_to: str, day_start_hour: int = 6) -> None:
     from app.services import edge_client
     from app.services.dog_name_service import imu_dog_map
     from app.services.skin_link_service import imu_of
@@ -418,18 +464,26 @@ async def _run_snapshot_job(snap_id: str, behavior_spec: str, date_from: str, da
         d_hi = date.fromisoformat(date_to)
         dog_map = await imu_dog_map()
 
+        q_hi = d_hi + timedelta(days=1) if day_start_hour > 0 else d_hi
         async with SessionLocal() as db:
-            samples = (
+            raw_samples = (
                 await db.execute(
                     select(Sample)
                     .where(
                         Sample.session_date >= d_lo,
-                        Sample.session_date <= d_hi,
+                        Sample.session_date <= q_hi,
                         Sample.imu_csv_path.isnot(None),
                     )
                     .order_by(Sample.session_date, Sample.id)
                 )
             ).scalars().all()
+        if day_start_hour > 0:
+            samples = [
+                s for s in raw_samples
+                if date_from <= _logical_date_str(s.sample_code, s.session_date, day_start_hour) <= date_to
+            ]
+        else:
+            samples = raw_samples
 
         total = len(samples)
         _update_snap(snap_id, {"total_samples": total, "done_samples": 0, "status": "running"})
@@ -458,7 +512,7 @@ async def _run_snapshot_job(snap_id: str, behavior_spec: str, date_from: str, da
                 continue
             imu = imu_of(s.sample_code) or "UNKNOWN"
             dname = canonical_dog_name(imu, dog_map)
-            dstr = str(s.session_date)
+            dstr = _logical_date_str(s.sample_code, s.session_date, day_start_hour)
             bucket = agg[(dname, dstr)]
             bucket["imus"].add(imu)
             bucket["wear_sec"] += float(rec.get("wear_sec") or 0.0)
@@ -533,7 +587,7 @@ async def _run_snapshot_job(snap_id: str, behavior_spec: str, date_from: str, da
         _RUNNING_TASKS.pop(snap_id, None)
 
 
-def start_snapshot(name: str, behavior_spec: str, date_from: str, date_to: str) -> dict:
+def start_snapshot(name: str, behavior_spec: str, date_from: str, date_to: str, day_start_hour: int = 6) -> dict:
     snap_id = f"snap_{datetime.now(timezone.utc).strftime('%m%d_%H%M%S')}_{uuid.uuid4().hex[:4]}"
     meta = {
         "id": snap_id,
@@ -541,6 +595,7 @@ def start_snapshot(name: str, behavior_spec: str, date_from: str, date_to: str) 
         "behavior_spec": behavior_spec,
         "date_from": date_from,
         "date_to": date_to,
+        "day_start_hour": int(day_start_hour),
         "status": "running",
         "total_samples": 0,
         "done_samples": 0,
@@ -554,7 +609,7 @@ def start_snapshot(name: str, behavior_spec: str, date_from: str, date_to: str) 
     snaps = _read_snaps()
     snaps.insert(0, meta)
     _write_snaps(snaps)
-    task = asyncio.create_task(_run_snapshot_job(snap_id, behavior_spec, date_from, date_to))
+    task = asyncio.create_task(_run_snapshot_job(snap_id, behavior_spec, date_from, date_to, day_start_hour=int(day_start_hour)))
     _RUNNING_TASKS[snap_id] = task
     return meta
 
@@ -590,22 +645,32 @@ async def _run_extend_snapshot_job(
         })
 
     try:
-        d_lo = date.fromisoformat(ext_from)
+        day_start_hour = int(prev_meta.get("day_start_hour") or 0)
+        d_lo = date.fromisoformat(prev_date_to) if (day_start_hour > 0 and prev_date_to) else date.fromisoformat(ext_from)
         d_hi = date.fromisoformat(ext_to)
+        q_hi = d_hi + timedelta(days=1) if day_start_hour > 0 else d_hi
+        lo_str = str(d_lo)
         dog_map = await imu_dog_map()
 
         async with SessionLocal() as db:
-            samples = (
+            raw_samples = (
                 await db.execute(
                     select(Sample)
                     .where(
                         Sample.session_date >= d_lo,
-                        Sample.session_date <= d_hi,
+                        Sample.session_date <= q_hi,
                         Sample.imu_csv_path.isnot(None),
                     )
                     .order_by(Sample.session_date, Sample.id)
                 )
             ).scalars().all()
+        if day_start_hour > 0:
+            samples = [
+                s for s in raw_samples
+                if lo_str <= _logical_date_str(s.sample_code, s.session_date, day_start_hour) <= ext_to
+            ]
+        else:
+            samples = raw_samples
 
         total = len(samples)
         _update_snap(snap_id, {
@@ -653,7 +718,7 @@ async def _run_extend_snapshot_job(
                     continue
                 imu = imu_of(s.sample_code) or "UNKNOWN"
                 dname = canonical_dog_name(imu, dog_map)
-                dstr = str(s.session_date)
+                dstr = _logical_date_str(s.sample_code, s.session_date, day_start_hour)
                 bucket = agg[(dname, dstr)]
                 bucket["imus"].add(imu)
 
@@ -678,11 +743,7 @@ async def _run_extend_snapshot_job(
                     a, b = _parse_ts(seg.get("start_ts")), _parse_ts(seg.get("end_ts"))
                     if a and b and b > a:
                         bucket["events"].append((a, b, (b - a).total_seconds()))
-                for ak in _ACTIVE_SEG_KEYS:
-                    for seg in segs_map.get(ak) or []:
-                        b_act = _parse_ts(seg.get("end_ts"))
-                        if b_act:
-                            bucket["active_ends"].append(b_act)
+                bucket["active_ends"].extend(_extract_active_points(segs_map))
 
             _update_snap(snap_id, {"done_samples": done, "ok_samples": ok_cnt})
 

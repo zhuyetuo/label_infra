@@ -1,3 +1,4 @@
+import { useSearchParams } from "react-router-dom";
 import { useEffect, useMemo, useState } from "react";
 import {
   Button, DatePicker, Form, Input, Modal, Popconfirm, Select, Space, Table, Tabs, Tag, Tooltip,
@@ -168,7 +169,12 @@ export default function Dogs() {
   const { data: tasks } = useQuery({ queryKey: ["tasks"], queryFn: () => listTasks(), enabled: isAdmin, staleTime: 30_000 });
 
   // 当前看哪个场所（all / 公司影棚 / 佛山博朗旺狗场…）。记住选择：管狗场的人不该每次都先切一下
-  const [savedSiteTab, setSiteTab] = useState(() => getSavedText(SITE_TAB_KEY, "all"));
+  const [dogParams, setDogParams] = useSearchParams();
+  const [savedSiteTab, setSiteTabState] = useState(() => dogParams.get("site") || getSavedText(SITE_TAB_KEY, "all"));
+  const setSiteTab = (v: string) => {
+    setSiteTabState(v);
+    setDogParams(v && v !== "all" ? { site: v } : {}, { replace: true });
+  };
   const [open, setOpen] = useState(false);
   // 正在改的是哪一格。一次只有一格是输入框——整行一起变输入框的话，
   // 每一列的宽度都跟着变，一行的排版全乱

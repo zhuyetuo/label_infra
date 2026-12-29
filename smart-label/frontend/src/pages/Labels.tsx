@@ -1,3 +1,4 @@
+import { useSearchParams } from "react-router-dom";
 import { useState } from "react";
 import { Button, Form, Input, InputNumber, Modal, Popconfirm, Select, Space, Table, Tabs, Tag, Tooltip, Typography, message } from "antd";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -18,8 +19,12 @@ import { TRACKS, TRACK_NAME, byId, descendantIds, flatten, trackOf } from "@/uti
 // 标签模板本来是单独一个导航项，并进这里做成第二个 Tab——它跟"标签"本来就是
 // 同一件事（给标注用的标签），不用单独占一条侧边栏。
 export default function Labels() {
+  const [params, setParams] = useSearchParams();
+  const tab = params.get("tab") || "labels";
   return (
     <Tabs
+      activeKey={tab}
+      onChange={(k) => setParams({ tab: k }, { replace: true })}
       items={[
         { key: "labels", label: "标签", children: <LabelDefinitionsPanel /> },
         { key: "templates", label: "标签模板", children: <LabelTemplates /> },

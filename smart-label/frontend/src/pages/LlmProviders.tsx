@@ -1,3 +1,4 @@
+import { useSearchParams } from "react-router-dom";
 import { useState } from "react";
 import { Tabs } from "antd";
 import LocalModels from "@/components/LocalModels";
@@ -21,11 +22,12 @@ interface EditModel extends LlmModel {
 // 「模型服务」：算法机上的本地模型（加载 / 卸载 / 测试）、大模型 API（key / 模型 / 测试）、
 // 调用统计各一个标签页，别混在一起。
 export default function LlmProviders() {
-  const [tab, setTab] = useState("local");
+  const [params, setParams] = useSearchParams();
+  const tab = params.get("tab") || "local";
   return (
     <Tabs
       activeKey={tab}
-      onChange={setTab}
+      onChange={(k) => setParams({ tab: k }, { replace: true })}
       items={[
         { key: "local", label: "本地模型", children: <LocalModels /> },
         { key: "api", label: "大模型 API", children: <LlmApiPanel /> },

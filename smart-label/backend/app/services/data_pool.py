@@ -110,6 +110,8 @@ class PoolFilter:
     """池子的筛选条件（统计 / 列表 / 加入 / 移出共用）"""
     project_ids: list[int] | None = None
     dog_ids: list[int] | None = None
+    sites: list[str] | None = None
+    dog_sizes: list[str] | None = None
     date_from: date | None = None
     date_to: date | None = None
     task_ids: list[int] | None = None
@@ -125,7 +127,7 @@ class PoolFilter:
     reviewed_to: date | None = None
 
     def any(self) -> bool:
-        return bool(self.project_ids or self.dog_ids or self.task_ids or self.label_names or self.reviewer_ids
+        return bool(self.project_ids or self.dog_ids or self.sites or self.dog_sizes or self.task_ids or self.label_names or self.reviewer_ids
                     or self.date_from is not None or self.date_to is not None
                     or self.reviewed_from is not None or self.reviewed_to is not None)
 
@@ -149,6 +151,106 @@ def nominal_hz(hz: float) -> int:
 _HZ_NOMINAL = case((_HZ <= 0, 0), *[(_HZ < edge, v) for edge, v in _NOMINAL_EDGES], else_=50)
 
 
+
+import re as _re
+from app.services import site_layout as _site_layout
+
+_POOL_IMU_RE = _re.compile(r"imu(\d+)", _re.IGNORECASE)
+_SIZE_ORDER = {"大": 0, "中": 1, "小": 2}
+
+
+async def load_dog_resolver(db: AsyncSession):
+    """加载全量狗档案，返回 (resolve_fn, dogs_list)。
+    resolve_fn(smp) -> (site_key, Dog | None)：
+    优先用 sample.dog_id；未填时按 (场地, IMU, 采集日期) 自动匹配狗档案，
+    解决历史样本 dog_id 为空导致「未关联」无法按场地 / 狗 / 体型筛选的问题。
+    """
+    dogs = list((await db.execute(select(Dog))).scalars().all())
+    dog_by_id = {d.id: d for d in dogs}
+    by_site_imu: dict[tuple[str | None, str], list[Dog]] = {}
+    for d in dogs:
+        sk = _site_layout.site_key_of_name(d.site)
+        for m in _POOL_IMU_RE.findall(d.imu or ""):
+            by_site_imu.setdefault((sk, f"IMU{int(m)}"), []).append(d)
+
+    def resolve(smp) -> tuple[str | None, Dog | None]:
+        if getattr(smp, "dog_id", None) and smp.dog_id in dog_by_id:
+            d = dog_by_id[smp.dog_id]
+            return _site_layout.site_key_of_name(d.site), d
+        sc = getattr(smp, "sample_code", None)
+        v1 = getattr(smp, "video_cam1_path", None)
+        ic = getattr(smp, "imu_csv_path", None)
+        sd = getattr(smp, "session_date", None)
+        sk = _site_layout.site_of(sc, v1, ic)
+        m = _POOL_IMU_RE.search(sc or "") or _POOL_IMU_RE.search(ic or "")
+        imu = f"IMU{int(m.group(1))}" if m else None
+        if not sk and imu:
+            num = int(imu[3:])
+            if 1 <= num <= 8:
+                sk = "yingpeng"
+            elif 9 <= num <= 20:
+                ds = sd.isoformat() if sd else None
+                sk = "gouchang" if (ds and ds < "2026-10-25") else "bolangwang"
+        d = None
+        if sk and imu:
+            cands = by_site_imu.get((sk, imu), [])
+            if len(cands) == 1:
+                d = cands[0]
+            elif len(cands) > 1:
+                ds = sd.isoformat() if sd else None
+                for c in cands:
+                    s0 = c.imu_start_date.isoformat() if c.imu_start_date else None
+                    s1 = c.imu_end_date.isoformat() if c.imu_end_date else None
+                    if ds and (not s0 or ds >= s0) and (not s1 or ds <= s1):
+                        d = c
+                        break
+                if d is None:
+                    d = cands[-1]
+        return sk, d
+
+    return resolve, dogs
+
+
+def _norm_sites(sites: list[str] | None) -> set[str]:
+    out: set[str] = set()
+    for s in (sites or []):
+        s = (s or "").strip()
+        if not s:
+            continue
+        k = _site_layout.site_key_of_name(s) or s
+        out.add(k)
+    return out
+
+
+async def matching_sample_ids(
+    db: AsyncSession,
+    sites: list[str] | None = None,
+    dog_ids: list[int] | None = None,
+    dog_sizes: list[str] | None = None,
+) -> list[int]:
+    """返回满足 (场地 / 狗 / 体型) 条件的 Sample.id 列表（兼容 sample.dog_id 为空的历史样本）。"""
+    want_sites = _norm_sites(sites)
+    want_dogs = set(dog_ids or [])
+    want_sizes = {s.strip() for s in (dog_sizes or []) if s and s.strip()}
+    resolve, _ = await load_dog_resolver(db)
+    # 只扫描出现在 Task 里的样本，比扫全表更快
+    q = (select(Sample.id, Sample.dog_id, Sample.sample_code, Sample.video_cam1_path,
+                Sample.imu_csv_path, Sample.session_date)
+         .where(Sample.id.in_(select(Task.sample_id).distinct())))
+    rows = (await db.execute(q)).all()
+    matched: list[int] = []
+    for r in rows:
+        sk, d = resolve(r)
+        if want_sites and (sk or "unknown") not in want_sites:
+            continue
+        if want_dogs and (d is None or d.id not in want_dogs):
+            continue
+        if want_sizes and (d is None or (d.size or "未知") not in want_sizes):
+            continue
+        matched.append(r.id)
+    return matched
+
+
 async def _query(db: AsyncSession, f: PoolFilter):
     """当前这一轮的片段 + 任务 + 样本。不选项目也不选任务时只看启用的项目（拆分后的原项目停用了，不重复算）"""
     it = AnnotationLabelItem
@@ -166,8 +268,9 @@ async def _query(db: AsyncSession, f: PoolFilter):
         q = q.where(Task.project_id.in_(f.project_ids))
     elif not f.task_ids:
         q = q.where(Task.project_id.in_(select(Project.id).where(Project.is_active.is_(True))))
-    if f.dog_ids:
-        q = q.where(Sample.dog_id.in_(f.dog_ids))
+    if f.sites or f.dog_ids or f.dog_sizes:
+        sids = await matching_sample_ids(db, sites=f.sites, dog_ids=f.dog_ids, dog_sizes=f.dog_sizes)
+        q = q.where(Sample.id.in_(sids or [-1]))
     if f.date_from is not None:
         q = q.where(Sample.session_date >= f.date_from)
     if f.date_to is not None:
@@ -201,7 +304,7 @@ async def summary(db: AsyncSession, f: PoolFilter) -> dict:
     rows = (await db.execute((await _query(db, f)).where(in_pool_cond()))).all()
     labels = {l.id: l for l in (await db.execute(select(LabelDefinition))).scalars().all()}
     projects = {p.id: p.name for p in (await db.execute(select(Project))).scalars().all()}
-    dogs = {d.id: (d.name or d.dog_code) for d in (await db.execute(select(Dog))).scalars().all()}
+    resolve_dog, _all_dogs = await load_dog_resolver(db)
     users = await _user_names(db)
 
     def root_name(lid: int) -> str:
@@ -225,7 +328,7 @@ async def summary(db: AsyncSession, f: PoolFilter) -> dict:
     # 按名字合（各项目各一套标签、id 不同，名字相同就是一类）
     tree: dict[str, list] = {}   # 名字 → [段数, 秒, 上级名字]
     # 项目 / 狗按 (id, 名字) 记：筛选下拉要拿 id；日期按样本的采集日（筛选下拉只列池里有的）
-    by = {k: defaultdict(lambda: [0, 0.0]) for k in ("label", "root", "project", "dog", "hz", "date", "reviewer")}
+    by = {k: defaultdict(lambda: [0, 0.0]) for k in ("label", "root", "project", "dog", "site", "size", "hz", "date", "reviewer")}
     n = n_manual = 0
     sec_total = 0.0
     for it, task, smp in rows:
@@ -241,9 +344,15 @@ async def summary(db: AsyncSession, f: PoolFilter) -> dict:
             node[0] += 1
             node[1] += sec
             parent = nm
+        sk, rd = resolve_dog(smp)
+        site_label = _site_layout.SITES.get(sk or "", {}).get("name") or (sk if sk else "未知场地")
+        dog_key = (rd.id, rd.name or rd.dog_code) if rd else (None, "未关联")
+        size_label = (rd.size if rd and rd.size else "未知体型")
         for k, key in (("label", lab.display_name if lab else f"#{it.label_id}"), ("root", root_name(it.label_id)),
                        ("project", (task.project_id, projects.get(task.project_id, f"#{task.project_id}"))),
-                       ("dog", (smp.dog_id, dogs.get(smp.dog_id, "未关联")) if smp.dog_id else (None, "未关联")),
+                       ("dog", dog_key),
+                       ("site", (sk or "unknown", site_label)),
+                       ("size", size_label),
                        ("hz", f"{nominal_hz(hz)}Hz"),
                        ("date", smp.session_date.isoformat() if smp.session_date else "未知日期"),
                        # 谁审核通过的：手动加入池子的单独一档
@@ -391,10 +500,12 @@ async def list_items(db: AsyncSession, f: PoolFilter, sort: str = "long", page: 
             cur = lb.parent_id
         return None
     projects = {p.id: p.name for p in (await db.execute(select(Project))).scalars().all()}
-    dog_ids = {smp.dog_id for _, _, smp in rows if smp.dog_id}
-    dogs = ({d.id: (d.name or d.dog_code) for d in (await db.execute(select(Dog).where(Dog.id.in_(dog_ids)))).scalars()}
-            if dog_ids else {})
+    resolve_dog, _ = await load_dog_resolver(db)
     users = await _user_names(db)
+    def _row_meta(smp):
+        sk, rd = resolve_dog(smp)
+        sname = _site_layout.SITES.get(sk or "", {}).get("name") or sk
+        return sk, sname, (rd.name or rd.dog_code) if rd else None, (rd.size if rd else None)
     return {"total": int(total), "items": [{
         "id": x.id,
         "task_id": t.id,
@@ -402,7 +513,10 @@ async def list_items(db: AsyncSession, f: PoolFilter, sort: str = "long", page: 
         "project_name": projects.get(t.project_id, f"#{t.project_id}"),
         "sample_code": smp.sample_code,
         "session_date": smp.session_date.isoformat() if smp.session_date else None,
-        "dog_name": dogs.get(smp.dog_id) if smp.dog_id else None,
+        "site_key": _row_meta(smp)[0],
+        "site_name": _row_meta(smp)[1],
+        "dog_name": _row_meta(smp)[2],
+        "dog_size": _row_meta(smp)[3],
         "hz": _hz_of(smp),
         "label_id": x.label_id,
         "label_name": labels.get(x.label_id, f"#{x.label_id}"),

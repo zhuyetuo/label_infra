@@ -7,9 +7,14 @@ export interface TrainDataset {
   date_to: string;
   project_id: number | null;
   include_submitted: boolean;
+  public?: { source?: string; license?: string; cite?: string; n_dogs?: number; note?: string };
+  sample_rate_hz?: Record<string, number>;
+  wear_position?: string;
+  archived?: boolean;
+  note?: string;
   /** approved = 整份审完的任务；reviewed = 只取人确认过的片段
    *  （点过「通过」/ 改过 / 人自己画的。只是打开看过没点的不算） */
-  scope?: "approved" | "reviewed" | "seg_approved" | "pool";
+  scope?: "approved" | "reviewed" | "seg_approved" | "pool" | "public";
   /** reviewed 模式下跳过了多少条"没人看过的 AI 片段" */
   n_untouched_skipped?: number;
   /** 被判「待定」而挖掉的段数 */
@@ -20,6 +25,8 @@ export interface TrainDataset {
   n_merged_overlaps?: number;
   /** 不同类别压在一起的处数（矛盾标注，要回工作台改） */
   n_label_conflicts?: number;
+  n_dirty?: number;
+  n_dirty_severe?: number;
   /** 因为类别冲突挖掉了多少秒 */
   label_conflict_excluded_sec?: number;
   /** 类别冲突的明细：前端按它把工作台开到出问题的时刻 */
@@ -104,6 +111,8 @@ export const exportDataset = (body: {
   scope?: "approved" | "reviewed" | "seg_approved" | "pool";
   /** 从数据池挑（scope=pool）：只要这几只狗 / 这几种原始采样率 / 这几个类别（含细类） */
   dog_ids?: number[];
+  sites?: string[];
+  dog_sizes?: string[];
   sample_hz?: number[];
   label_names?: string[];
   /** 只导不短于这么多秒的片段（长片段往往更干净） */
@@ -144,6 +153,17 @@ export interface DatasetSegment {
   review_state?: "in" | "seen" | "bad" | "none" | null;
   seg_status?: string | null;
   pool_state?: string | null;
+  seg_key?: string;
+  dog_name?: string | null;
+  dog_size?: string | null;
+  site_name?: string | null;
+  checked?: boolean;
+  checked_scope?: "local" | "global" | null;
+  checked_source?: string | null;
+  checked_by_name?: string | null;
+  checked_at?: string | null;
+  dirty_reason?: string | null;
+  dirty_level?: "error" | "warning" | null;
 }
 
 /** 数据集里的一键去重结果（改的是源标注，要重新导出才生效） */
@@ -164,8 +184,30 @@ export const getDatasetSegments = (name: string) =>
     rows: DatasetSegment[];
     /** 按复审状态数的条数（没匹配上数据库的算 unmatched） */
     state_counts?: Record<"in" | "seen" | "bad" | "none" | "unmatched", number>;
+    n_checked?: number;
+    global_checked_item_ids?: number[];
   }>(
     `/model-versions/datasets/${encodeURIComponent(name)}/segments`
+  );
+
+export const globalCheckItems = (item_ids: number[], checked: boolean, source = "工作台抽检") =>
+  request.post<never, { count: number }>("/model-versions/global-check-items", { item_ids, checked, source });
+
+export const checkDatasetSegments = (name: string, keys: string[], checked: boolean, item_ids?: number[]) =>
+  request.post<never, { n_checked: number }>(
+    `/model-versions/datasets/${encodeURIComponent(name)}/check-segments`,
+    { keys, checked, item_ids: item_ids?.length ? item_ids : undefined }
+  );
+
+export const syncDatasetConflicts = (name: string) =>
+  request.post<never, { resolved: number; remaining: number }>(
+    `/model-versions/datasets/${encodeURIComponent(name)}/sync-conflicts`
+  );
+
+export const removeDatasetSegments = (name: string, keys: string[]) =>
+  request.post<never, { removed: number; n_tasks: number; n_segments: number; total_hours: number }>(
+    `/model-versions/datasets/${encodeURIComponent(name)}/remove-segments`,
+    { keys }
   );
 
 /** 数据集一键去重：对文件里的每个任务合并同类别重叠段 / 去掉被细类盖住的粗类段 */

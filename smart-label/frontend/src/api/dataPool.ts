@@ -3,7 +3,7 @@ import request from "@/utils/request";
 /** 数据池：人认可的高质量片段库。审核通过的自动在池里，另外能整批手动加入 / 移出 */
 export interface PoolBucket {
   /** 项目 / 狗的 id（筛选用；狗「未关联」是 null） */
-  id?: number | null;
+  id?: number | string | null;
   name: string;
   n: number;
   hours: number;
@@ -18,6 +18,8 @@ export interface PoolSummary {
   by_label: PoolBucket[];
   by_project: PoolBucket[];
   by_dog: PoolBucket[];
+  by_site?: PoolBucket[];
+  by_size?: PoolBucket[];
   by_hz: PoolBucket[];
   /** 按采集日（YYYY-MM-DD） */
   by_date?: PoolBucket[];
@@ -29,6 +31,8 @@ export interface PoolSummary {
 export interface PoolFilter {
   project_ids?: number[];
   dog_ids?: number[];
+  sites?: string[];
+  dog_sizes?: string[];
   task_ids?: number[];
   date_from?: string | null;
   date_to?: string | null;
@@ -47,6 +51,8 @@ export interface PoolFilter {
 const toParams = (f: PoolFilter) => ({
   project_ids: f.project_ids?.join(",") || undefined,
   dog_ids: f.dog_ids?.join(",") || undefined,
+  sites: f.sites?.join(",") || undefined,
+  dog_sizes: f.dog_sizes?.join(",") || undefined,
   task_ids: f.task_ids?.join(",") || undefined,
   date_from: f.date_from || undefined,
   date_to: f.date_to || undefined,
@@ -68,7 +74,10 @@ export interface PoolItem {
   project_name: string;
   sample_code: string;
   session_date: string | null;
+  site_key?: string | null;
+  site_name?: string | null;
   dog_name: string | null;
+  dog_size?: string | null;
   hz: number;
   label_id: number;
   label_name: string;

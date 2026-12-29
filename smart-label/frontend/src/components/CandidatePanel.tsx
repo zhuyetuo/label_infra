@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, useRef } from "react";
 import { createPortal } from "react-dom";
 import { Button, Dropdown, Empty, Input, Modal, Popconfirm, Radio, Select, Space, Table, Tag, Tooltip, message, type MenuProps } from "antd";
-import { DeleteOutlined, DownOutlined, PauseCircleOutlined, QuestionCircleOutlined, RetweetOutlined, SearchOutlined } from "@ant-design/icons";
+import { DeleteOutlined, DownOutlined, PauseCircleOutlined, PlayCircleOutlined, QuestionCircleOutlined, SearchOutlined } from "@ant-design/icons";
 import { clearSimilarCandidates, decideCandidate, splitCandidate, type AiCandidate } from "@/api/candidates";
 import { formatMs } from "@/components/SegmentPanel";
 import BoundaryEditsTag from "@/components/BoundaryEditsTag";
@@ -767,24 +767,32 @@ export default function CandidatePanel({
                 {onLoop &&
                   (isLooping(c) ? (
                     <>
+                      <Tooltip title="取消这一段的循环并停下">
+                        <Button
+                          size="small"
+                          type="primary"
+                          danger
+                          style={{ paddingInline: 8, height: 22, fontSize: 12 }}
+                          icon={<PauseCircleOutlined />}
+                          onClick={() => onLoop(null)}
+                        >
+                          停止
+                        </Button>
+                      </Tooltip>
                       {onTogglePlay && (
                         <Tooltip title="暂停 / 继续，循环还在这一段上（空格键也行）。想细看用哪一帧去检索：暂停后 ← → 逐帧">
-                          <Button size="small" type="link" icon={<PauseCircleOutlined />} onClick={onTogglePlay}>
+                          <Button size="small" type="link" style={{ paddingInline: 4 }} onClick={onTogglePlay}>
                             暂停/继续
                           </Button>
                         </Tooltip>
                       )}
-                      <Tooltip title="取消这一段的循环并停下">
-                        <Button size="small" type="link" danger icon={<RetweetOutlined />} onClick={() => onLoop(null)}>
-                          停止循环
-                        </Button>
-                      </Tooltip>
                     </>
                   ) : (
                     <Button
                       size="small"
-                      type="link"
-                      icon={<RetweetOutlined />}
+                      type="primary"
+                      style={{ paddingInline: 8, height: 22, fontSize: 12 }}
+                      icon={<PlayCircleOutlined />}
                       onClick={() => onLoop({ startMs: c.start_time_ms, endMs: c.end_time_ms })}
                     >
                       循环播放
@@ -847,31 +855,24 @@ export default function CandidatePanel({
                         </Button>
                       </Dropdown>
                     )}
-                    {/* 跟正式片段那边一样的两种待定：看了拿不准的，既不确认也不
-                        排除，那段时间从训练集里挖掉 */}
-                    <Dropdown
-                      menu={{
-                        items: UNCERTAIN_KINDS.map((k) => ({ key: k.value, label: k.label })),
-                        onClick: ({ key }) => decide(c, "uncertain", undefined, undefined, key),
-                      }}
-                    >
-                      <Button size="small" type="link" loading={busy === c.id}>
-                        待定 <DownOutlined style={{ fontSize: 10 }} />
+                    <Tooltip title="看清了画面，确定不是 AI 猜的这个动作（记为误报负样本，可随时撤回）">
+                      <Button size="small" type="link" danger loading={busy === c.id} onClick={() => decide(c, "rejected")}>
+                        不是
                       </Button>
-                    </Dropdown>
-                    <Popconfirm title="排除这一段？" onConfirm={() => decide(c, "rejected")}>
-                      <Button size="small" type="link" danger loading={busy === c.id}>
-                        排除
+                    </Tooltip>
+                    <Tooltip title="没拍到狗或看不准：跳过不进训练、不计分（可随时撤回）">
+                      <Button size="small" type="link" style={{ color: "#faad14" }} loading={busy === c.id} onClick={() => decide(c, "uncertain", undefined, undefined, "ambiguous")}>
+                        看不清
                       </Button>
-                    </Popconfirm>
+                    </Tooltip>
                   </>
                 )}
-                {/* 审核：这一条判断不对就标出来，退回时标注员只需要重判这几条 */}
+                {/* 审核：只在「已被判过」或已有问题备注的条目上显示，避免和待确认操作混淆 */}
                 {onReviewNote && (c.review_note ? (
                   <Button size="small" type="link" style={{ color: "#999" }} onClick={() => onReviewNote(c, null)}>
                     {reviewNoteClearOnly ? "已改好" : "清除问题"}
                   </Button>
-                ) : !reviewNoteClearOnly && (
+                ) : (!reviewNoteClearOnly && c.status !== "pending") && (
                   <Dropdown
                     menu={{
                       items: [...CAND_NOTE_PRESETS.map((t) => ({ key: t, label: t })), { key: "__other", label: "其他原因…" }],
@@ -882,7 +883,7 @@ export default function CandidatePanel({
                     }}
                   >
                     <Button size="small" type="link" danger>
-                      有问题 <DownOutlined style={{ fontSize: 10 }} />
+                      退回重判 <DownOutlined style={{ fontSize: 10 }} />
                     </Button>
                   </Dropdown>
                 ))}

@@ -55,6 +55,85 @@ function fmtDur(sec: number) {
   return m ? `${m} 分 ${s} 秒` : `${s} 秒`;
 }
 
+
+interface LiveEp {
+  ep: number;
+  total: number;
+  loss: number;
+  acc: number;
+  sec: number;
+}
+function parseLiveRuns(txt: string): LiveEp[][] {
+  const re = /\[ep\s+(\d+)\/(\d+)\]\s+loss=([\d.]+)\s+train_acc=([\d.]+)(?:\s+\(([\d.]+)s\))?/g;
+  const runs: LiveEp[][] = [];
+  let cur: LiveEp[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(txt)) !== null) {
+    const pt: LiveEp = {
+      ep: Number(m[1]),
+      total: Number(m[2]),
+      loss: Number(m[3]),
+      acc: Number(m[4]),
+      sec: m[5] ? Number(m[5]) : 0,
+    };
+    if (cur.length > 0 && pt.ep <= cur[cur.length - 1].ep) {
+      runs.push(cur);
+      cur = [pt];
+    } else {
+      cur.push(pt);
+    }
+  }
+  if (cur.length > 0) runs.push(cur);
+  return runs;
+}
+
+function LiveMiniSvg({
+  pts,
+  field,
+  color,
+  title,
+  fmt,
+}: {
+  pts: LiveEp[];
+  field: "loss" | "acc";
+  color: string;
+  title: string;
+  fmt: (v: number) => string;
+}) {
+  const W = 340;
+  const H = 92;
+  const padL = 38;
+  const padR = 10;
+  const padT = 10;
+  const padB = 18;
+  const vals = pts.map((p) => p[field]);
+  const vMin = field === "acc" ? Math.max(0, Math.min(...vals) - 0.05) : Math.max(0, Math.min(...vals) * 0.9);
+  const vMax = field === "acc" ? Math.min(1, Math.max(...vals) + 0.03) : Math.max(...vals) * 1.08 + 1e-4;
+  const maxEp = Math.max(pts[0]?.total || 1, pts[pts.length - 1]?.ep || 1);
+  const xOf = (ep: number) => padL + ((ep - 1) / Math.max(1, maxEp - 1)) * (W - padL - padR);
+  const yOf = (v: number) => padT + (1 - (v - vMin) / Math.max(1e-6, vMax - vMin)) * (H - padT - padB);
+  const d = pts.map((p, idx) => `${idx === 0 ? "M" : "L"}${xOf(p.ep).toFixed(1)},${yOf(p[field]).toFixed(1)}`).join(" ");
+  const last = pts[pts.length - 1];
+  return (
+    <div style={{ flex: 1, minWidth: 260, background: "#111622", border: "1px solid #242c3d", borderRadius: 6, padding: "6px 10px" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 2 }}>
+        <span style={{ color: "#9aa5ba" }}>{title}</span>
+        <b style={{ color }}>{fmt(last[field])}</b>
+      </div>
+      <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: 92, display: "block" }}>
+        <line x1={padL} y1={padT} x2={W - padR} y2={padT} stroke="#232a3a" strokeDasharray="3 3" />
+        <line x1={padL} y1={H - padB} x2={W - padR} y2={H - padB} stroke="#232a3a" />
+        <text x={padL - 4} y={padT + 8} textAnchor="end" fontSize="9" fill="#6c778e">{fmt(vMax)}</text>
+        <text x={padL - 4} y={H - padB} textAnchor="end" fontSize="9" fill="#6c778e">{fmt(vMin)}</text>
+        <text x={padL} y={H - 4} fontSize="9" fill="#6c778e">E1</text>
+        <text x={W - padR} y={H - 4} textAnchor="end" fontSize="9" fill="#6c778e">E{maxEp}</text>
+        {pts.length >= 2 && <path d={d} fill="none" stroke={color} strokeWidth="2" />}
+        <circle cx={xOf(last.ep)} cy={yOf(last[field])} r="3.2" fill={color} />
+      </svg>
+    </div>
+  );
+}
+
 export default function TrainLogModal({
   versionId, onClose, onFinished,
 }: {
@@ -157,6 +236,8 @@ export default function TrainLogModal({
   // text 存原样（下一段接着追加时，一行可能正好切在进度条中间，得等拼齐了再处理），
   // 显示的时候再按终端规矩折叠
   const shown = useMemo(() => renderTerminal(text), [text]);
+  const liveRuns = useMemo(() => parseLiveRuns(shown), [shown]);
+  const curRun = liveRuns.length > 0 ? liveRuns[liveRuns.length - 1] : null;
 
   const st = info ? STATUS[info.status] : null;
   const elapsed =
@@ -202,6 +283,29 @@ export default function TrainLogModal({
           日志太长，前面的已经截掉了，这里只留最近的一段。要看全量去算法机上看文件。
         </Typography.Text>
       )}
+      {curRun && curRun.length > 0 && (() => {
+        const last = curRun[curRun.length - 1];
+        const pct = Math.min(100, Math.round((last.ep / Math.max(1, last.total)) * 100));
+        const avgSec = curRun.reduce((a, b) => a + b.sec, 0) / curRun.length;
+        const etaSec = avgSec > 0 ? Math.round((last.total - last.ep) * avgSec) : 0;
+        const stageLbl = liveRuns.length <= 5 ? `第 ${liveRuns.length} 折` : "全量重训";
+        return (
+          <div style={{ marginBottom: 10, padding: "10px 12px", background: "#0f1420", border: "1px solid #242c3d", borderRadius: 8 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 8, fontSize: 12.5 }}>
+              <span>
+                <Tag color="cyan" style={{ marginRight: 6 }}>实时曲线 · {stageLbl}</Tag>
+                <b>Epoch {last.ep}/{last.total}</b>（{pct}%）
+                {avgSec > 0 && <span style={{ color: "#9aa5ba", marginLeft: 8 }}>单轮 {avgSec.toFixed(1)}s{etaSec > 0 ? ` · 本阶段预计剩余 ${fmtDur(etaSec)}` : ""}</span>}
+              </span>
+              <span style={{ color: "#9aa5ba" }}>共检测到 {liveRuns.length} 轮阶段</span>
+            </div>
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+              <LiveMiniSvg pts={curRun} field="loss" color="#fbbf24" title="实时 Loss（越低越好）" fmt={(v) => v.toFixed(3)} />
+              <LiveMiniSvg pts={curRun} field="acc" color="#34d399" title="实时训练准确率" fmt={(v) => `${(v * 100).toFixed(1)}%`} />
+            </div>
+          </div>
+        );
+      })()}
       <pre
         ref={preRef}
         onScroll={(e) => {

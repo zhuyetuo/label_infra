@@ -1,3 +1,4 @@
+import { useSearchParams } from "react-router-dom";
 import { useEffect, useMemo, useState } from "react";
 import { Alert, Card, DatePicker, Empty, Select, Space, Table, Tabs, Tag, Tooltip, Typography } from "antd";
 import { useQuery } from "@tanstack/react-query";
@@ -73,6 +74,8 @@ function loadFilters(): { range: [Dayjs, Dayjs]; version: string; imus: string[]
 }
 
 export default function DailyStats() {
+  const [dsParams, setDsParams] = useSearchParams();
+  const activeTab = dsParams.get("tab") || "table";
   const [initial] = useState(loadFilters);
   const [range, setRange] = useState<[Dayjs, Dayjs]>(initial.range);
   const [version, setVersion] = useState<string>(initial.version);
@@ -357,6 +360,8 @@ export default function DailyStats() {
         <Empty description="还没有任何推理结果。先在项目里跑一次 AI 预标注。" />
       ) : (
         <Tabs
+          activeKey={activeTab}
+          onChange={(k) => setDsParams({ tab: k }, { replace: true })}
           items={[
             {
               key: "table",

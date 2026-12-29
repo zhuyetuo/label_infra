@@ -118,15 +118,17 @@ function DateColumns({ rows, metric, onPick, height = 120 }: {
   );
 }
 
-export default function PoolCharts({ sum, onPickRoot, onPickLabel, onPickProject, onPickDog, onPickHz, onPickDate, picked }: {
+export default function PoolCharts({ sum, onPickRoot, onPickLabel, onPickProject, onPickDog, onPickSite, onPickSize, onPickHz, onPickDate, picked }: {
   sum: PoolSummary | undefined;
   onPickRoot: (name: string) => void;
   onPickLabel: (name: string) => void;
   onPickProject: (id: number) => void;
   onPickDog: (id: number) => void;
+  onPickSite?: (site: string) => void;
+  onPickSize?: (size: string) => void;
   onPickHz: (hz: number) => void;
   onPickDate: (date: string) => void;
-  picked: { labels: string[]; projects: number[]; dogs: number[]; hzs: number[] };
+  picked: { labels: string[]; projects: number[]; dogs: number[]; sites?: string[]; sizes?: string[]; hzs: number[] };
 }) {
   const [metric, setMetricState] = useState<Metric>(() => {
     try { return localStorage.getItem("smart-label:pool-metric") === "hours" ? "hours" : "n"; } catch { return "n"; }
@@ -161,11 +163,21 @@ export default function PoolCharts({ sum, onPickRoot, onPickLabel, onPickProject
         </Col>
         <Col xs={24} md={12} xl={6}>
           <BarList title="项目" rows={sum.by_project} metric={metric}
-            onPick={(b) => b.id != null && onPickProject(b.id)} active={(b) => b.id != null && picked.projects.includes(b.id)} />
+            onPick={(b) => typeof b.id === "number" && onPickProject(b.id)} active={(b) => typeof b.id === "number" && picked.projects.includes(b.id)} />
+        </Col>
+        <Col xs={24} md={12} xl={6}>
+          <BarList title="场地" rows={sum.by_site ?? []} metric={metric}
+            onPick={(b) => b.id != null && onPickSite?.(String(b.id))}
+            active={(b) => b.id != null && (picked.sites ?? []).includes(String(b.id))} />
         </Col>
         <Col xs={24} md={12} xl={6}>
           <BarList title="狗" rows={sum.by_dog} metric={metric}
-            onPick={(b) => b.id != null && onPickDog(b.id)} active={(b) => b.id != null && picked.dogs.includes(b.id)} />
+            onPick={(b) => typeof b.id === "number" && onPickDog(b.id)} active={(b) => typeof b.id === "number" && picked.dogs.includes(b.id)} />
+        </Col>
+        <Col xs={24} md={12} xl={6}>
+          <BarList title="狗体型" rows={sum.by_size ?? []} metric={metric}
+            onPick={(b) => onPickSize?.(b.name)}
+            active={(b) => (picked.sizes ?? []).includes(b.name)} />
         </Col>
         <Col xs={24} md={12} xl={6}>
           <BarList title="采样率" rows={sum.by_hz} metric={metric}

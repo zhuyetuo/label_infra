@@ -564,7 +564,10 @@ function DailyHeatmapCalendar({
                         {cell.ml_proba ? ` (S0:${Math.round(cell.ml_proba[0] * 100)}% S1:${Math.round(cell.ml_proba[1] * 100)}% S2:${Math.round(cell.ml_proba[2] * 100)}%)` : ""}
                         {cell.vet_grade ? ` ｜ 兽医：${cell.vet_grade}` : ""}
                       </div>
-                      <div>佩戴：{cell.wear_hours.toFixed(1)}h ｜ 抓挠：{cell.event_count}次 ({cell.scratch_per_h.toFixed(2)}/h)</div>
+                      <div>佩戴：{cell.wear_hours.toFixed(1)}h ｜ 抓挠：{cell.event_count}次 ({cell.scratch_per_h.toFixed(2)}/h){cell.rest_interrupted_count != null ? ` ｜ 打断睡眠：${cell.rest_interrupted_count}次` : ""}</div>
+                      {cell.m30_acc != null && cell.m30_acc > 0 && (
+                        <div style={{ color: "#95de64" }}>⚡ 活力 (MXACC)：爆发 {cell.m2_acc?.toFixed(2)}g · 运动 {cell.m30_acc.toFixed(2)}g · 精力 {cell.m60_acc?.toFixed(2)}g</div>
+                      )}
                       {reasonLines.length > 0 && (
                         <div style={{ marginTop: 5, borderTop: "1px solid var(--sl-subtle-border)", paddingTop: 4 }}>
                           <div style={{ fontWeight: 600, marginBottom: 2 }}>判档原因</div>
@@ -1712,7 +1715,6 @@ function pickDefaultSource(snaps: BehaviorSnapshot[]): string {
 /* ============================================================================
  * Tab 1: 模型训练（训练集数据池 + 发起训练 + 训练记录）
  * ============================================================================ */
-const SKIN_FOCUS_CAND_LABELS = ["抓挠"];
 
 export function SkinModelTrainTab({ onModelChanged }: { onModelChanged?: () => void }) {
   const [source, setSource] = useState<string>("ai");
@@ -2456,12 +2458,36 @@ export function SkinModelTestTab() {
   const [wsTask, setWsTask] = useState<Task | null>(null);
   const [wsLabels, setWsLabels] = useState<LabelDefinition[]>([]);
   const [featModalModel, setFeatModalModel] = useState<SkinSuiteModel | null>(null);
-  const [directVideo, setDirectVideo] = useState<{ title: string; url: string } | null>(null);
+  const [directVideo, setDirectVideo] = useState<{
+    title: string;
+    url: string;
+    segs: Array<{ start_sec: number; end_sec: number; duration_sec: number }>;
+    activeIdx: number | null;
+    loopSeg: boolean;
+    rate: number;
+  } | null>(null);
 
-  const openDirectVideo = async (fileId: number, title: string) => {
+  const openDirectVideo = async (
+    fileId: number,
+    title: string,
+    segs: Array<{ start_sec: number; end_sec: number; duration_sec: number }> = [],
+    focusSeg?: { start_sec: number; end_sec: number },
+  ) => {
     try {
       const resp = await skinSuiteMediaToken(fileId);
-      setDirectVideo({ title, url: `/api/v1/media/${fileId}/stream?token=${encodeURIComponent(resp.token)}` });
+      let activeIdx: number | null = segs.length > 0 ? 0 : null;
+      if (focusSeg && segs.length > 0) {
+        const idx = segs.findIndex((x) => Math.abs(x.start_sec - focusSeg.start_sec) < 0.2 && Math.abs(x.end_sec - focusSeg.end_sec) < 0.2);
+        if (idx >= 0) activeIdx = idx;
+      }
+      setDirectVideo({
+        title,
+        url: `/api/v1/media/${fileId}/stream?token=${encodeURIComponent(resp.token)}`,
+        segs,
+        activeIdx,
+        loopSeg: activeIdx != null,
+        rate: 2,
+      });
     } catch (e: unknown) {
       message.error(`获取视频播放地址失败：${String(e)}`);
     }
@@ -2999,6 +3025,24 @@ export function SkinModelTestTab() {
       ),
     },
     {
+      title: (
+        <Tooltip title="Karimjee 2024 标准化犬类 3 轴加速度活力指标（ENMO, g）：M2=最活跃2分钟爆发力，M30=最活跃30分钟运动强度，M60=最活跃60分钟日常活力">
+          <span>活力 (M2/M30/M60)</span>
+        </Tooltip>
+      ),
+      width: 155,
+      render: (_, r) =>
+        r.m30_acc != null && r.m30_acc > 0 ? (
+          <Tooltip title={`爆发 M2ACC: ${r.m2_acc?.toFixed(3)}g ｜ 运动 M30ACC: ${r.m30_acc.toFixed(3)}g ｜ 精力 M60ACC: ${r.m60_acc?.toFixed(3)}g`}>
+            <span style={{ fontSize: 12, fontFamily: "monospace", color: "var(--sl-text2)" }}>
+              {r.m2_acc?.toFixed(2)} / <b style={{ color: "var(--sl-text)" }}>{r.m30_acc.toFixed(2)}</b> / {r.m60_acc?.toFixed(2)}g
+            </span>
+          </Tooltip>
+        ) : (
+          <span style={{ color: "var(--sl-text3)", fontSize: 12 }}>—</span>
+        ),
+    },
+    {
       title: "模型评估结果",
       width: 215,
       render: (_, r) => (
@@ -3109,6 +3153,17 @@ export function SkinModelTestTab() {
               </Checkbox>
             </Tooltip>
             <Button size="small" icon={<PlusOutlined />} onClick={() => setTsModal(true)}>新建锁定测试集</Button>
+            <Tooltip title="打开本平台免登录「皮肤评估 16 维特征与判断逻辑」Web 说明页（可直接复制链接发给产品经理）">
+              <Button
+                size="small"
+                onClick={() => {
+                  const url = `${window.location.origin}/skin-features.html`;
+                  window.open(url, "_blank", "noopener");
+                }}
+              >
+                📖 特征说明 (Web分享)
+              </Button>
+            </Tooltip>
             <Tooltip title="生成免登录只读 Web 测试报告链接，发给同事即可直达查看模型准确率、混淆矩阵、测试集明细与热力日历">
               <Button size="small" type="primary" ghost icon={<ShareAltOutlined />} loading={reportBusy} onClick={() => void handleGenerateReport()}>
                 生成 Web 测试报告
@@ -3598,6 +3653,20 @@ export function SkinModelTestTab() {
               <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center", marginBottom: 4 }}>
                 <span>佩戴 <b>{inspectCell.wear_hours.toFixed(1)}h</b></span>
                 <span>当日统计抓挠 <b>{inspectCell.event_count} 次</b>（{inspectCell.scratch_per_h.toFixed(2)}次/h，3天平滑 {inspectCell.ema3_scratch_per_h.toFixed(2)}/h）</span>
+                {inspectCell.rest_interrupted_count != null && (
+                  <Tooltip title="静睡/静息满 10 分钟后突然痒醒抓挠的次数（已排除白天活动期间抓挠，不受主人晚睡作息影响）">
+                    <Tag color={inspectCell.rest_interrupted_count >= 4 ? "volcano" : inspectCell.rest_interrupted_count >= 1 ? "purple" : "default"} style={{ margin: 0 }}>
+                      打断睡眠 {inspectCell.rest_interrupted_count} 次
+                    </Tag>
+                  </Tooltip>
+                )}
+                {inspectCell.m30_acc != null && inspectCell.m30_acc > 0 && (
+                  <Tooltip title="Karimjee 2024 标准化犬类 3 轴活力指标（ENMO, g）：M2=最活跃2分钟爆发力 · M30=最活跃30分钟运动质量 · M60=最活跃60分钟全天精力">
+                    <Tag color="green" style={{ margin: 0 }}>
+                      ⚡ 活力 M2:{inspectCell.m2_acc?.toFixed(2)}g · M30:{inspectCell.m30_acc.toFixed(2)}g · M60:{inspectCell.m60_acc?.toFixed(2)}g
+                    </Tag>
+                  </Tooltip>
+                )}
                 {inspectCell.ml_proba && (
                   <Text type="secondary" style={{ fontSize: 11 }}>
                     概率 S0:{Math.round(inspectCell.ml_proba[0] * 100)}% · S1:{Math.round(inspectCell.ml_proba[1] * 100)}% · S2:{Math.round(inspectCell.ml_proba[2] * 100)}%
@@ -3800,8 +3869,14 @@ export function SkinModelTestTab() {
                               <Tag
                                 key={idx}
                                 color={isModel ? "blue" : seg.uncertain ? "gold" : isHuman ? "green" : "orange"}
-                                style={{ margin: 0, fontSize: 11, cursor: t.task_id && t.has_video ? "pointer" : "default" }}
-                                onClick={t.task_id && t.has_video ? () => void openVideoTask(t.task_id!, segs, seg) : undefined}
+                                style={{ margin: 0, fontSize: 11, cursor: (t.task_id && t.has_video) || t.video_file_id ? "pointer" : "default" }}
+                                onClick={
+                                  t.task_id && t.has_video
+                                    ? () => void openVideoTask(t.task_id!, segs, seg)
+                                    : t.video_file_id
+                                    ? () => void openDirectVideo(t.video_file_id!, `${inspectCell.dog_name} · ${inspectCell.date} ${t.time_str} (${t.imu})`, segs, seg)
+                                    : undefined
+                                }
                               >
                                 {fmtSec(seg.start_sec)}~{fmtSec(seg.end_sec)} ({seg.duration_sec}s)
                                 {seg.ai_confirmed ? " ✓" : seg.uncertain ? " ?" : ""}
@@ -3829,7 +3904,7 @@ export function SkinModelTestTab() {
                         <Button
                           size="small"
                           icon={<PlayCircleOutlined />}
-                          onClick={() => void openDirectVideo(t.video_file_id!, `${inspectCell.dog_name} · ${inspectCell.date} ${t.time_str} (${t.imu})`)}
+                          onClick={() => void openDirectVideo(t.video_file_id!, `${inspectCell.dog_name} · ${inspectCell.date} ${t.time_str} (${t.imu})`, segsOf(t))}
                         >
                           播放原视频
                         </Button>
@@ -3886,27 +3961,115 @@ export function SkinModelTestTab() {
 
       <Modal
         open={!!directVideo}
-        width={820}
+        width={920}
         footer={null}
         destroyOnClose
-        title={directVideo?.title || "视频播放"}
+        title={
+          directVideo ? (
+            <Space wrap>
+              <span>{directVideo.title}</span>
+              <Tag color="gold" style={{ margin: 0, fontSize: 11 }}>该日尚未建标注任务 · 直接核查原视频</Tag>
+            </Space>
+          ) : "视频播放"
+        }
         onCancel={() => setDirectVideo(null)}
       >
-        {directVideo && (
-          <video
-            src={directVideo.url}
-            controls
-            autoPlay
-            style={{ width: "100%", maxHeight: 520, background: "#000", borderRadius: 6 }}
-          />
-        )}
+        {directVideo && (() => {
+          const fmtSec = (sec: number) => `${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(Math.floor(sec % 60)).padStart(2, "0")}`;
+          const activeSeg = directVideo.activeIdx != null ? directVideo.segs[directVideo.activeIdx] : null;
+          const jumpTo = (idx: number) => {
+            const seg = directVideo.segs[idx];
+            if (!seg) return;
+            setDirectVideo((prev) => (prev ? { ...prev, activeIdx: idx, loopSeg: true } : prev));
+            const v = document.getElementById("skin-direct-video") as HTMLVideoElement | null;
+            if (v) {
+              v.currentTime = Math.max(0, seg.start_sec - 2);
+              v.playbackRate = directVideo.rate;
+              void v.play().catch(() => {});
+            }
+          };
+          return (
+            <Space direction="vertical" style={{ width: "100%" }} size={10}>
+              <video
+                id="skin-direct-video"
+                src={directVideo.url}
+                controls
+                autoPlay
+                playsInline
+                onLoadedMetadata={(e) => {
+                  const v = e.currentTarget;
+                  v.playbackRate = directVideo.rate;
+                  if (activeSeg) v.currentTime = Math.max(0, activeSeg.start_sec - 2);
+                }}
+                onTimeUpdate={(e) => {
+                  if (!directVideo.loopSeg || !activeSeg) return;
+                  const v = e.currentTarget;
+                  if (v.currentTime > activeSeg.end_sec + 2) {
+                    v.currentTime = Math.max(0, activeSeg.start_sec - 2);
+                  }
+                }}
+                style={{ width: "100%", maxHeight: 520, background: "#000", borderRadius: 6 }}
+              />
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                <Space size={6} wrap>
+                  <Text type="secondary" style={{ fontSize: 12 }}>倍速：</Text>
+                  {[0.5, 1, 2, 4].map((r) => (
+                    <Button
+                      key={r}
+                      size="small"
+                      type={directVideo.rate === r ? "primary" : "default"}
+                      onClick={() => {
+                        setDirectVideo((prev) => (prev ? { ...prev, rate: r } : prev));
+                        const v = document.getElementById("skin-direct-video") as HTMLVideoElement | null;
+                        if (v) v.playbackRate = r;
+                      }}
+                    >
+                      {r}x
+                    </Button>
+                  ))}
+                  {activeSeg && (
+                    <Button
+                      size="small"
+                      type={directVideo.loopSeg ? "primary" : "default"}
+                      onClick={() => setDirectVideo((prev) => (prev ? { ...prev, loopSeg: !prev.loopSeg } : prev))}
+                    >
+                      {directVideo.loopSeg ? `🔁 循环本段 (${fmtSec(activeSeg.start_sec)}~${fmtSec(activeSeg.end_sec)})` : "已关循环（自由播放）"}
+                    </Button>
+                  )}
+                </Space>
+                {directVideo.segs.length > 1 && directVideo.activeIdx != null && (
+                  <Space size={6}>
+                    <Button size="small" disabled={directVideo.activeIdx <= 0} onClick={() => jumpTo(directVideo.activeIdx! - 1)}>上一抓挠</Button>
+                    <Text type="secondary" style={{ fontSize: 12 }}>{directVideo.activeIdx + 1} / {directVideo.segs.length}</Text>
+                    <Button size="small" disabled={directVideo.activeIdx >= directVideo.segs.length - 1} onClick={() => jumpTo(directVideo.activeIdx! + 1)}>下一抓挠</Button>
+                  </Space>
+                )}
+              </div>
+              {directVideo.segs.length > 0 && (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6, maxHeight: 110, overflowY: "auto", padding: "6px 8px", background: "rgba(255,255,255,0.03)", borderRadius: 6 }}>
+                  <Text type="secondary" style={{ fontSize: 12, width: "100%" }}>点任意抓挠时段直接跳转并循环播放（前后各多看 2s）：</Text>
+                  {directVideo.segs.map((seg, idx) => (
+                    <Tag
+                      key={idx}
+                      color={directVideo.activeIdx === idx ? "purple" : "blue"}
+                      style={{ margin: 0, cursor: "pointer", fontSize: 12, fontWeight: directVideo.activeIdx === idx ? 700 : 400 }}
+                      onClick={() => jumpTo(idx)}
+                    >
+                      ▶ {fmtSec(seg.start_sec)}~{fmtSec(seg.end_sec)} ({seg.duration_sec}s)
+                    </Tag>
+                  ))}
+                </div>
+              )}
+            </Space>
+          );
+        })()}
       </Modal>
 
       <AnnotationWorkspace
         task={wsTask}
         labels={wsLabels}
         focusLabelName="抓挠"
-        focusCandLabels={SKIN_FOCUS_CAND_LABELS}
+        hideCandidates
         extraFocusSegments={wsExtraSegs}
         initialSeekRange={wsSeekRange}
         initialSeekMs={wsSeekRange ? Math.round((wsSeekRange.startMs + wsSeekRange.endMs) / 2) : undefined}

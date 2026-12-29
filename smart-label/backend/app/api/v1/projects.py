@@ -1205,3 +1205,93 @@ async def privacy_mask_toggle(project_id: int, body: PrivacyMaskToggleIn, db: As
     await db.commit()
     privacy_mask.clear_cache()
     return ok({"enabled": body.enabled})
+
+
+@router.get("/{project_id}/relabeled-segments")
+async def list_relabeled_segments(
+    project_id: int,
+    limit: int = 500,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """列出本项目里所有被人工改过类别的片段（ai_label_id != label_id），按修改时间倒序，防止手快点错类别找不到。"""
+    from sqlalchemy import desc
+    from app.models.annotation import AnnotationLabelItem, AnnotationRecord
+    from app.models.label import LabelDefinition
+    from app.models.sample import Sample
+
+    lrows = (await db.execute(select(LabelDefinition))).scalars().all()
+    lmap = {l.id: l.display_name for l in lrows}
+    urows = (await db.execute(select(User))).scalars().all()
+    umap = {u.id: (u.full_name or u.username) for u in urows}
+
+    rows = (await db.execute(
+        select(AnnotationLabelItem, AnnotationRecord.task_id, Sample.sample_code)
+        .join(AnnotationRecord, AnnotationRecord.id == AnnotationLabelItem.annotation_record_id)
+        .join(Task, and_(Task.id == AnnotationRecord.task_id, Task.round_no == AnnotationRecord.round_no))
+        .join(Sample, Sample.id == Task.sample_id)
+        .where(
+            Task.project_id == project_id,
+            AnnotationLabelItem.ai_label_id.isnot(None),
+            AnnotationLabelItem.ai_label_id != AnnotationLabelItem.label_id,
+        )
+        .order_by(desc(AnnotationLabelItem.touched_at), desc(AnnotationLabelItem.seg_reviewed_at), desc(AnnotationLabelItem.id))
+        .limit(min(limit, 1000))
+    )).all()
+
+    out = []
+    for it, tid, scode in rows:
+        t_at = it.touched_at or it.seg_reviewed_at
+        out.append({
+            "item_id": it.id,
+            "task_id": tid,
+            "sample_code": scode,
+            "start_ms": it.start_time_ms,
+            "end_ms": it.end_time_ms,
+            "ai_label_id": it.ai_label_id,
+            "ai_label_name": lmap.get(it.ai_label_id, str(it.ai_label_id)),
+            "label_id": it.label_id,
+            "label_name": lmap.get(it.label_id, str(it.label_id)),
+            "seg_status": it.seg_status,
+            "touched_at": t_at.strftime("%Y-%m-%d %H:%M:%S") if t_at else None,
+            "touched_by_name": umap.get(it.touched_by) if it.touched_by else None,
+        })
+    return ok({"total": len(out), "items": out})
+
+
+@router.post("/{project_id}/relabeled-segments/{item_id}/revert")
+async def revert_relabeled_segment(
+    project_id: int,
+    item_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """一键把改错类别的片段恢复为原来的 AI 类别。"""
+    from datetime import datetime as _dt
+    from app.models.annotation import AnnotationLabelItem, AnnotationRecord
+    from app.models.label import LabelDefinition
+
+    row = (await db.execute(
+        select(AnnotationLabelItem, Task.project_id)
+        .join(AnnotationRecord, AnnotationRecord.id == AnnotationLabelItem.annotation_record_id)
+        .join(Task, Task.id == AnnotationRecord.task_id)
+        .where(AnnotationLabelItem.id == item_id, Task.project_id == project_id)
+    )).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="片段不存在")
+    it = row[0]
+    if it.ai_label_id is None:
+        raise HTTPException(status_code=400, detail="该片段没有原始 AI 类别记录")
+    old_id = it.label_id
+    it.label_id = it.ai_label_id
+    it.is_modified = False
+    it.touched_at = _dt.now()
+    it.touched_by = user.id
+    lb = await db.get(LabelDefinition, it.label_id)
+    await db.commit()
+    return ok({
+        "item_id": it.id,
+        "from_label_id": old_id,
+        "label_id": it.label_id,
+        "label_name": lb.display_name if lb else str(it.label_id),
+    })

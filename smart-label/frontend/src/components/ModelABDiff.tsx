@@ -1,3 +1,7 @@
+import type { LabelDefinition } from "@/types";
+import { getTask } from "@/api/tasks";
+import type { Task } from "@/types";
+import AnnotationWorkspace from "@/components/AnnotationWorkspace";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
@@ -80,14 +84,36 @@ const findRun = <T extends { model_tag: string; mode: string }>(spec: string, rs
   return rs.find((r) => r.mode === base || r.mode.startsWith(`${base}@`));
 };
 
-const SegList = ({ rows }: { rows: ABSegRow[] }) => (
-  <div style={{ fontSize: 12, lineHeight: 1.9, maxHeight: 260, overflow: "auto" }}>
+const SegList = ({
+  rows,
+  taskId,
+  onPlay,
+}: {
+  rows: ABSegRow[];
+  taskId?: number | null;
+  onPlay: (taskId: number, startMs: number, endMs: number, tag: string) => void;
+}) => (
+  <div style={{ fontSize: 12, lineHeight: 2.0, maxHeight: 300, overflow: "auto" }}>
     {rows.length === 0 && <Typography.Text type="secondary">没有片段</Typography.Text>}
     {rows.map((r, i) => {
+      const playBtn = (startMs: number, endMs: number, tag: string) =>
+        taskId ? (
+          <Button
+            type="link"
+            size="small"
+            style={{ padding: "0 6px", height: 22, fontSize: 12 }}
+            onClick={() => onPlay(taskId, startMs, endMs, tag)}
+          >
+            ▶ 看视频
+          </Button>
+        ) : null;
       if (r.kind === "both") {
         const same = r.same_label !== false;
+        const lo = Math.min(r.a!.start_ms, r.b!.start_ms);
+        const hi = Math.max(r.a!.end_ms, r.b!.end_ms);
         return (
           <div key={i}>
+            {playBtn(lo, hi, `A:${r.label_a ?? "—"} / B:${r.label_b ?? "—"}`)}
             <Tag color={same ? "green" : "red"}>{same ? "类别一致" : "类别不同"}</Tag>
             <Tag>{r.label_a ?? "—"}</Tag>
             {!same && <>→ <Tag color="orange">{r.label_b ?? "—"}</Tag></>}
@@ -103,6 +129,7 @@ const SegList = ({ rows }: { rows: ABSegRow[] }) => (
       if (r.kind === "only_a") {
         return (
           <div key={i}>
+            {playBtn(r.a!.start_ms, r.a!.end_ms, `只有A·${r.label ?? ""}`)}
             <Tag color="blue">只有 A</Tag>
             {r.label && <Tag>{r.label}</Tag>}
             {clock(r.a!.start_ms)}–{clock(r.a!.end_ms)}
@@ -112,6 +139,7 @@ const SegList = ({ rows }: { rows: ABSegRow[] }) => (
       }
       return (
         <div key={i}>
+          {playBtn(r.b!.start_ms, r.b!.end_ms, `只有B·${r.label ?? ""}`)}
           <Tag color="purple">只有 B</Tag>
           {r.label && <Tag>{r.label}</Tag>}
           {clock(r.b!.start_ms)}–{clock(r.b!.end_ms)}
@@ -148,10 +176,24 @@ export default function ModelABDiff({ initialProjectId }: { initialProjectId?: n
   // 另一边在这段认成活动/睡觉的，算类别不一致。选「全部类别」则把状态段也全部比一遍
   const [evalLabel, setEvalLabel] = useState(saved?.evalLabel ?? "抓挠");
   const [iouMin, setIouMin] = useState(saved?.iouMin ?? 0.3);
-  const [maxSamples, setMaxSamples] = useState(saved?.maxSamples ?? 30);
+  const [maxSamples, setMaxSamples] = useState(saved?.maxSamples ?? 100);
   const [realOnly, setRealOnly] = useState(saved?.realOnly ?? true);
+  const [fSite, setFSite] = useState<string | null>(null);
+  const [fSize, setFSize] = useState<string | null>(null);
+  const [fDog, setFDog] = useState<string | null>(null);
+  const [fImu, setFImu] = useState<string | null>(null);
   const [result, setResult] = useState<ABDiffResult | null>(saved?.result ?? null);
   const [busy, setBusy] = useState(false);
+  const [wsPlay, setWsPlay] = useState<{ task: Task; labels: LabelDefinition[]; startMs: number; endMs: number; tag: string } | null>(null);
+  const openSegVideo = async (taskId: number, startMs: number, endMs: number, tag: string) => {
+    try {
+      const t = await getTask(taskId);
+      const lbs = await listLabels(t.project_id);
+      setWsPlay({ task: t, labels: lbs, startMs, endMs, tag });
+    } catch {
+      message.error(`加载任务 #${taskId} 失败`);
+    }
+  };
 
   const { options: modeOptions, edgeOffline } = useInferModes();
   const { data: projects } = useQuery({ queryKey: ["projects"], queryFn: listProjects, staleTime: 60_000 });
@@ -308,12 +350,52 @@ export default function ModelABDiff({ initialProjectId }: { initialProjectId?: n
     }
   };
 
-  const showRows = (result?.diverged_samples ?? []).filter(
-    (s) => !realOnly || s.only_a + s.only_b + s.label_diff > 0
+  const baseRows = useMemo(
+    () => (result?.diverged_samples ?? []).filter((s) => !realOnly || s.only_a + s.only_b + s.label_diff > 0),
+    [result, realOnly]
+  );
+  const siteOpts = useMemo(
+    () => [...new Set(baseRows.map((r) => r.site).filter(Boolean) as string[])].sort().map((v) => ({ label: v, value: v })),
+    [baseRows]
+  );
+  const sizeOpts = useMemo(
+    () => ["小", "中", "大"].filter((sz) => baseRows.some((r) => r.dog_size === sz)).map((v) => ({ label: `${v}型犬`, value: v })),
+    [baseRows]
+  );
+  const dogOpts = useMemo(
+    () => [...new Set(baseRows.filter((r) => (!fSite || r.site === fSite) && (!fSize || r.dog_size === fSize)).map((r) => r.dog_name).filter(Boolean) as string[])].sort().map((v) => ({ label: v, value: v })),
+    [baseRows, fSite, fSize]
+  );
+  const imuOpts = useMemo(
+    () => [...new Set(baseRows.filter((r) => (!fSite || r.site === fSite) && (!fSize || r.dog_size === fSize) && (!fDog || r.dog_name === fDog)).map((r) => r.imu || (r.sample_code.match(/(imu\d+)/i)?.[1]?.toLowerCase() ?? "")).filter(Boolean))].sort((a, b) => Number(a.replace(/\D/g, "")) - Number(b.replace(/\D/g, ""))).map((v) => ({ label: v.toUpperCase(), value: v })),
+    [baseRows, fSite, fSize, fDog]
+  );
+  const showRows = useMemo(
+    () => baseRows.filter((r) => {
+      if (fSite && r.site !== fSite) return false;
+      if (fSize && r.dog_size !== fSize) return false;
+      if (fDog && r.dog_name !== fDog) return false;
+      if (fImu) {
+        const rimu = r.imu || (r.sample_code.match(/(imu\d+)/i)?.[1]?.toLowerCase() ?? "");
+        if (rimu !== fImu) return false;
+      }
+      return true;
+    }),
+    [baseRows, fSite, fSize, fDog, fImu]
   );
 
   return (
     <div>
+      {initialProjectId && (
+        <div style={{ marginBottom: 10 }}>
+          <Button
+            size="small"
+            onClick={() => navigate(`/projects?expand=${initialProjectId}`)}
+          >
+            ← 返回原项目{projects?.find((p) => p.id === initialProjectId)?.name ? `（${projects.find((p) => p.id === initialProjectId)?.name}）` : ""}
+          </Button>
+        </div>
+      )}
       <Alert
         type="info"
         showIcon
@@ -572,13 +654,56 @@ export default function ModelABDiff({ initialProjectId }: { initialProjectId?: n
             </Descriptions.Item>
           </Descriptions>
 
-          <Space style={{ marginBottom: 8 }}>
+          <Space wrap style={{ marginBottom: 8 }} size={8}>
             <Typography.Text strong>分歧样本（按分歧数排序）</Typography.Text>
             <Checkbox checked={realOnly} onChange={(e) => setRealOnly(e.target.checked)}>
-              只看有实质分歧的（排除仅起止差 ≤2s 且类别一致的）
+              只看有实质分歧的
             </Checkbox>
+            <Select
+              size="small"
+              allowClear
+              placeholder="全部场地"
+              style={{ width: 140 }}
+              value={fSite}
+              onChange={(v) => { setFSite(v ?? null); setFDog(null); setFImu(null); }}
+              options={siteOpts}
+            />
+            <Select
+              size="small"
+              allowClear
+              placeholder="全部体型"
+              style={{ width: 105 }}
+              value={fSize}
+              onChange={(v) => { setFSize(v ?? null); setFDog(null); setFImu(null); }}
+              options={sizeOpts}
+            />
+            <Select
+              size="small"
+              allowClear
+              showSearch
+              placeholder="全部狗"
+              style={{ width: 130 }}
+              value={fDog}
+              onChange={(v) => { setFDog(v ?? null); setFImu(null); }}
+              options={dogOpts}
+            />
+            <Select
+              size="small"
+              allowClear
+              showSearch
+              placeholder="全部 IMU"
+              style={{ width: 110 }}
+              value={fImu}
+              onChange={(v) => setFImu(v ?? null)}
+              options={imuOpts}
+            />
+            {(fSite || fSize || fDog || fImu) && (
+              <Button size="small" onClick={() => { setFSite(null); setFSize(null); setFDog(null); setFImu(null); }}>
+                清空筛选
+              </Button>
+            )}
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              点样本行前面的箭头展开看具体片段
+              显示 {showRows.length} / {baseRows.length} 个样本 · 点左侧 + 展开看视频
             </Typography.Text>
           </Space>
           <Table<ABSampleDiff>
@@ -586,8 +711,33 @@ export default function ModelABDiff({ initialProjectId }: { initialProjectId?: n
             rowKey="sample_id"
             dataSource={showRows}
             pagination={{ pageSize: 20, showSizeChanger: false }}
-            expandable={{ expandedRowRender: (s) => <SegList rows={s.segments} /> }}
+            expandable={{
+              expandedRowRender: (s) => (
+                <SegList
+                  rows={s.segments}
+                  taskId={s.task_id}
+                  onPlay={openSegVideo}
+                />
+              ),
+            }}
             columns={[
+              {
+                title: "狗 / 场地 / IMU",
+                width: 170,
+                render: (_, s) => {
+                  const imu = s.imu || s.sample_code.match(/(imu\d+)/i)?.[1]?.toLowerCase() || "";
+                  return (
+                    <div style={{ lineHeight: 1.35 }}>
+                      <div style={{ fontSize: 12 }}>
+                        <b>{s.dog_name ?? "未知"}</b>
+                        {s.dog_size ? `（${s.dog_size}）` : ""}
+                        {imu && <Tag style={{ marginLeft: 4, marginInlineEnd: 0, fontSize: 10, lineHeight: "15px", padding: "0 4px" }}>{imu.toUpperCase()}</Tag>}
+                      </div>
+                      <div style={{ fontSize: 11, color: "#888" }}>{(s.site ?? "未知").replace("狗场", "")}</div>
+                    </div>
+                  );
+                },
+              },
               { title: "样本", dataIndex: "sample_code", width: 180 },
               {
                 title: "任务",
@@ -637,6 +787,21 @@ export default function ModelABDiff({ initialProjectId }: { initialProjectId?: n
           />
         </>
       )}
+      <AnnotationWorkspace
+        task={wsPlay?.task ?? null}
+        labels={wsPlay?.labels ?? []}
+        readOnly
+        hideCandidates
+        focusLabelName={evalLabel !== "全部类别" ? evalLabel : "抓挠"}
+        initialSeekMs={wsPlay?.startMs ?? null}
+        initialSeekRange={wsPlay ? { startMs: wsPlay.startMs, endMs: wsPlay.endMs } : null}
+        extraFocusSegments={
+          wsPlay
+            ? [{ start_ms: wsPlay.startMs, end_ms: wsPlay.endMs, label: wsPlay.tag }]
+            : undefined
+        }
+        onClose={() => setWsPlay(null)}
+      />
     </div>
   );
 }

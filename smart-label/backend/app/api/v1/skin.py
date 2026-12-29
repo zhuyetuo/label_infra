@@ -1326,3 +1326,54 @@ async def create_skin_faq_question(body: SkinFaqQuestionCreate, db: AsyncSession
     await db.commit()
     new_id = getattr(res, "lastrowid", None)
     return ok({"id": new_id, "asker": asker, "question": q, "status": "open"})
+
+
+class SkinSimRunBody(BaseModel):
+    source: str = "snap:snap_1215_023304_b6ad"
+    model_ids: list[str] = []
+    n_dogs: int = 1000
+    n_days: int = 365
+    mix_preset: str = "normal"
+    custom_mix: dict[str, float] | None = None
+    noise_scale: float = 0.15
+    dog_heterogeneity: float = 0.25
+    disconnect_rate: float = 0.04
+    s1_blur: float = 0.15
+    anti_jitter_days: int = 2
+    seed: int = 42
+
+
+@router.post("/suite/sim/run")
+async def run_skin_suite_sim(
+    body: SkinSimRunBody,
+    db: AsyncSession = Depends(get_db),
+):
+    from app.services import skin_sim_service as _sim
+    res = await _sim.run_simulation(
+        db,
+        source=body.source,
+        model_ids=body.model_ids,
+        n_dogs=body.n_dogs,
+        n_days=body.n_days,
+        mix_preset=body.mix_preset,
+        custom_mix=body.custom_mix,
+        noise_scale=body.noise_scale,
+        dog_heterogeneity=body.dog_heterogeneity,
+        disconnect_rate=body.disconnect_rate,
+        s1_blur=body.s1_blur,
+        anti_jitter_days=body.anti_jitter_days,
+        seed=body.seed,
+    )
+    return ok(res)
+
+
+@router.get("/suite/sim/{sim_id}/dog/{dog_idx}")
+async def get_skin_suite_sim_dog(
+    sim_id: str,
+    dog_idx: int,
+):
+    from app.services import skin_sim_service as _sim
+    res = _sim.get_sim_dog_detail(sim_id, dog_idx)
+    if not res:
+        raise HTTPException(404, "模拟缓存已过期或狗编号不存在，请重新运行一次模拟")
+    return ok(res)

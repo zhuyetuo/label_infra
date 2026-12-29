@@ -158,11 +158,14 @@
    左边一条竖杠 + 淡底，扫一眼就知道"就是这条"。
    用 outline 而不是 border：border 会把行高撑开一像素，虚拟滚动下每行高度必须
    一致，撑开会让滚动位置算错。 */
-.seg-row--focus > td {
-  background: rgba(22, 119, 255, 0.14) !important;
+.seg-row--focus,
+.seg-row--focus > td,
+.seg-row--focus > .ant-table-cell {
+  background: rgba(22, 119, 255, 0.22) !important;
 }
-.seg-row--focus > td:first-child {
-  box-shadow: inset 3px 0 0 #1677ff;
+.seg-row--focus > td:first-child,
+.seg-row--focus > .ant-table-cell:first-child {
+  box-shadow: inset 4px 0 0 #4096ff;
 }
 
 /* 候选面板里正在循环的那一行：左边一条竖杠 + 淡底，跟片段列表的定位行一个样式 */
@@ -180,4 +183,15 @@
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: contain;
+}
+
+/* AI细分 多级目录折叠父行 */
+.seg-row--split-group > td,
+.seg-row--split-group > .ant-table-cell {
+  background: rgba(250, 140, 22, 0.08) !important;
+  border-top: 1px solid rgba(250, 140, 22, 0.28) !important;
+}
+.seg-row--split-group:hover > td,
+.seg-row--split-group:hover > .ant-table-cell {
+  background: rgba(250, 140, 22, 0.14) !important;
 }

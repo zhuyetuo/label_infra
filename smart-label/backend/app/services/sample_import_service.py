@@ -1010,6 +1010,17 @@ async def _do_scan(db: AsyncSession, nas_root: str, admin: User) -> None:
         _progress.processed += 1
         _progress.tick()
 
+    # 扫描结束后先自动继承默认机位映射（仅作用于 effective_from 之后且未人工单独纠正的新场次）
+    try:
+        from app.services import cam_map_service
+        cm_res = await cam_map_service.apply_default_to_unmapped(db, site="bolangwang")
+        if cm_res.get("applied_sessions"):
+            _progress.detail.append(
+                f"自动继承默认机位映射：{cm_res['applied_sessions']} 场 / {cm_res['updated_samples']} 份样本"
+            )
+    except Exception as exc:
+        _progress.detail.append(f"自动继承默认机位失败（不影响本次导入）：{exc}")
+
     # 扫描结束后自动做一次双向跨机视角补挂（博朗旺/狗场：室内 ↔ 户外 cam7）
     try:
         from app.services import shared_cam_service

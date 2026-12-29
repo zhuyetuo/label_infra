@@ -1343,10 +1343,29 @@ async def diff_versions(
         where: dict[int, tuple[int, int]] = {}
         for sid, pid, tid in rows.all():
             where.setdefault(sid, (pid, tid))
+        import re as _re
+        from app.models.dog import Dog as _Dog
+        from app.services import dog_name_service as _DN
+        from app.services import site_layout as _SL
+        smp_map = {s.id: s for s in samples}
+        dog_rows = (await db.execute(select(_Dog))).scalars().all()
+        dogs_by_id = {d.id: d for d in dog_rows}
+        dn_idx = await _DN.dog_index(db)
+        dn_prof = await _DN.dog_profiles(db)
         for p in top:
             pid, tid = where.get(p["sample_id"], (None, None))
             p["project_id"] = pid
             p["task_id"] = tid
+            s = smp_map.get(p["sample_id"])
+            scode = (s.sample_code if s else p.get("sample_code")) or ""
+            m_imu = _re.search(r"(imu\d+)", scode, _re.IGNORECASE)
+            p["imu"] = m_imu.group(1).lower() if m_imu else None
+            did = await _DN.sample_dog_id(db, scode, s.dog_id if s else None, s.video_cam1_path if s else None, idx=dn_idx, profiles=dn_prof) if s else None
+            d = dogs_by_id.get(did) if did else None
+            site_key = _SL.site_of(scode, s.imu_csv_path if s else None, s.video_cam1_path if s else None) if s else None
+            p["dog_name"] = d.name if d else None
+            p["dog_size"] = d.size if d else None
+            p["site"] = (d.site if d else None) or _SL.SITES.get(site_key or "", {}).get("name")
 
     return {
         "a": {**a, "key": key_a, "n_runs": len(runs_a)},
@@ -1503,7 +1522,7 @@ async def _run_eval(
                 part = todo[i : i + chunk]
                 _eval_progress["current"] = f"{mode} · 补跑 {i + 1}~{i + len(part)} / {len(todo)}" if len(todo) < len(samples) else f"{mode} · {i + 1}~{i + len(part)} / {len(samples)}"
                 batch = [
-                    {"path": s.imu_csv_path, "sample_id": s.id, **({"device_hz": float(s.sample_hz)} if s.sample_hz and float(s.sample_hz) > 0 else {})}
+                    {"path": s.imu_csv_path, "sample_id": s.id, **({"device_hz": (50.0 if float(s.sample_hz) >= 40.0 else float(s.sample_hz))} if s.sample_hz and float(s.sample_hz) > 0 else {})}
                     for s in part
                 ]
                 try:

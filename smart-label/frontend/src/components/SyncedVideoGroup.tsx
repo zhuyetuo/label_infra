@@ -13,9 +13,16 @@ const FLOAT_KEY = "video-float-cfg";
 
 const VIDEO_HEIGHT_KEY = "smart-label:video-area-height";
 
+const BLANK_BADGE: React.CSSProperties = {
+  marginLeft: 4, padding: "0 4px", borderRadius: 3, fontSize: 11, lineHeight: "16px",
+  background: "rgba(207,19,34,.9)", color: "#fff", fontWeight: 600, pointerEvents: "auto",
+};
+
 interface VideoSrc {
   label: string;
   url: string;
+  /** 黑屏检测结果的短字（黑屏 / 部分黑 / 读不出）；有值就在视角名旁边标红，点开之前就知道这一路没画面 */
+  blank?: string;
   /**
    * 这一路的第 0 秒，在**样本时间轴**上是第几秒（默认 0 = 跟样本同一个原点）。
    *
@@ -66,11 +73,11 @@ const DRIFT_TOLERANCE_SEC = 0.1;
 // 漂移超过这个值才硬 seek；以内用临时微调倍速追上去，画面不会顿
 const DRIFT_HARD_SEEK_SEC = 0.6;
 const SUPPRESS_MS = 400;
-const SPEED_OPTIONS = [0.25, 0.5, 1, 1.5, 2, 4];
+const SPEED_OPTIONS = [0.25, 0.5, 1, 1.5, 2, 4, 8, 16];
 // 实测三路 720p 同播在 10x 时丢帧率 ~24%（getVideoPlaybackQuality 量出来的），
 // 是浏览器解码吞吐跟不上，不是代码问题，前端修不了。先把上限收到解码顶得住的
 // 范围，比瞎放开到卡顿强。
-const MAX_SPEED = 5;
+const MAX_SPEED = 16;
 const SPEED_KEY = "smart-label:video-speed";
 // 夜视增强：夜里那几路黑得看不出狗在干嘛。
 //
@@ -419,6 +426,7 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
   const [frame, setFrame] = useState(0);
   // 总的播放状态（以第一路为准），给总播放/暂停按钮显示用
   const [playing, setPlaying] = useState(false);
+  useEffect(() => { bus?.reportPlaying(playing); }, [bus, playing]);
   // 夜视增强档位。记在这一屏里就行——不同任务的素材亮度差很多，
   // 记到 localStorage 反而会让人打开一个本来就亮的视频看到一片惨白
   const [night, setNight] = useState(0);
@@ -568,6 +576,7 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
   // 隐式推导）——CSS 那套在高度不确定的祖先链上会算不出正确的 max-height，
   // 直接量像素、按算好的宽高铺，才能保证画面绝对完整，一点都不裁。
   const [rowSize, setRowSize] = useState({ w: 0, h: 0 });
+  const [hoverVidIdx, setHoverVidIdx] = useState<number | null>(null);
   // 三路视频是一个整体区域，手动拖高度就在这块区域里调整，三路视频跟着自适应
   // （靠上面 rowSize 的 ResizeObserver 自动重算宽高，不用额外写联动逻辑）。
   // null = 沿用默认的自动铺满高度，拖过一次之后才切换成固定高度。拖过的高度记
@@ -596,8 +605,27 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
     }
   });
   const floating = !!fill && flt.on;
+  // 按机位组合独立记住上次选的视角（例如影棚 视角1/2/3 单独记「视角2」，不被狗场视角覆盖）
+  const camSig = videos.map((v) => v.label).join("|");
+  const SOLO_MAP_KEY = "smart-label:video-solo-by-cams";
+  const [soloMap, setSoloMap] = useState<Record<string, string | null>>(() => {
+    try {
+      const m = JSON.parse(localStorage.getItem(SOLO_MAP_KEY) || "{}");
+      return m && typeof m === "object" ? m : {};
+    } catch { return {}; }
+  });
+  const savedSoloForSig = camSig && camSig in soloMap ? soloMap[camSig] : flt.solo ?? null;
+  const pickSolo = (label: string | null) => {
+    setFlt({ solo: label });
+    if (!camSig) return;
+    setSoloMap((prev) => {
+      const next = { ...prev, [camSig]: label };
+      try { localStorage.setItem(SOLO_MAP_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+      return next;
+    });
+  };
   // 浮窗里只看一路：别的几路照样在后台同步播放（只是不显示），切回「全部」不用重新对时间
-  const soloIdx = floating && flt.solo ? videos.findIndex((v) => v.label === flt.solo) : -1;
+  const soloIdx = floating && savedSoloForSig ? videos.findIndex((v) => v.label === savedSoloForSig) : -1;
   const shown = (i: number) => soloIdx < 0 || i === soloIdx;
   const [fltHover, setFltHover] = useState(false);
   const saveFlt = (next: FloatCfg) => {
@@ -644,13 +672,7 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
     const up = () => {
       window.removeEventListener("mousemove", move);
       window.removeEventListener("mouseup", up);
-      // 改完大小贴合画面比例，不留黑边：拖的是上下边就按高度定宽，否则按宽度定高
-      if (kind !== "move") {
-        const total = videos.reduce((sum, _v, i) => sum + (aspects[i] ?? 16 / 9), 0) || 16 / 9;
-        if (kind === "n" || kind === "s") last = { ...last, w: Math.round(Math.min(window.innerWidth - last.left, last.h * total)) };
-        else last = { ...last, h: Math.round(Math.min(window.innerHeight - last.top, last.w / total)) };
-        setFltState(last);
-      }
+      // 保留用户拖出来的任意宽高，不再松手时强行按三路总宽高比压扁
       saveFlt(last);
     };
     window.addEventListener("mousemove", move);
@@ -949,7 +971,7 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
           seekTo(v, busOf(lead));
           if (nudged.delete(v)) v.playbackRate = base;
         } else if (Math.abs(drift) > tolerance) {
-          v.playbackRate = base * (drift > 0 ? 0.85 : 1.15);
+          v.playbackRate = Math.min(16, Math.max(0.0625, base * (drift > 0 ? 0.85 : 1.15)));
           nudged.add(v);
         } else if (nudged.delete(v)) {
           v.playbackRate = base;
@@ -1043,15 +1065,30 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
         state.tx = Math.max(-maxX, Math.min(maxX, state.tx));
         state.ty = Math.max(-maxY, Math.min(maxY, state.ty));
       };
-      const apply = () => {
+      const apply = (smooth = false) => {
         clamp();
+        video.style.transition = smooth ? "transform 0.16s ease-out" : "none";
         video.style.transform = `translate(${state.tx}px, ${state.ty}px) scale(${state.scale})`;
-        wrapper.style.cursor = state.scale > ZOOM_MIN ? "grab" : "";
+        wrapper.style.cursor = state.scale > ZOOM_MIN ? "zoom-out" : "zoom-in";
       };
+      wrapper.style.cursor = "zoom-in";
 
       let dragging = false;
+      let downX = 0;
+      let downY = 0;
       let lastX = 0;
       let lastY = 0;
+      let moved = false;
+
+      const isControlZone = (e: MouseEvent) => {
+        const target = e.target as HTMLElement | null;
+        if (target && target.closest("button, a, input, .ant-btn")) return true;
+        const rect = wrapper.getBoundingClientRect();
+        // 避开底部原生控制栏（44px）和顶部浮窗标题栏（30px）
+        if (e.clientY > rect.bottom - 44) return true;
+        if (e.clientY < rect.top + 30) return true;
+        return false;
+      };
 
       const onWheel = (e: WheelEvent) => {
         if (!e.shiftKey) return;
@@ -1063,7 +1100,6 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
           state.tx = 0;
           state.ty = 0;
         } else {
-          // 以鼠标所在点为中心缩放：鼠标指着的那块画面缩放前后停在同一个位置
           const rect = wrapper.getBoundingClientRect();
           const px = e.clientX - rect.left - rect.width / 2;
           const py = e.clientY - rect.top - rect.height / 2;
@@ -1071,46 +1107,70 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
           state.tx = px - (px - state.tx) * k;
           state.ty = py - (py - state.ty) * k;
         }
-        apply();
+        apply(false);
       };
 
-      // 放大之后直接按住左键就能拖（不用再按 shift）；没放大时不拦截，让原生控制条正常用
+      // 单击画面任意位置：局部放大 3× 并把点击点移到视野中心；再点一次还原 1×。
+      // 放大状态下按住拖动可平移画面（拖动 >5px 不触发还原）
       const onMouseDown = (e: MouseEvent) => {
-        if (e.button !== 0 || state.scale <= ZOOM_MIN) return;
-        // 点在原生控制条上（画面底部约 40px）不当作拖拽
-        const rect = wrapper.getBoundingClientRect();
-        if (e.clientY > rect.bottom - 44) return;
-        dragging = true;
+        if (e.button !== 0 || isControlZone(e)) return;
+        downX = e.clientX;
+        downY = e.clientY;
         lastX = e.clientX;
         lastY = e.clientY;
-        wrapper.style.cursor = "grabbing";
-        e.preventDefault();
+        moved = false;
+        if (state.scale > ZOOM_MIN) {
+          dragging = true;
+          wrapper.style.cursor = "grabbing";
+          e.preventDefault();
+        }
       };
       const onMouseMove = (e: MouseEvent) => {
+        if (Math.hypot(e.clientX - downX, e.clientY - downY) > 5) moved = true;
         if (!dragging) return;
         state.tx += e.clientX - lastX;
         state.ty += e.clientY - lastY;
         lastX = e.clientX;
         lastY = e.clientY;
-        apply();
+        apply(false);
       };
       const onMouseUp = () => {
         if (!dragging) return;
         dragging = false;
-        apply();
+        apply(false);
+      };
+      const onClick = (e: MouseEvent) => {
+        if (e.button !== 0 || moved || isControlZone(e)) return;
+        // 拦截原生 <video> 单击暂停/播放，专心做局部放大/还原
+        e.preventDefault();
+        e.stopPropagation();
+        if (state.scale <= ZOOM_MIN + 0.05) {
+          const rect = wrapper.getBoundingClientRect();
+          const px = e.clientX - rect.left - rect.width / 2;
+          const py = e.clientY - rect.top - rect.height / 2;
+          state.scale = 3;
+          state.tx = -px * state.scale;
+          state.ty = -py * state.scale;
+        } else {
+          state.scale = 1;
+          state.tx = 0;
+          state.ty = 0;
+        }
+        apply(true);
       };
       const onDblClick = (e: MouseEvent) => {
-        if (!e.shiftKey && state.scale === ZOOM_MIN) return;
+        if (isControlZone(e)) return;
         state.scale = 1;
         state.tx = 0;
         state.ty = 0;
-        apply();
+        apply(true);
       };
 
       wrapper.addEventListener("wheel", onWheel, { passive: false });
       wrapper.addEventListener("mousedown", onMouseDown);
       window.addEventListener("mousemove", onMouseMove);
       window.addEventListener("mouseup", onMouseUp);
+      wrapper.addEventListener("click", onClick, true);
       wrapper.addEventListener("dblclick", onDblClick);
 
       cleanups.push(() => {
@@ -1118,7 +1178,9 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
         wrapper.removeEventListener("mousedown", onMouseDown);
         window.removeEventListener("mousemove", onMouseMove);
         window.removeEventListener("mouseup", onMouseUp);
+        wrapper.removeEventListener("click", onClick, true);
         wrapper.removeEventListener("dblclick", onDblClick);
+        video.style.transition = "";
         video.style.transform = "";
         wrapper.style.cursor = "";
       });
@@ -1404,7 +1466,10 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
     ) : null}
     <div
       className={fill && !floating ? "ws-videos" : undefined}
-      onMouseEnter={floating ? () => setFltHover(true) : undefined}
+      onMouseMove={floating ? (e) => {
+        const nearTop = e.clientY <= e.currentTarget.getBoundingClientRect().top + 38;
+        setFltHover((cur) => (cur === nearTop ? cur : nearTop));
+      } : undefined}
       onMouseLeave={floating ? () => setFltHover(false) : undefined}
       style={
         floating
@@ -1442,17 +1507,17 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
             display: "flex", alignItems: "center", gap: 4, padding: "3px 6px",
             cursor: flt.locked ? "default" : "move", userSelect: "none", color: "#fff", fontSize: 12,
             background: "linear-gradient(rgba(0,0,0,.72), rgba(0,0,0,0))",
-            opacity: fltHover ? 1 : 0, transition: "opacity .15s",
+            opacity: fltHover ? 1 : 0, pointerEvents: fltHover ? "auto" : "none", transition: "opacity .15s",
           }}
         >
           {videos.length > 1 && (
             <div onMouseDown={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()} style={{ display: "flex", gap: 2 }}>
-              {[{ key: null as string | null, text: "全部" }, ...videos.map((v) => ({ key: v.label as string | null, text: v.label }))].map((o) => {
-                const on = (o.key ?? null) === (soloIdx >= 0 ? flt.solo : null);
+              {[{ key: null as string | null, text: "全部" }, ...videos.map((v) => ({ key: v.label as string | null, text: v.blank ? `${v.label}·${v.blank}` : v.label }))].map((o) => {
+                const on = (o.key ?? null) === (soloIdx >= 0 ? savedSoloForSig : null);
                 return (
                   <Tooltip key={o.text} title={o.key ? `只看 ${o.key}，放大铺满浮窗（别的几路后台照常同步）` : "几路并排看"}>
                     <span
-                      onClick={() => setFlt({ solo: o.key })}
+                      onClick={() => pickSolo(o.key)}
                       style={{ cursor: "pointer", padding: "0 6px", borderRadius: 3, fontSize: 12, lineHeight: "20px", whiteSpace: "nowrap", flexShrink: 0,
                         background: on ? "rgba(146,84,222,.9)" : "rgba(255,255,255,.16)", color: "#fff" }}
                     >
@@ -1541,11 +1606,22 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
                   : { flex: "1 1 420px", minWidth: 380 }
               }
             >
-              {!fill && <Typography.Text type="secondary">{v.label}</Typography.Text>}
+              {!fill && <Typography.Text type="secondary">{v.label}{v.blank && <span style={BLANK_BADGE}>{v.blank}</span>}</Typography.Text>}
+              {fill && v.blank && (
+                <Tooltip title="黑屏检测：这一路抽帧看到的是黑屏（摄像头没拿到画面），看别的视角或者只看 IMU">
+                  <span style={{ ...BLANK_BADGE, position: "absolute", top: 4, left: 4, zIndex: 3, marginLeft: 0 }}>{v.label} {v.blank}</span>
+                </Tooltip>
+              )}
               <div
                 ref={(el) => {
                   wrapperRefs.current[i] = el;
                 }}
+                onMouseMove={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const nearBottom = e.clientY >= rect.bottom - 52;
+                  setHoverVidIdx((cur) => (nearBottom ? i : cur === i ? null : cur));
+                }}
+                onMouseLeave={() => setHoverVidIdx((cur) => (cur === i ? null : cur))}
                 style={
                   fsIdx === i
                     ? { width: "100%", height: "100%", display: "flex", overflow: "hidden", position: "relative", background: "#000" }
@@ -1568,7 +1644,7 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
                   // 就是跨源了。夜视要把画面画到 canvas 上读亮度，不声明 anonymous 的话
                   // canvas 会被当成"脏了"，getImageData 直接抛错
                   crossOrigin="anonymous"
-                  controls
+                  controls={hoverVidIdx === i}
                   controlsList="nofullscreen"
                   preload="auto"
                   style={{
@@ -1652,7 +1728,7 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
                           fontWeight: j === i ? 600 : 400,
                         }}
                       >
-                        {vv.label}
+                        {vv.label}{vv.blank && <span style={BLANK_BADGE}>{vv.blank}</span>}
                       </button>
                     ))}
                   </div>
@@ -1727,7 +1803,7 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
                         }}
                       >▶</button>
                       <span style={{ color: "#aaa", fontSize: 11, marginLeft: 4 }}>倍速</span>
-                      {[0.25, 0.5, 1, 1.5, 2, 4].map((r) => (
+                      {SPEED_OPTIONS.map((r) => (
                         <button
                           key={r}
                           type="button"
@@ -1928,19 +2004,23 @@ export default function SyncedVideoGroup({ videos, bus, fps, fill, controlsPorta
         })}
       </div>
       {floating &&
-        // 浮窗四条边、四个角都能拖着改大小（锁住时不响应）
+        // 浮窗四条边、四个角都能自由拖着改大小（zIndex 高于标题栏与视频，右下角带可见拖拽角标）
         ([
-          ["n", { top: 0, left: 12, right: 12, height: 5, cursor: "ns-resize" }],
-          ["s", { bottom: 0, left: 12, right: 12, height: 5, cursor: "ns-resize" }],
-          ["w", { left: 0, top: 12, bottom: 12, width: 5, cursor: "ew-resize" }],
-          ["e", { right: 0, top: 12, bottom: 12, width: 5, cursor: "ew-resize" }],
-          ["nw", { left: 0, top: 0, width: 12, height: 12, cursor: "nwse-resize" }],
-          ["ne", { right: 0, top: 0, width: 12, height: 12, cursor: "nesw-resize" }],
-          ["sw", { left: 0, bottom: 0, width: 12, height: 12, cursor: "nesw-resize" }],
-          ["se", { right: 0, bottom: 0, width: 12, height: 12, cursor: "nwse-resize" }],
+          ["n", { top: 0, left: 16, right: 16, height: 8, cursor: "ns-resize" }],
+          ["s", { bottom: 0, left: 16, right: 16, height: 8, cursor: "ns-resize" }],
+          ["w", { left: 0, top: 16, bottom: 16, width: 8, cursor: "ew-resize" }],
+          ["e", { right: 0, top: 16, bottom: 16, width: 8, cursor: "ew-resize" }],
+          ["nw", { left: 0, top: 0, width: 16, height: 16, cursor: "nwse-resize" }],
+          ["ne", { right: 0, top: 0, width: 16, height: 16, cursor: "nesw-resize" }],
+          ["sw", { left: 0, bottom: 0, width: 16, height: 16, cursor: "nesw-resize" }],
+          ["se", {
+            right: 0, bottom: 0, width: 18, height: 18, cursor: "nwse-resize",
+            background: flt.locked ? "none" : "linear-gradient(135deg, transparent 50%, rgba(255,255,255,0.45) 50%)",
+            borderBottomRightRadius: 6,
+          }],
         ] as [string, React.CSSProperties][]).map(([k, st]) => (
           <div key={k} onMouseDown={(e) => fltDrag(e, k)}
-            style={{ position: "absolute", zIndex: 5, ...st, cursor: flt.locked ? "default" : st.cursor }} />
+            style={{ position: "absolute", zIndex: 40, ...st, cursor: flt.locked ? "default" : st.cursor }} />
         ))}
       {fill && !floating && (
         // 三路视频是一整块区域，拖这个把手改这块区域的高度，视频跟着自适应铺满；

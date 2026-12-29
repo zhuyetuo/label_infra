@@ -14,7 +14,7 @@ from datetime import datetime
 import json
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -38,8 +38,15 @@ from app.services.training_export_service import (
     export_dataset,
     list_datasets,
     label_stats,
+    load_checked_keys,
+    load_checked_meta,
+    dirty_reason_of,
+    load_global_checked,
+    update_global_checked,
     read_segments,
     read_task_ids,
+    remove_segments_from_dataset,
+    set_checked_keys,
 )
 
 router = APIRouter(
@@ -136,6 +143,8 @@ class DatasetExportIn(BaseModel):
     dry_run: bool = False
     # 从数据池挑（scope=pool）时常用的几个筛选：只要这几只狗 / 这几种原始采样率 / 这几个类别（含细类）
     dog_ids: list[int] | None = None
+    sites: list[str] | None = None
+    dog_sizes: list[str] | None = None
     sample_hz: list[float] | None = None
     # 只导不短于这么多秒的片段
     min_seg_sec: float | None = None
@@ -163,7 +172,7 @@ async def create_dataset(body: DatasetExportIn, db: AsyncSession = Depends(get_d
             reduce_labels=body.reduce_labels, reduce_factor=body.reduce_factor,
             reduce_targets=body.reduce_targets,
             dry_run=body.dry_run,
-            dog_ids=body.dog_ids, sample_hz=body.sample_hz, only_labels=body.label_names, min_seg_sec=body.min_seg_sec,
+            dog_ids=body.dog_ids, sites=body.sites, dog_sizes=body.dog_sizes, sample_hz=body.sample_hz, only_labels=body.label_names, min_seg_sec=body.min_seg_sec,
         )
     except TrainingExportError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
@@ -278,8 +287,236 @@ async def dataset_segments(name: str, limit: int = 5000, db: AsyncSession = Depe
             r["seg_status"] = best.seg_status
             r["pool_state"] = best.pool_state
             counts[state] += 1
+    # 补充每条片段的狗名 / 体型 / 场地，以及数据集级抽检打勾状态
+    codes = {r["sample_code"] for r in data["rows"] if r.get("sample_code")}
+    smp_by_code: dict[str, Sample] = {}
+    if codes:
+        srows = (await db.execute(select(Sample).where(Sample.sample_code.in_(codes)))).scalars().all()
+        smp_by_code = {s.sample_code: s for s in srows}
+    resolve_dog, _ = await data_pool.load_dog_resolver(db)
+    site_labels = {"bolangwang": "狗场·佛山博朗旺", "yingpeng": "公司影棚", "shenzhen": "狗场·深圳雷诺"}
+    from app.models.model_test import ModelTestItem, ModelTestSet
+
+    checked_set = await asyncio.to_thread(load_checked_keys, name)
+    local_meta = await asyncio.to_thread(load_checked_meta, name)
+    g_checked = await asyncio.to_thread(load_global_checked)
+    g_keys = g_checked.get("keys") or {}
+    g_iids = g_checked.get("item_ids") or {}
+
+    # 同时查测试集里已经核对过的窗口（checked_at IS NOT NULL），实现测试集↔训练集全局互通
+    sample_ids = [s.id for s in smp_by_code.values()]
+    ts_checked_by_sample: dict[int, list[tuple[int | None, int | None, str, str | None, str | None]]] = {}
+    if sample_ids:
+        ts_rows = (await db.execute(
+            select(
+                ModelTestItem.sample_id, ModelTestItem.start_ms, ModelTestItem.end_ms,
+                ModelTestSet.name, ModelTestItem.checked_by, ModelTestItem.checked_at,
+            )
+            .join(ModelTestSet, ModelTestSet.id == ModelTestItem.set_id)
+            .where(ModelTestItem.sample_id.in_(sample_ids), ModelTestItem.checked_at.isnot(None))
+        )).all()
+        ts_uids = {uid for _, _, _, _, uid, _ in ts_rows if uid is not None}
+        ts_unames: dict[int, str] = {}
+        if ts_uids:
+            ts_unames = {
+                uid: (dn or un)
+                for uid, dn, un in (await db.execute(
+                    select(User.id, User.display_name, User.username).where(User.id.in_(ts_uids))
+                )).all()
+            }
+        for sid, ws, we, sname, cuid, cat in ts_rows:
+            ts_checked_by_sample.setdefault(int(sid), []).append((
+                ws, we, sname,
+                ts_unames.get(cuid) if cuid is not None else None,
+                cat.isoformat(timespec="minutes") if cat else None,
+            ))
+
+    n_checked_total = 0
+    for r in data["rows"]:
+        smp = smp_by_code.get(r.get("sample_code") or "")
+        if smp is not None:
+            sk, dog = resolve_dog(smp)
+            r["site_name"] = site_labels.get(sk or "", dog.site if dog else None)
+            r["dog_name"] = dog.name if dog else None
+            r["dog_size"] = dog.size if dog else None
+        else:
+            r["site_name"] = None
+            r["dog_name"] = None
+            r["dog_size"] = None
+
+        skey = r.get("seg_key")
+        iid = r.get("item_id")
+        if skey in checked_set:
+            lm = local_meta.get(skey) or g_keys.get(skey) or (g_iids.get(str(iid)) if iid is not None else None) or {}
+            r["checked"] = True
+            r["checked_scope"] = "local"
+            r["checked_source"] = name
+            r["checked_by_name"] = lm.get("by")
+            r["checked_at"] = lm.get("at")
+            n_checked_total += 1
+        else:
+            g_hit = (g_iids.get(str(iid)) if iid is not None else None) or g_keys.get(skey)
+            if g_hit:
+                r["checked"] = True
+                r["checked_scope"] = "global"
+                r["checked_source"] = g_hit.get("source") or "其他数据集"
+                r["checked_by_name"] = g_hit.get("by")
+                r["checked_at"] = g_hit.get("at")
+                n_checked_total += 1
+            else:
+                # 检查是否落在测试集已核对窗口内
+                ts_hit = None
+                if smp is not None and smp.id in ts_checked_by_sample:
+                    sa, sb = r.get("start_ms"), r.get("end_ms")
+                    for ws, we, sname, cname, cat in ts_checked_by_sample[smp.id]:
+                        if ws is None or we is None or sa is None or sb is None or min(sb, we) - max(sa, ws) > 0:
+                            ts_hit = (f"测试集:{sname}", cname, cat)
+                            break
+                if ts_hit:
+                    r["checked"] = True
+                    r["checked_scope"] = "global"
+                    r["checked_source"] = ts_hit[0]
+                    r["checked_by_name"] = ts_hit[1]
+                    r["checked_at"] = ts_hit[2]
+                    n_checked_total += 1
+                else:
+                    r["checked"] = False
+                    r["checked_scope"] = None
+                    r["checked_source"] = None
+                    r["checked_by_name"] = None
+                    r["checked_at"] = None
+
+    n_dirty_total = 0
+    for r in data["rows"]:
+        dr, dl = dirty_reason_of(r.get("label"), r.get("seconds"))
+        r["dirty_reason"] = dr
+        r["dirty_level"] = dl
+        if dr:
+            n_dirty_total += 1
+    data["n_dirty"] = n_dirty_total
     data["state_counts"] = counts
+    data["n_checked"] = n_checked_total
+    data["global_checked_item_ids"] = [int(k) for k in g_iids.keys() if str(k).isdigit()]
     return ok(data)
+
+
+class SegmentKeysIn(BaseModel):
+    keys: list[str] = Field(..., min_length=1)
+    checked: bool = True
+    item_ids: list[int] | None = None
+
+
+
+
+class GlobalCheckItemsIn(BaseModel):
+    item_ids: list[int] = Field(..., min_length=1)
+    checked: bool = True
+    source: str = "工作台抽检"
+
+
+@router.post("/global-check-items")
+async def global_check_items(body: GlobalCheckItemsIn, user: User = Depends(get_current_user)):
+    """把非本集片段也记入全局已核对索引，方便在别的数据集直接复用「✓ 全局已核」。"""
+    await asyncio.to_thread(update_global_checked, body.source, [], body.checked, body.item_ids, user.id, user.display_name or user.username)
+    return ok({"count": len(body.item_ids)})
+
+
+@router.post("/datasets/{name}/check-segments")
+async def dataset_check_segments(name: str, body: SegmentKeysIn,
+                                 user: User = Depends(get_current_user)):
+    """标记或取消数据集片段的「已抽检/已核对」状态（同步写入本集 review.json 和全局 _global_checked.json）。"""
+    try:
+        n_checked = await asyncio.to_thread(set_checked_keys, name, body.keys, body.checked, body.item_ids, user.id, user.display_name or user.username)
+    except TrainingExportError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return ok({"n_checked": n_checked})
+
+
+class RemoveSegmentsIn(BaseModel):
+    keys: list[str] = Field(..., min_length=1)
+
+
+
+
+@router.post("/datasets/{name}/sync-conflicts")
+async def dataset_sync_conflicts(name: str, db: AsyncSession = Depends(get_db),
+                                 user: User = Depends(get_current_user)):
+    """核对 meta.json 里的类别冲突在当前数据库标注中是否已经修掉，修掉的自动从冲突清单移除并记住。"""
+    import os
+    from app.core.config import settings
+    from app.services.training_export_service import TRAIN_DIR, _NAME_RE
+
+    if not _NAME_RE.match(name):
+        raise HTTPException(status_code=400, detail="数据集名不合法")
+    mp = os.path.join(settings.nas_root, TRAIN_DIR, name, "meta.json")
+    if not os.path.isfile(mp):
+        raise HTTPException(status_code=404, detail="数据集不存在")
+    with open(mp, encoding="utf-8") as f:
+        meta = json.load(f)
+
+    conflicts = meta.get("conflicts") or []
+    if not conflicts:
+        return ok({"resolved": 0, "remaining": 0})
+
+    task_ids = list({int(c["task_id"]) for c in conflicts if c.get("task_id") is not None})
+    ann_by_task: dict[int, list[tuple[int, int, str]]] = {}
+    if task_ids:
+        rows = (await db.execute(
+            select(AnnotationLabelItem, AnnotationRecord.task_id, LabelDefinition.display_name)
+            .join(AnnotationRecord, AnnotationRecord.id == AnnotationLabelItem.annotation_record_id)
+            .join(Task, and_(Task.id == AnnotationRecord.task_id, Task.round_no == AnnotationRecord.round_no))
+            .join(LabelDefinition, LabelDefinition.id == AnnotationLabelItem.label_id)
+            .where(AnnotationRecord.task_id.in_(task_ids))
+        )).all()
+        for it, tid, lname in rows:
+            if getattr(it, "uncertain", False):
+                continue
+            ann_by_task.setdefault(int(tid), []).append((int(it.start_time_ms), int(it.end_time_ms), lname or ""))
+
+    kept = []
+    resolved = 0
+    for c in conflicts:
+        tid = c.get("task_id")
+        la, lb = c.get("label_a") or "", c.get("label_b") or ""
+        cs, ce = int(c.get("start_ms") or 0), int(c.get("end_ms") or 0)
+        segs = ann_by_task.get(int(tid), []) if tid is not None else []
+        # 检查这两个类别在该冲突时间段内是否仍然存在重叠 (>=200ms)
+        a_segs = [(a, b) for a, b, ln in segs if ln == la and min(b, ce + 2000) > max(a, cs - 2000)]
+        b_segs = [(a, b) for a, b, ln in segs if ln == lb and min(b, ce + 2000) > max(a, cs - 2000)]
+        still_conflict = False
+        for a1, b1 in a_segs:
+            for a2, b2 in b_segs:
+                if min(b1, b2) - max(a1, a2) >= 200:
+                    still_conflict = True
+                    break
+            if still_conflict:
+                break
+        if still_conflict:
+            kept.append(c)
+        else:
+            resolved += 1
+
+    if resolved > 0:
+        meta["conflicts"] = kept
+        meta["n_label_conflicts"] = len(kept)
+        meta["label_conflict_excluded_sec"] = round(sum(float(c.get("seconds") or 0) for c in kept), 2)
+        tmp = mp + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, mp)
+
+    return ok({"resolved": resolved, "remaining": len(kept)})
+
+
+@router.post("/datasets/{name}/remove-segments")
+async def dataset_remove_segments(name: str, body: RemoveSegmentsIn,
+                                  user: User = Depends(get_current_user)):
+    """直接从已导出的训练数据集里拿掉脏片段，并实时重算 meta.json。"""
+    try:
+        res = await asyncio.to_thread(remove_segments_from_dataset, name, body.keys)
+    except TrainingExportError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return ok(res)
 
 
 @router.get("/datasets/{name}/check")
@@ -784,3 +1021,59 @@ async def train_callback(algo_job_id: int, body: dict, db: AsyncSession = Depend
     _apply_status(row, body)
     await db.commit()
     return ok(None)
+
+
+@router.get("/class-eda")
+async def get_class_physics_eda(
+    datasets: str = Query(..., description="逗号分隔的训练数据集名称"),
+    max_per_class: int = Query(60, ge=10, le=150),
+    refresh: bool = Query(False),
+):
+    from app.services.class_eda_service import compute_class_eda
+    names = [x.strip() for x in datasets.split(",") if x.strip()]
+    try:
+        res = await asyncio.to_thread(compute_class_eda, names, max_per_class, refresh)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return ok(res)
+
+
+class GateFeedbackIn(BaseModel):
+    item_key: str
+    verdict: str
+    note: str = ""
+
+
+class GateConfigIn(BaseModel):
+    small: dict
+    medlarge: dict
+
+
+@router.get("/gate-tuner/items")
+async def get_gate_tuner_items(
+    sources: str = Query("set:23,set:24,set:31,set:32"),
+    refresh: bool = Query(False),
+    studio_only: bool = Query(True),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.services.gate_tuner_service import get_tuner_bundle
+    src_list = [x.strip() for x in sources.split(",") if x.strip()]
+    return ok(await get_tuner_bundle(db, src_list, refresh=refresh, studio_only=studio_only))
+
+
+@router.post("/gate-tuner/feedback")
+async def post_gate_tuner_feedback(body: GateFeedbackIn):
+    from app.services.gate_tuner_service import save_feedback
+    return ok(save_feedback(body.item_key, body.verdict, body.note))
+
+
+@router.get("/gate-tuner/config")
+async def get_gate_tuner_config():
+    from app.services.gate_tuner_service import load_live_config
+    return ok(load_live_config())
+
+
+@router.put("/gate-tuner/config")
+async def put_gate_tuner_config(body: GateConfigIn):
+    from app.services.gate_tuner_service import save_live_config
+    return ok(save_live_config({"small": body.small, "medlarge": body.medlarge}))

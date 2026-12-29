@@ -20,6 +20,8 @@ export class TimeBus {
   private speed = 1;
   private speedHandler: ((rate: number) => void) | null = null;
   private speedListeners: ((rate: number) => void)[] = [];
+  private playing = false;
+  private playingListeners: ((playing: boolean) => void)[] = [];
 
   onTime(cb: (sec: number) => void): () => void {
     this.timeListeners.push(cb);
@@ -143,6 +145,23 @@ export class TimeBus {
     this.speedListeners.push(cb);
     return () => {
       this.speedListeners = this.speedListeners.filter((c) => c !== cb);
+    };
+  }
+
+  getPlaying(): boolean {
+    return this.playing;
+  }
+
+  reportPlaying(p: boolean): void {
+    if (this.playing === p) return;
+    this.playing = p;
+    for (const cb of this.playingListeners) cb(p);
+  }
+
+  onPlayingChange(cb: (playing: boolean) => void): () => void {
+    this.playingListeners.push(cb);
+    return () => {
+      this.playingListeners = this.playingListeners.filter((c) => c !== cb);
     };
   }
 }

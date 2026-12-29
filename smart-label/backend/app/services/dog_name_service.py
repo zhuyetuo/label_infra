@@ -332,6 +332,20 @@ def dog_label_of(sample_code: str | None, dog_name: str | None, mapping: dict[st
     return dog_label(sample_code, mapping, site_map, path)
 
 
+_SAMPLE_DATE_RE = re.compile(r"(202\d)[-_]?(0[1-9]|1[0-2])[-_]?(0[1-9]|[12]\d|3[01])")
+
+
+def _date_from_sample(sample_code: str | None, path: str | None = None) -> str | None:
+    """从样本编号或路径提取 YYYY-MM-DD（用于按换狗日期匹配历史狗名）。"""
+    for s in (sample_code, path):
+        if not s:
+            continue
+        m = _SAMPLE_DATE_RE.search(s)
+        if m:
+            return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    return None
+
+
 def dog_label(sample_code: str | None, mapping: dict[str, str],
               site_map: dict[tuple[str, str], str] | None = None,
               path: str | None = None) -> str | None:
@@ -344,7 +358,10 @@ def dog_label(sample_code: str | None, mapping: dict[str, str],
     if imu is None:
         return None
     site = site_layout.site_of(sample_code, path) if site_map else None
-    name = (site_map or {}).get((site, imu)) if site else None
+    d_str = _date_from_sample(sample_code, path)
+    name = dated_dog_name_for_imu(imu, d_str, site) if d_str else None
+    if not name:
+        name = (site_map or {}).get((site, imu)) if site else None
     name = name or mapping.get(imu)
     return f"{name}（{imu}）" if name else imu
 
@@ -369,7 +386,8 @@ async def sample_dog_id(db, sample_code: str | None, dog_id: int | None,
     idx = idx or await dog_index(db)
     profiles = profiles or await dog_profiles(db)
     site = site_layout.site_of(sample_code, path)
-    name = idx.name(imu, site)
+    d_str = _date_from_sample(sample_code, path)
+    name = (dated_dog_name_for_imu(imu, d_str, site) if d_str else None) or idx.name(imu, site)
     if not name:
         return None
     return (profiles.get((site, name)) or profiles.get((None, name)) or {}).get("dog_id")

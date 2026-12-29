@@ -141,7 +141,8 @@ async def reload() -> dict:
 
 async def infer_batch(items: list[dict], model: str, post_mode: str = EDGE_DEFAULT_POST,
                       labels: list[str] | None = None,
-                      min_windows: int = 1, max_gap: int = 2) -> list[dict]:
+                      min_windows: int = 1, max_gap: int = 2,
+                      extra: dict | None = None) -> list[dict]:
     """一批文件发过去，返回跟 items 一一对应的
     [{sample_id, path, ok, error, result}]，result 结构跟 algo_service 的 /infer 一样。
 
@@ -155,6 +156,10 @@ async def infer_batch(items: list[dict], model: str, post_mode: str = EDGE_DEFAU
     }
     if labels:
         payload["labels"] = labels
+    # 按传感器的动作门限 / 短静止保持（gate_notworn_g / gate_still_g / nw_still_hold_s），None 的不发
+    for k, v in (extra or {}).items():
+        if v is not None:
+            payload[k] = v
     try:
         async with httpx.AsyncClient(timeout=settings.algo_infer_batch_timeout_sec) as client:
             resp = await client.post(url, json=payload)

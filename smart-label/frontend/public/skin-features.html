@@ -1,0 +1,1198 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>皮肤评估 ML 版 · 算法特征说明 &amp; 算法产品设计</title>
+<style>
+:root{
+  --bg:#0d1017; --card:#141923; --card2:#181e2c; --line:#242c3d;
+  --text:#e8edf7; --muted:#9aa5ba; --dim:#6c778e;
+  --cyan:#5fd0c4; --blue:#6ea8fe; --purple:#a78bfa;
+  --green:#34d399; --amber:#fbbf24; --red:#f87171;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+.wrap{max-width:1080px;margin:0 auto;padding:28px 24px 64px}
+.topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px;flex-wrap:wrap}
+.nav-left{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.brand{font-size:13px;color:var(--cyan);font-weight:600;letter-spacing:.3px}
+.tabs{display:inline-flex;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:3px;gap:4px}
+.tab-btn{background:transparent;border:none;color:var(--muted);padding:6px 14px;border-radius:7px;font-size:13px;font-weight:600;cursor:pointer;transition:all .15s}
+.tab-btn:hover{color:var(--text)}
+.tab-btn.active{background:rgba(95,208,196,.16);color:var(--cyan);box-shadow:inset 0 0 0 1px rgba(95,208,196,.35)}
+.copy-btn{background:var(--card2);border:1px solid var(--line);color:var(--text);padding:6px 13px;border-radius:8px;font-size:12.5px;cursor:pointer}
+.copy-btn:hover{border-color:var(--cyan);color:var(--cyan)}
+h1{font-size:28px;line-height:1.3;margin:0 0 8px;font-weight:700}
+.lead{color:var(--muted);font-size:14.5px;margin:0 0 22px}
+h2{font-size:19px;margin:34px 0 14px;padding-left:11px;border-left:3px solid var(--cyan);font-weight:650}
+.muted{color:var(--muted);font-size:13.5px}
+.pane{display:none}
+.pane.active{display:block}
+.pipe{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin:14px 0 18px}
+.pstep{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:13px 12px}
+.phead{display:flex;align-items:center;gap:7px;margin-bottom:6px;font-weight:650;font-size:13.5px}
+.pnum{width:20px;height:20px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:#0b1018;flex-shrink:0}
+.pstep p{margin:0;font-size:12.5px;color:var(--muted);line-height:1.55}
+.tiers{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:12px 0 18px}
+.tier{background:var(--card);border:1px solid var(--line);border-top:3px solid var(--line);border-radius:10px;padding:14px 16px}
+.tier.s0{border-top-color:var(--green)} .tier.s1{border-top-color:var(--amber)} .tier.s2{border-top-color:var(--red)}
+.tier h3{margin:0 0 6px;font-size:15px}
+.tier p{margin:0;font-size:13px;color:var(--muted)}
+.grp-title{display:flex;align-items:center;gap:10px;margin:20px 0 8px;font-size:15px;font-weight:650}
+.pill{font-size:11.5px;padding:2px 9px;border-radius:99px;font-weight:600}
+.pill.core{background:rgba(95,208,196,.15);color:var(--cyan);border:1px solid rgba(95,208,196,.35)}
+.pill.int{background:rgba(251,191,36,.14);color:var(--amber);border:1px solid rgba(251,191,36,.35)}
+.pill.trd{background:rgba(167,139,250,.15);color:var(--purple);border:1px solid rgba(167,139,250,.35)}
+.pill.qual{background:rgba(110,168,254,.15);color:var(--blue);border:1px solid rgba(110,168,254,.35)}
+table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden;margin-bottom:14px}
+th,td{padding:10px 12px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top;font-size:13.5px}
+th{background:var(--card2);color:var(--muted);font-weight:600;font-size:12.5px}
+tr:last-child td{border-bottom:none}
+code{background:rgba(255,255,255,.06);padding:1px 6px;border-radius:5px;font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#c7d2fe}
+.bars{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:14px 0}
+.bar-card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:15px 16px}
+.bar-card h3{margin:0 0 10px;font-size:14.5px;color:var(--text)}
+.bar-row{display:grid;grid-template-columns:138px 1fr 48px;align-items:center;gap:8px;margin:7px 0;font-size:12.5px}
+.bar-track{height:8px;background:#1f2736;border-radius:99px;overflow:hidden}
+.bar-fill{height:100%;border-radius:99px;background:linear-gradient(90deg,var(--cyan),var(--blue))}
+.bar-fill.warm{background:linear-gradient(90deg,var(--amber),var(--red))}
+.bar-val{text-align:right;color:var(--muted);font-variant-numeric:tabular-nums}
+.note{background:rgba(95,208,196,.08);border:1px solid rgba(95,208,196,.25);border-radius:10px;padding:12px 15px;font-size:13.5px;color:#d6f5f1;margin:14px 0}
+.warn{background:rgba(251,191,36,.08);border:1px solid rgba(251,191,36,.28);border-radius:10px;padding:12px 15px;font-size:13.5px;color:#fde68a;margin:14px 0}
+.rules{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:12px 0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+.card h3{margin:0 0 6px;font-size:14.5px}
+.card p{margin:0;font-size:13px;color:var(--muted)}
+.timeline{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:14px 0}
+.tcard{background:var(--card);border:1px solid var(--line);border-top:3px solid var(--cyan);border-radius:10px;padding:15px 16px}
+.tcard.d1{border-top-color:var(--blue)}
+.tcard.d3{border-top-color:var(--cyan)}
+.tcard.d7{border-top-color:var(--purple)}
+.tcard .day-tag{font-size:12px;font-weight:700;letter-spacing:.4px;margin-bottom:4px}
+.tcard.d1 .day-tag{color:var(--blue)}
+.tcard.d3 .day-tag{color:var(--cyan)}
+.tcard.d7 .day-tag{color:var(--purple)}
+.tcard h3{margin:0 0 8px;font-size:15px}
+.tcard ul{margin:0;padding-left:18px;font-size:13px;color:var(--muted);line-height:1.65}
+.tag-s0{color:var(--green);font-weight:600}
+.tag-s1{color:var(--amber);font-weight:600}
+.tag-s2{color:var(--red);font-weight:600}
+.sim-presets{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:14px 0}
+.preset-btn{background:var(--card);border:1px solid var(--line);border-radius:9px;padding:10px 11px;text-align:left;cursor:pointer;color:var(--text);transition:all .15s}
+.preset-btn:hover{border-color:var(--cyan)}
+.preset-btn.active{background:rgba(95,208,196,.12);border-color:var(--cyan)}
+.preset-btn .pt{font-size:13px;font-weight:650;margin-bottom:3px;display:block}
+.preset-btn .pd{font-size:11.5px;color:var(--muted);line-height:1.4;display:block}
+.sim-controls{display:flex;flex-wrap:wrap;gap:12px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin:12px 0}
+.ctrl{display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--muted)}
+.ctrl select,.ctrl button{background:var(--card2);border:1px solid var(--line);color:var(--text);border-radius:6px;padding:4px 8px;font-size:12.5px;cursor:pointer}
+.ctrl button:hover{border-color:var(--cyan);color:var(--cyan)}
+.kpi-grid{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin:12px 0}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 13px}
+.kpi .kv{font-size:22px;font-weight:700;line-height:1.2}
+.kpi .kl{font-size:12px;color:var(--muted);margin-top:3px}
+.strip-box{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin:12px 0}
+.strip-row{margin:10px 0}
+.strip-lbl{display:flex;justify-content:space-between;font-size:12.5px;color:var(--muted);margin-bottom:5px}
+.strip-cells{display:grid;grid-template-columns:repeat(365,1fr);gap:0;height:18px;border-radius:4px;overflow:hidden;background:#1a2030}
+.strip-cells.push-row{height:12px;background:transparent}
+.scratch-chart{display:grid;grid-template-columns:repeat(365,1fr);align-items:end;height:52px;background:#111622;border:1px solid var(--line);border-radius:5px;padding:3px 2px 0;overflow:hidden}
+.sbar{position:relative;height:100%;display:flex;flex-direction:column;justify-content:flex-end;cursor:pointer}
+.sbar-tot{width:100%;border-radius:1px 1px 0 0;opacity:.85}
+.sbar-dn{position:absolute;bottom:0;left:0;right:0;background:#c084fc;border-radius:1px 1px 0 0;opacity:.92}
+.sc{height:100%;cursor:pointer}
+.sc.s0{background:#22c55e}
+.sc.s1{background:#f59e0b}
+.sc.s2{background:#ef4444}
+.sc.off{background:#374151}
+.sc.learn{background:#3b82f6}
+.sc.p-alert{background:#f87171}
+.sc.p-rec{background:#34d399}
+.sc.p-wk{background:#60a5fa}
+.sc.p-off{background:#9ca3af}
+.sc.p-none{background:transparent}
+.legend{display:flex;flex-wrap:wrap;gap:14px;font-size:12px;color:var(--muted);margin-top:8px}
+.lg-dot{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:middle}
+.day-inspect{background:var(--card2);border:1px solid var(--line);border-radius:8px;padding:10px 13px;font-size:13px;margin-top:10px;min-height:42px;color:var(--text)}
+.log-list{max-height:310px;overflow-y:auto;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:6px 0}
+.log-item{display:grid;grid-template-columns:76px 96px 1fr;gap:10px;padding:7px 14px;border-bottom:1px solid var(--line);font-size:13px;align-items:center}
+.log-item:last-child{border-bottom:none}
+.badge{display:inline-block;padding:1px 8px;border-radius:99px;font-size:11.5px;font-weight:600;text-align:center}
+.b-alert{background:rgba(248,113,113,.16);color:#fca5a5}
+.b-s1{background:rgba(251,191,36,.16);color:#fde68a}
+.b-rec{background:rgba(52,211,153,.16);color:#6ee7b7}
+.b-wk{background:rgba(96,165,250,.15);color:#93c5fd}
+.b-off{background:rgba(156,163,175,.16);color:#d1d5db}
+@media(max-width:860px){
+  .sim-presets,.kpi-grid{grid-template-columns:1fr 1fr}
+}
+@media(max-width:860px){
+  .pipe,.tiers,.bars,.rules,.timeline{grid-template-columns:1fr}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="nav-left">
+      <div class="brand">Smart-Label · 皮肤评估 ML 版（免登录只读）</div>
+      <div class="tabs" role="tablist">
+        <button class="tab-btn active" id="tab-features" onclick="switchTab('features')">📊 算法特征说明</button>
+        <button class="tab-btn" id="tab-product" onclick="switchTab('product')">🧭 算法产品设计</button>
+        <button class="tab-btn" id="tab-sim" onclick="switchTab('sim')">🧪 365天场景模拟器</button>
+      </div>
+    </div>
+    <button class="copy-btn" onclick="copyLink()">复制本页链接发给同事</button>
+  </div>
+
+  <!-- ==================== TAB 1: 算法特征说明 ==================== -->
+  <div id="pane-features" class="pane active">
+    <h1>皮肤评估算法是怎么判断「正常 / 轻度 / 重度」的？</h1>
+    <p class="lead">本页说明当前 <b>ML 版项圈皮肤评估</b> 的全部 19 维输入特征、每项特征的计算方式与业务含义，以及模型输出 S0 / S1 / S2 的完整决策链路。</p>
+
+    <h2>一、一句话看懂完整链路</h2>
+    <div class="pipe">
+      <div class="pstep"><div class="phead"><span class="pnum" style="background:var(--blue)">1</span>项圈采集</div><p>3 轴加速度传感器全天记录狗狗动作，无需人工干预</p></div>
+      <div class="pstep"><div class="phead"><span class="pnum" style="background:var(--green)">2</span>行为识别</div><p>端侧/云端 CNN 识别出每一段「抓挠」「活动」「静止」「未佩戴」</p></div>
+      <div class="pstep"><div class="phead"><span class="pnum" style="background:var(--amber)">3</span>聚合 19 维特征</div><p>按「每只狗 × 睡眠完整日」计算深睡抓挠、打断睡眠、强度、趋势、活力 MXACC 等 19 个指标</p></div>
+      <div class="pstep"><div class="phead"><span class="pnum" style="background:var(--purple)">4</span>ML 模型打分</div><p>XGBoost / GBDT / 三模型融合综合判别，输出 S0 / S1 / S2 概率</p></div>
+      <div class="pstep"><div class="phead"><span class="pnum" style="background:var(--cyan)">5</span>防抖输出</div><p>防单日抖动 + 佩戴时长兜底，生成稳定、可解释的每日皮肤档位</p></div>
+    </div>
+
+    <div class="tiers">
+      <div class="tier s0"><h3>S0 · 正常</h3><p>日常偶发抓挠处于健康犬基线内，夜间深睡安稳、无明显异常波动。</p></div>
+      <div class="tier s1"><h3>S1 · 轻度留意</h3><p>抓挠频次或夜间/静息打断开始抬头，建议持续观察皮肤与被毛状态。</p></div>
+      <div class="tier s2"><h3>S2 · 建议关注 / 就医</h3><p>频繁、持久或在凌晨深睡时反复痒醒抓挠，且多日持续，建议咨询兽医。</p></div>
+    </div>
+
+    <div class="note">
+      <b>统计周期（方案 A · 睡眠完整日）</b>：每日统计窗口为 <b>昨日 06:00 ～ 今日 06:00</b>（完整白天 + 完整一整夜 <code>22:00–次日 06:00</code>），早 08:30–09:00 推送日报。冷启动节奏、个体基线展示与推送策略请切换到顶部 <b>「🧭 算法产品设计」</b> 页签查看。
+    </div>
+
+    <h2>二、模型到底看了哪些特征？（5 个业务维度 · 共 19 维）</h2>
+    <p class="muted">模型不是简单地「数今天挠了几次就一刀切」，而是从 <b>深睡夜间</b>、<b>抓挠强度</b>、<b>个人与群体趋势</b>、<b>佩戴完整性</b> 4 个维度综合判断，最大程度抵抗白天玩耍/走路带来的误报。<b>注：各特征权重并非人工写死，而是由 ML 模型在兽医真值数据上自动学习分配，随后续补充数据重训会动态优化。</b></p>
+
+    <div class="grp-title"><span class="pill core">维度一 · 夜间与睡眠</span> 深睡与夜间特异特征</div>
+    <table>
+      <thead><tr><th style="width:18%">特征名</th><th style="width:20%">代码字段</th><th style="width:27%">怎么算的</th><th>为什么要看这个（业务含义）</th></tr></thead>
+      <tbody>
+        <tr><td><b>凌晨深睡抓挠</b></td><td><code>deep_night_rate</code></td><td>凌晨 00:00–05:00 每小时抓挠次数</td><td>白天狗跑跳玩耍极易触发误报，但凌晨深睡几乎不会“误玩耍”，此时抓挠基本都是真的痒醒。</td></tr>
+        <tr><td><b>夜间抓挠频率</b></td><td><code>zn_rate</code></td><td>完整夜间 22:00–次日 06:00 每小时抓挠次数</td><td>覆盖整晚休息时段，稳定区分健康犬与皮肤病犬。</td></tr>
+        <tr><td><b>静息态抓挠打断睡眠</b></td><td><code>rest_interrupted_rate</code></td><td><b>仅统计「抓挠」事件</b>：某次抓挠开始前，狗狗已连续静息/熟睡 ≥10 分钟（期间无持续 ≥30 秒的走动/玩耍；&lt;30 秒的翻身或起身微动不算醒），突然起来抓挠才记 1 次，再 ÷ 有效佩戴小时</td><td>模拟兽医“是否被痒醒”标准：<b>睡着睡着突然起来挠才算</b>（单纯睡醒走动不算，本来就醒着玩耍时顺手挠也不算），高度指向真实瘙痒。</td></tr>
+        <tr><td><b>夜间抓挠占比</b></td><td><code>night_ratio</code></td><td>夜间抓挠次数 ÷ 全天总抓挠次数</td><td>识别“只在白天疯玩触发误报”的健康狗——真皮肤病犬夜间占比通常显著偏高。</td></tr>
+      </tbody>
+    </table>
+
+    <div class="grp-title"><span class="pill int">维度二 · 强度与簇发</span> 抓挠强度、时长与簇发特征</div>
+    <table>
+      <thead><tr><th style="width:18%">特征名</th><th style="width:20%">代码字段</th><th style="width:27%">怎么算的</th><th>为什么要看这个（业务含义）</th></tr></thead>
+      <tbody>
+        <tr><td><b>每小时抓挠次数</b></td><td><code>scratch_per_h</code></td><td>全天抓挠总次数 ÷ 有效佩戴小时数</td><td>最基础的频次强度指标，按佩戴时长归一化以抵抗断联。</td></tr>
+        <tr><td><b>每小时抓挠秒数</b></td><td><code>dur_sec_per_h</code></td><td>全天抓挠总秒数 ÷ 有效佩戴小时数</td><td>反映单位时间内的累计抓挠负荷。</td></tr>
+        <tr><td><b>每日抓挠总秒数</b></td><td><code>sec_per_day</code></td><td><code>dur_sec_per_h × 24</code>（折算满天总秒数）</td><td>对齐行业标杆 Whistle 的每日抓挠总时长口径，直观衡量全天瘙痒负荷。</td></tr>
+        <tr><td><b>单次平均抓挠时长</b></td><td><code>avg_dur_sec</code></td><td>总抓挠时长 ÷ 总抓挠次数（秒）</td><td>真瘙痒常连续挠 5–15 秒以上；误报或正常随手挠一下往往只有 1–2 秒。</td></tr>
+        <tr><td><b>单次最长抓挠时长</b></td><td><code>max_dur_sec</code></td><td>当天最长一次连续抓挠的秒数</td><td>重度皮肤病犬常出现十几秒至几十秒的狂挠尖峰。</td></tr>
+        <tr><td><b>每小时簇发次数</b></td><td><code>cluster_per_h</code></td><td>间隔 ≤5 分钟连续多次抓挠记 1 簇，÷ 有效佩戴小时</td><td>痒得受不了时会“一阵一阵连着挠”，比零散偶发更有诊断意义。</td></tr>
+        <tr><td><b>簇发占比</b></td><td><code>burst_ratio</code></td><td>成簇抓挠次数 ÷ 总抓挠次数</td><td>区分“一阵猛挠（皮肤问题）”与“全天零星挠几下（正常行为）”。</td></tr>
+      </tbody>
+    </table>
+
+    <div class="grp-title"><span class="pill trd">维度三 · 趋势与基线</span> 趋势与双基线对比特征</div>
+    <table>
+      <thead><tr><th style="width:18%">特征名</th><th style="width:20%">代码字段</th><th style="width:27%">怎么算的</th><th>为什么要看这个（业务含义）</th></tr></thead>
+      <tbody>
+        <tr><td><b>3 天平滑抓挠频率</b></td><td><code>ema3_scratch_per_h</code></td><td>近 3 天每小时抓挠次数的指数滑动平均</td><td>压平单天偶发波动（比如今天洗澡/去草地玩），抓取稳定的多日趋势。</td></tr>
+        <tr><td><b>相对健康群体倍率</b></td><td><code>rel_pop_ratio</code></td><td>当天抓挠频率 ÷ 健康犬群体基准频率</td><td>解决“从第一天入库就已经在狂挠”的病犬（自身基线本来就高，需与健康群体对比）。</td></tr>
+        <tr><td><b>相对个人自身倍率</b></td><td><code>rel_count_ratio</code></td><td>当天抓挠频率 ÷ 该狗历史正常基线频率</td><td>千狗千面：捕捉某只狗“比它自己平时突然多挠了 2–3 倍”的早期起病信号。</td></tr>
+        <tr><td><b>断联桥接连抓天数</b></td><td><code>persistence_bridged</code></td><td>连续抓挠偏高天数（中间若某天断联/未戴自动桥接不断链）</td><td>皮肤病是持续性的，不会只挠半天；桥接设计防止某天没充电导致连续记录清零。</td></tr>
+      </tbody>
+    </table>
+
+    <div class="grp-title"><span class="pill qual">维度四 · 数据完整性</span> 佩戴覆盖率特征</div>
+    <table>
+      <thead><tr><th style="width:18%">特征名</th><th style="width:20%">代码字段</th><th style="width:27%">怎么算的</th><th>为什么要看这个（业务含义）</th></tr></thead>
+      <tbody>
+        <tr><td><b>有效佩戴覆盖率</b></td><td><code>wear_ratio</code></td><td>当天实际有效佩戴小时数 ÷ 24</td><td>告知模型今天数据有多完整——佩戴越完整，统计置信度越高；佩戴过短时自动保守判别。</td></tr>
+      </tbody>
+    </table>
+
+    <div class="grp-title"><span class="pill" style="background:rgba(52,211,153,.15);color:#34d399;border:1px solid rgba(52,211,153,.3)">维度五 · 活力与精神状态</span> Karimjee 2024 标准化犬类 3 轴活力（MXACC）</div>
+    <table>
+      <thead><tr><th style="width:18%">特征名</th><th style="width:20%">代码字段</th><th style="width:27%">怎么算的</th><th>为什么要看这个（业务含义）</th></tr></thead>
+      <tbody>
+        <tr><td><b>爆发活力 M2ACC</b></td><td><code>m2_acc</code></td><td>纯 3 轴加速度 5 秒 ENMO 降序第 2 分钟阈值（g）</td><td>反映奔跑、剧烈玩耍的瞬时爆发强度，辅助区分「撒欢玩耍误报」与真抓挠。</td></tr>
+        <tr><td><b>运动活力 M30ACC</b></td><td><code>m30_acc</code></td><td>全天最活跃 30 分钟的加速度阈值（g）</td><td>国际犬类穿戴通用中高强度运动指标；健康活跃犬偏高，瘙痒不适犬往往偏低。</td></tr>
+        <tr><td><b>日常活力 M60ACC</b></td><td><code>m60_acc</code></td><td>全天最活跃 60 分钟的加速度阈值（g）</td><td>衡量全天整体精神活力，与抓挠维度联合可将健康犬误报率（S0 FP）直降 2.7–6.7 个百分点。</td></tr>
+      </tbody>
+    </table>
+
+    <h2>三、模型自动学出的特征贡献排名（实测参考）</h2>
+    <p class="muted">以下为无泄漏模型（按狗锁死验证集，训练狗与测试狗完全隔离）自动学出的特征重要度 Top 8：</p>
+    <div class="bars">
+      <div class="bar-card">
+        <h3>① 1214 三模型融合（XGB + GBDT + RF）</h3>
+        <div class="bar-row"><span>夜间抓挠频率</span><div class="bar-track"><div class="bar-fill" style="width:74%"></div></div><span class="bar-val">25.8%</span></div>
+        <div class="bar-row"><span>单次平均抓挠时长</span><div class="bar-track"><div class="bar-fill" style="width:26%"></div></div><span class="bar-val">9.0%</span></div>
+        <div class="bar-row"><span>夜间抓挠占比</span><div class="bar-track"><div class="bar-fill" style="width:25%"></div></div><span class="bar-val">8.9%</span></div>
+        <div class="bar-row"><span>3天平滑抓挠频率</span><div class="bar-track"><div class="bar-fill" style="width:22%"></div></div><span class="bar-val">7.5%</span></div>
+        <div class="bar-row"><span>单次最长抓挠(秒)</span><div class="bar-track"><div class="bar-fill" style="width:17%"></div></div><span class="bar-val">6.0%</span></div>
+        <div class="bar-row"><span>相对个人自身倍率</span><div class="bar-track"><div class="bar-fill" style="width:17%"></div></div><span class="bar-val">5.9%</span></div>
+        <div class="bar-row"><span>每日抓挠总秒数</span><div class="bar-track"><div class="bar-fill" style="width:15%"></div></div><span class="bar-val">5.2%</span></div>
+        <div class="bar-row"><span>每小时抓挠秒数</span><div class="bar-track"><div class="bar-fill" style="width:13%"></div></div><span class="bar-val">4.7%</span></div>
+      </div>
+      <div class="bar-card">
+        <h3>② 1213 真打断睡眠 16 维 XGBoost</h3>
+        <div class="bar-row"><span>凌晨深睡抓挠(0~5点)</span><div class="bar-track"><div class="bar-fill warm" style="width:80%"></div></div><span class="bar-val">26.6%</span></div>
+        <div class="bar-row"><span>夜间抓挠频率</span><div class="bar-track"><div class="bar-fill warm" style="width:58%"></div></div><span class="bar-val">19.3%</span></div>
+        <div class="bar-row"><span>静息态打断抓挠</span><div class="bar-track"><div class="bar-fill warm" style="width:43%"></div></div><span class="bar-val">14.2%</span></div>
+        <div class="bar-row"><span>夜间抓挠占比</span><div class="bar-track"><div class="bar-fill warm" style="width:12%"></div></div><span class="bar-val">4.1%</span></div>
+        <div class="bar-row"><span>每日抓挠总秒数</span><div class="bar-track"><div class="bar-fill warm" style="width:12%"></div></div><span class="bar-val">3.9%</span></div>
+        <div class="bar-row"><span>3天平滑抓挠频率</span><div class="bar-track"><div class="bar-fill warm" style="width:10%"></div></div><span class="bar-val">3.4%</span></div>
+        <div class="bar-row"><span>单次平均抓挠时长</span><div class="bar-track"><div class="bar-fill warm" style="width:10%"></div></div><span class="bar-val">3.4%</span></div>
+        <div class="bar-row"><span>断联桥接连抓天数</span><div class="bar-track"><div class="bar-fill warm" style="width:10%"></div></div><span class="bar-val">3.4%</span></div>
+      </div>
+    </div>
+    <div class="note">可以看到：无论哪一版模型，<b>「夜间 / 凌晨深睡 / 静息态打断睡眠」三大睡眠相关特征都被模型自动学出了约 45%–60% 的最高决策贡献</b>，其次是「单次平均/最长时长」和「3天平滑/个人基线倍率」。</div>
+
+    <h2>四、PM 规则版 1.0 vs ML 版 2.0 对照</h2>
+    <p class="muted">ML 19 维特征已<b>完整覆盖</b>规则版的 4 个评估维度，并把「硬门槛分档 + 人工固定权重 + 单项红旗一票否决」升级为「连续特征 + 兽医真值自动学组合」：</p>
+    <table>
+      <thead><tr><th style="width:18%">规则版维度（权重）</th><th style="width:28%">ML 19 维对应特征</th><th>核心升级与差异</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><b>1. 变化幅度 (30%)</b><br><span class="muted">次数/时长 vs 品种基线</span></td>
+          <td><code>scratch_per_h</code> / <code>dur_sec_per_h</code> / <code>sec_per_day</code> / <code>rel_pop_ratio</code> / <code>rel_count_ratio</code></td>
+          <td>覆盖次数、时长与群体基线，并新增<b>相对狗自身历史基线倍率</b>。暂未按品种查表是因当前单品种样本量尚少，后续数据充足后可直接纳入品种/体型特征。</td>
+        </tr>
+        <tr>
+          <td><b>2. 聚集程度 (20%)</b><br><span class="muted">单小时 ≥5 次记聚集小时</span></td>
+          <td><code>cluster_per_h</code> / <code>burst_ratio</code></td>
+          <td>从「按整点小时硬切」升级为「<b>5 分钟内连续抓挠成簇</b>」，不会因跨整点（如 14:58 与 15:02）漏算聚集。</td>
+        </tr>
+        <tr>
+          <td><b>3. 持续程度 (20%)</b><br><span class="muted">回溯 7 天连续偏离天数</span></td>
+          <td><code>persistence_bridged</code> / <code>ema3_scratch_per_h</code></td>
+          <td>保留「单日佩戴不足跳过」的断联桥接连抓天数，并新增 <b>3 天指数平滑趋势</b> 压低单日噪声。</td>
+        </tr>
+        <tr>
+          <td><b>4. 正常行为影响 (30%)</b><br><span class="muted">连续 ≥30s、夜间睡眠中断</span></td>
+          <td><code>max_dur_sec</code> / <code>avg_dur_sec</code> / <code>deep_night_rate</code> / <code>zn_rate</code> / <code>rest_interrupted_rate</code> / <code>night_ratio</code></td>
+          <td>把笼统的 20:00–08:00 拆细为 <b>0–5 点凌晨深睡</b>、<b>完整夜间 22:00–06:00</b>、<b>熟睡 ≥10 分钟后突然起来抓挠才计数的「抓挠打断睡眠」（排除短暂翻身，且单纯活动不算）</b>，且不再因白天偶发 1 次误报就触发红旗一票否决。</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2>五、工程兜底与可解释性设计</h2>
+    <div class="rules">
+      <div class="card"><h3>1. 防单日抖动机制</h3><p>单天偶发波动不会立刻变档，默认需<b>连续两天确认</b>才切换档位，杜绝 App 上“今天报 S2、明天又变 S0”的来回跳动。</p></div>
+      <div class="card"><h3>2. 断联与佩戴不足保护</h3><p>当天有效佩戴 <b>&lt; 4 小时</b>直接标「断联/不足」不强行出结论；<b>4–16 小时</b>标「数据不足」；所有频次均按实际有效佩戴时长归一化。</p></div>
+      <div class="card"><h3>3. 每一天都可追溯解释</h3><p>系统每天除输出 S0/S1/S2 档位外，同时生成自然语言<b>判断原因</b>，并支持直接点开对应小时的抓挠视频核查。</p></div>
+      <div class="card"><h3>4. 严格按狗隔离验证</h3><p>模型测试池严格<b>按狗锁死（Group Split）</b>，盲测狗从未参与训练，确保评估准确率真实反映面向新用户的泛化效果。</p></div>
+    </div>
+  </div>
+
+  <!-- ==================== TAB 2: 算法产品设计 ==================== -->
+  <div id="pane-product" class="pane">
+    <h1>从算法角度出发的皮肤评估产品设计</h1>
+    <p class="lead">围绕「<b>新用户佩戴多久首出报告、期间展示什么、个体基线怎么给用户看、每天几点算/几点推、要不要做问答</b>」五大核心产品问题，给出兼顾算法准确率与用户体验的落地蓝图。</p>
+
+    <h2>一、冷启动与首次出评估节奏（不让用户干等！）</h2>
+    <p class="muted">新戴项圈前 1–2 天很多狗会有「不适应抓挠项圈」的假象，且 3 天平滑、防单日抖动、个体基线都需要多天积累——但<b>绝不能让用户买回家盯着空白页干等 3 天</b>，建议采用「<b>当日看行为 → 第 3 天出皮肤初评 → 第 7 天解锁个体基线</b>」三阶段节奏：</p>
+
+    <div class="timeline">
+      <div class="tcard d1">
+        <div class="day-tag">STAGE 1 · Day 1 – Day 2（佩戴满 4h 即出）</div>
+        <h3>立刻展示「行为与睡眠日报」</h3>
+        <ul>
+          <li><b>不空窗</b>：当天同步数据后立刻展示「今日抓挠次数/时长」「24 小时抓挠分布」「夜间睡眠安稳度」。</li>
+          <li><b>皮肤卡片状态</b>：显示进度条 <code>皮肤健康基线学习中（1/3 天）</code>，告知用户需连续观察 3 天以排除刚戴项圈不适应干扰。</li>
+          <li><b>极端兜底</b>：若 Day 1 凌晨深睡就出现极端狂挠（如 ≥10 次/h），可出温和提示「夜间抓挠较频繁，继续观察中」，不强行定级。</li>
+        </ul>
+      </div>
+      <div class="tcard d3">
+        <div class="day-tag">STAGE 2 · Day 3（满 3 个有效佩戴日）</div>
+        <h3>首次正式出「皮肤健康评估」</h3>
+        <ul>
+          <li><b>触发条件</b>：累计满 3 个有效日（每日有效佩戴 ≥12h 且包含夜间段）。</li>
+          <li><b>首出内容</b>：正式给出 <b>S0 / S1 / S2</b> 皮肤评估结论 + 直观原因（如“凌晨深睡安稳 / 夜间多次痒醒抓挠”）。</li>
+          <li><b>算法依据</b>：满 3 天时 <code>ema3</code> 趋势、防单日抖动与健康群体基线对比均已齐备，模型准确率已达稳态。</li>
+        </ul>
+      </div>
+      <div class="tcard d7">
+        <div class="day-tag">STAGE 3 · Day 7+（满 7 个有效佩戴日）</div>
+        <h3>解锁「TA 的个体抓挠基线」</h3>
+        <ul>
+          <li><b>双基线生效</b>：从第 7 天起，模型同时结合「健康犬群体基线」与「这只狗自身的历史基线」判别。</li>
+          <li><b>更敏锐</b>：哪怕绝对次数还不算极高，只要比 TA 自己平时突然翻倍，就能提前捕捉 S1 早期苗头。</li>
+          <li><b>基线动态更新</b>：按近 14–30 天正常日滚动微调，适应季节换毛等自然变化。</li>
+        </ul>
+      </div>
+    </div>
+
+    <h2>二、首出之后：个体抓挠基线要不要给用户看？怎么展示？</h2>
+    <div class="rules">
+      <div class="card">
+        <h3>✅ 强烈建议展示（翻译成人话，不丢冰冷公式）</h3>
+        <p>不要直接写 <code>rel_count_ratio = 2.4x</code>，而是展示：<b>「TA 的日常基准：日均 8–14 次 · 夜间几乎不挠」</b> + <b>「昨日实测：29 次（较平时偏高 2.4 倍，凌晨深睡挠醒 6 次）」</b>。这能极大建立用户对评估结论的信任感。</p>
+      </div>
+      <div class="card">
+        <h3>⚠️ 关键防坑：首戴时本身就在生病的狗（双基线保护）</h3>
+        <p>如果一只 S2 病犬刚买项圈时每天就挠 100 次，绝不能把“100 次/天”当成正常基线！算法上已做<b>群体+个体双基线</b>：当个体均值已显著高于健康犬群体（如 &gt;3 倍）时，界面应提示<b>「当前基线显著高于健康犬参考范围，持续关注/建议就医」</b>，等治疗好转后自动重塑健康基线。</p>
+      </div>
+    </div>
+
+    <h2>三、统计周期、每日更新与推送节奏（方案 A · 睡眠完整日）</h2>
+    <table>
+      <thead><tr><th style="width:17%">维度</th><th>方案 A 设计（已实测验证）</th></tr></thead>
+      <tbody>
+        <tr><td><b>统计窗口</b></td><td><b>昨日 06:00 ～ 今日 06:00</b>（完整一个白天 + 完整一整夜 <code>22:00–次日 06:00</code>，不把一整晚睡眠在 0 点硬切两半）</td></tr>
+        <tr><td><b>后台更新时机</b></td><td><b>每日早上 07:30–08:30 自动更新</b>（给早上狗狗起床活动 / 靠近手机蓝牙留出 <b>1.5–2.5 小时缓冲</b>，把夜间离线数据同步完再出报）。<b>App 首页卡片每天都会静默更新</b>，主动打开随时能看最新结果。</td></tr>
+        <tr><td><b>Push 推送时间</b></td><td>统一固定在 <b>早上 08:30–09:00</b>（早起/通勤打开率最高），推送内容为「昨日白天 + 昨晚一整夜」的完整皮肤与睡眠总结（Apple Watch / Oura / Whoop / Tractive 均采用同一逻辑）。</td></tr>
+        <tr><td><b>算法实测收益</b></td><td>同批 <code>7/14–12/14</code> 历史数据对比原 0 点自然日：全量兽医真值准确率 <b>79.5% → 83.2%（+3.7pp）</b>、Macro F1 <b>70.6% → 77.3%（+6.7pp）</b>；标准三档独立盲测 S2 召回 <b>100%</b>、S0 健康狗误报 <b>23.7% → 20.8%</b>、单日抖动 <b>23.1% → 19.4%</b>。</td></tr>
+      </tbody>
+    </table>
+
+    <div class="grp-title"><span class="pill core">推送克制原则</span> 每日都要更新 App 卡片，但不要每天都强推 Push！</div>
+    <table>
+      <thead><tr><th style="width:22%">评估状态 / 场景</th><th style="width:18%">App 内卡片</th><th style="width:20%">Push 推送策略</th><th>推荐文案方向</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><span class="tag-s0">持续 S0（正常稳定）</span></td>
+          <td>每日早 08:30 更新</td>
+          <td><b>不天天强推</b>，仅每周一早 09:00 推周报</td>
+          <td>「本周皮肤与睡眠都很安稳，夜间几乎无抓挠打断，继续保持～」</td>
+        </tr>
+        <tr>
+          <td><b>Day 3 首出 / Day 7 基线</b></td>
+          <td>解锁对应卡片</td>
+          <td><b>早 09:00 推 1 次</b></td>
+          <td>「已完成 3 天观察，首份皮肤健康报告已生成」/「TA 的专属抓挠基线已建立」</td>
+        </tr>
+        <tr>
+          <td><span class="tag-s1">S0 → S1（轻度抬头）</span></td>
+          <td>每日早 08:30 更新</td>
+          <td>连续 2 天确认后，<b>早 09:00 推 1 次</b></td>
+          <td>「近 2 天夜间抓挠较平时有所增多，建议留意耳周/腹部皮肤状态」</td>
+        </tr>
+        <tr>
+          <td><span class="tag-s2">进入 S2（建议关注/就医）</span></td>
+          <td>每日早 08:30 更新</td>
+          <td>确认当早 <b>09:00 重点推送</b>；持续期每 3 天或恶化时复提</td>
+          <td>「昨晚凌晨深睡反复挠醒 X 次，已连续 X 天偏高，建议拍张皮肤照或咨询兽医」</td>
+        </tr>
+        <tr>
+          <td><span class="tag-s0">S2/S1 → S0（好转恢复）</span></td>
+          <td>每日早 08:30 更新</td>
+          <td>连续 3 天回落后，<b>早 09:00 推好消息</b></td>
+          <td>「好消息！近 3 天抓挠已回落至正常区间，夜间睡得很安稳」</td>
+        </tr>
+        <tr>
+          <td><b>佩戴不足 / 断联（&lt;4h）</b></td>
+          <td>标「佩戴不足暂不评级」</td>
+          <td><b>连续 2 天</b>不足才轻提醒 1 次</td>
+          <td>「项圈已连续 2 天未同步足量数据，检查下佩戴或电量吧」</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2>四、要不要做问答？纯项圈兜底 + 3 个零负担轻交互</h2>
+    <div class="warn">
+      <b>红线原则</b>：绝对不要做成「每日打卡问卷」（用户 3 天就会流失）。日常 99% 的日子必须是<b>零打扰、纯项圈全自动出报</b>——用户一个字都不填，纯项圈模型照样能独立输出 83%+ 准确率的评估结果；以下 3 个节点全部为<b>可选加分项</b>，专门补齐纯传感器的物理盲区：
+    </div>
+    <table>
+      <thead><tr><th style="width:20%">触发时机</th><th style="width:34%">轻量交互形式（1 秒点选，全部可选）</th><th>给算法带来的核心价值</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><b>1. 首次建档（仅 1 次）</b></td>
+          <td>选择 <b>品种 / 体型 / 既往皮肤病史</b>（App 建档本身即需填写）</td>
+          <td>行为识别自动路由小型犬 / 中大型犬专模；皮肤评估后续可接入体型 / 品种先验基线。</td>
+        </tr>
+        <tr>
+          <td><b>2. 偶发护理打标</b></td>
+          <td>日历上 1 键标记：<code>用药中</code> / <code>今日洗澡</code> / <code>刚驱虫</code></td>
+          <td>避免把洗澡 / 驱虫当天的临时抓挠误报成 S1/S2；用药止痒后抓挠骤降时，提示「药效起作用、继续按疗程观察」而非误判“已痊愈”。</td>
+        </tr>
+        <tr>
+          <td><b>3. 每轮新发 S1/S2 异常周期首日</b><br><span class="muted">（同一周期内不重复问 + 7 天冷却期）</span></td>
+          <td>每轮从 <code>S0</code> 新进入 <code>S1/S2</code>（或 <code>S1→S2</code> 恶化）的第 1 天，卡片底部轻确认（<code>确实有抓挠/红疹</code> vs <code>没异常，今天在疯玩</code>），并顺手引导<b>拍一张皮肤照</b>；持续异常期间不天天重复弹，恢复 <code>S0</code> 后若隔一段时间复发再触发新一轮</td>
+          <td>适配真实的波浪式复发曲线（如 S0→S1→恢复→再复发）：既不错过复发纠偏，又绝不天天骚扰；点「没异常」反哺个体基线降误报，引导拍照串起<b>项圈无感筛查 + 照片视觉评估</b>多模态闭环。</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2>五、佩戴不足与异常边界处理</h2>
+    <div class="rules">
+      <div class="card"><h3>1. 佩戴时长三档分级</h3><p>单日有效佩戴 <b>&lt; 4h</b>：标「数据不足，暂不评级」；<b>4–12h</b>：标「佩戴偏短，仅供参考」且不触发升档推送；<b>≥ 12h（含夜间段）</b>：出正式皮肤评估。</p></div>
+      <div class="card"><h3>2. 断联不清空连续记录</h3><p>某天没充电或外出取下项圈时，后端自动<b>断联桥接</b>：不重置连抓天数，也不打断个体基线统计，次日戴回无缝衔接。</p></div>
+    </div>
+  </div>
+
+  <!-- ==================== TAB 3: 365天场景模拟器 ==================== -->
+  <div id="pane-sim" class="pane">
+    <h1>365 天皮肤评估 &amp; 推送策略模拟器</h1>
+    <p class="lead">选一只典型或极端画像的狗，实时模拟一整年（365 天）里 <b>真实皮肤状态 → 模型含噪输出 → 防抖与冷却策略 → 手机实际收到的 Push 推送</b>，帮产品和算法对齐各种持续天数与边界体验。</p>
+
+    <h2>一、选择典型 / 极端犬只画像（8 种代表场景）</h2>
+    <div class="sim-presets" id="sim-presets"></div>
+
+    <h2>二、策略参数调优（实时联动重算 365 天）</h2>
+    <div class="sim-controls">
+      <label class="ctrl">防抖确认天数
+        <select id="c-debounce" onchange="runSim()">
+          <option value="1">1 天（无防抖）</option>
+          <option value="2" selected>2 天（推荐）</option>
+          <option value="3">3 天（更保守）</option>
+        </select>
+      </label>
+      <label class="ctrl">异常反馈冷却期
+        <select id="c-cool" onchange="runSim()">
+          <option value="3">3 天</option>
+          <option value="7" selected>7 天（推荐）</option>
+          <option value="14">14 天</option>
+        </select>
+      </label>
+      <label class="ctrl">持续 S2 复提间隔
+        <select id="c-s2rep" onchange="runSim()">
+          <option value="1">每天推</option>
+          <option value="3" selected>每 3 天（推荐）</option>
+          <option value="7">每 7 天</option>
+          <option value="999">仅变化时推</option>
+        </select>
+      </label>
+      <label class="ctrl">S0 周报推送
+        <select id="c-weekly" onchange="runSim()">
+          <option value="1" selected>每周一早 09:00</option>
+          <option value="0">关闭周报</option>
+        </select>
+      </label>
+      <label class="ctrl">单日偶发误报噪声
+        <select id="c-noise" onchange="runSim()">
+          <option value="0">0%（理想）</option>
+          <option value="0.05" selected>5%（常态）</option>
+          <option value="0.12">12%（高干扰）</option>
+        </select>
+      </label>
+      <label class="ctrl"><button onclick="rerollSim()">🎲 重新随机噪声</button></label>
+    </div>
+
+    <div class="kpi-grid" id="sim-kpis"></div>
+
+    <h2>三、365 天状态对比热力条（鼠标滑过 / 点击任意一天查看详情）</h2>
+    <div class="strip-box">
+      <div class="strip-row">
+        <div class="strip-lbl"><span>📈 每日抓挠次数（柱高） &amp; 凌晨深睡 0–5 点抓挠（紫色底柱）</span><span id="lbl-sc"></span></div>
+        <div class="scratch-chart" id="strip-sc"></div>
+      </div>
+      <div class="strip-row">
+        <div class="strip-lbl"><span>① 狗狗真实皮肤状态（真值假设）</span><span id="lbl-gt"></span></div>
+        <div class="strip-cells" id="strip-gt"></div>
+      </div>
+      <div class="strip-row">
+        <div class="strip-lbl"><span>② 模型原始每日输出（含偶发误报 / 断联）</span><span id="lbl-raw"></span></div>
+        <div class="strip-cells" id="strip-raw"></div>
+      </div>
+      <div class="strip-row">
+        <div class="strip-lbl"><span>③ App 最终展示档位（经冷启动 + 防单日抖动 + 断联保护）</span><span id="lbl-app"></span></div>
+        <div class="strip-cells" id="strip-app"></div>
+      </div>
+      <div class="strip-row">
+        <div class="strip-lbl"><span>④ 手机 Push 推送触发点（早 09:00）</span><span id="lbl-push"></span></div>
+        <div class="strip-cells push-row" id="strip-push"></div>
+      </div>
+      <div class="legend">
+        <span><i class="lg-dot" style="background:#22c55e"></i>S0 正常</span>
+        <span><i class="lg-dot" style="background:#f59e0b"></i>S1 轻度</span>
+        <span><i class="lg-dot" style="background:#ef4444"></i>S2 重度</span>
+        <span><i class="lg-dot" style="background:#3b82f6"></i>冷启动学习中 (Day 1–2)</span>
+        <span><i class="lg-dot" style="background:#374151"></i>佩戴不足/断联 (&lt;4h)</span>
+        <span><i class="lg-dot" style="background:#f87171"></i>异常预警 Push</span>
+        <span><i class="lg-dot" style="background:#34d399"></i>好转恢复 Push</span>
+        <span><i class="lg-dot" style="background:#60a5fa"></i>周一安稳周报 / 里程碑</span>
+      </div>
+      <div class="day-inspect" id="day-inspect">将鼠标移到上方 365 天彩条的任意一天，查看当天真实状态、模型原始输出、App 展示和推送内容。</div>
+    </div>
+
+    <h2>四、全年手机收到的 Push 推送记录（按时间顺序）</h2>
+    <p class="muted" id="log-summary"></p>
+    <div class="log-list" id="log-list"></div>
+
+    <h2>五、🎲 真实规律随机狗生成器（按真实养狗与医学规律随机）</h2>
+    <p class="muted">不是纯乱跳噪声，而是按<b>真实体质分布 + 换季高发规律 + 自然起病/用药恢复过渡（S0→S1→S2→S1→S0）+ 洗澡/忘充电等生活事件</b>随机生成一只全新的狗，自动套用上方策略参数，随时抽测各种真实长尾情况：</p>
+    <div class="sim-controls" style="justify-content:space-between">
+      <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center">
+        <label class="ctrl">随机体质倾向
+          <select id="r-bias" onchange="genRandomDog()">
+            <option value="real" selected>真实大众分布（健康 45% · 换季敏 30% · 易发皮炎 18% · 慢性 7%）</option>
+            <option value="mostly_ok">偏健康家庭（大多数 S0，偶发短 S1）</option>
+            <option value="complex">偏复杂多病（多轮复发 / S1↔S2 交替 / 断联）</option>
+          </select>
+        </label>
+        <label class="ctrl">主人佩戴习惯
+          <select id="r-wear" onchange="genRandomDog()">
+            <option value="auto" selected>随机（勤快 / 常态 / 佛系）</option>
+            <option value="good">勤快佩戴（断联 &lt;2%）</option>
+            <option value="normal">常态佩戴（断联 ~6%）</option>
+            <option value="lazy">佛系佩戴（断联 ~20%）</option>
+          </select>
+        </label>
+      </div>
+      <div style="display:flex;gap:8px">
+        <button class="copy-btn" style="background:rgba(95,208,196,.18);border-color:var(--cyan);color:var(--cyan);font-weight:650" onclick="genRandomDog()">🎲 生成一只新的真实随机狗</button>
+      </div>
+    </div>
+
+    <div class="note" id="rand-story" style="margin-top:10px">点击上方按钮生成一只随机狗...</div>
+    <div class="kpi-grid" id="rand-kpis"></div>
+
+    <div class="strip-box">
+      <div class="strip-row">
+        <div class="strip-lbl"><span>📈 随机狗每日抓挠次数（柱高） &amp; 凌晨深睡抓挠（紫色底柱）</span><span id="rlbl-sc"></span></div>
+        <div class="scratch-chart" id="rstrip-sc"></div>
+      </div>
+      <div class="strip-row">
+        <div class="strip-lbl"><span>① 随机狗真实皮肤状态（按真实医学规律生成）</span><span id="rlbl-gt"></span></div>
+        <div class="strip-cells" id="rstrip-gt"></div>
+      </div>
+      <div class="strip-row">
+        <div class="strip-lbl"><span>② 模型原始每日输出（含洗澡/玩耍偶发噪点 &amp; 断联）</span><span id="rlbl-raw"></span></div>
+        <div class="strip-cells" id="rstrip-raw"></div>
+      </div>
+      <div class="strip-row">
+        <div class="strip-lbl"><span>③ App 最终展示档位（同步套用上方防抖/冷却参数）</span><span id="rlbl-app"></span></div>
+        <div class="strip-cells" id="rstrip-app"></div>
+      </div>
+      <div class="strip-row">
+        <div class="strip-lbl"><span>④ 手机 Push 推送触发点（早 09:00）</span><span id="rlbl-push"></span></div>
+        <div class="strip-cells push-row" id="rstrip-push"></div>
+      </div>
+      <div class="day-inspect" id="rday-inspect">将鼠标移到上方随机狗 365 天彩条的任意一天，查看当天状态与推送内容。</div>
+    </div>
+
+    <div class="log-list" id="rand-log-list" style="max-height:240px"></div>
+  </div>
+</div>
+
+<script>
+function switchTab(tab){
+  var valid = (tab === 'product' || tab === 'sim') ? tab : 'features';
+  ['features','product','sim'].forEach(function(k){
+    document.getElementById('pane-' + k).classList.toggle('active', k === valid);
+    document.getElementById('tab-' + k).classList.toggle('active', k === valid);
+  });
+  var url = new URL(window.location.href);
+  url.searchParams.set('tab', valid);
+  window.history.replaceState(null, '', url.toString());
+  var titles = {features:'皮肤评估 ML 版 · 算法特征说明', product:'皮肤评估 ML 版 · 算法产品设计', sim:'皮肤评估 ML 版 · 365天场景模拟器'};
+  document.title = titles[valid];
+  if(valid === 'sim' && !window._simInit){ window._simInit = true; initSim(); }
+}
+function copyLink(){
+  var u = window.location.href;
+  if(navigator.clipboard){
+    navigator.clipboard.writeText(u).then(function(){
+      var b = document.querySelector('.copy-btn');
+      b.textContent = '已复制当前页链接 ✓';
+      setTimeout(function(){ b.textContent = '复制本页链接发给同事'; }, 1800);
+    });
+  } else { prompt('复制下方链接发给同事：', u); }
+}
+
+// ==================== 365-DAY SIMULATOR ====================
+var PRESETS = [
+  {
+    id:'healthy', name:'🟢 照顾极好·全年健康犬', desc:'全年 S0，仅偶发 2 次洗澡/草地玩耍单日尖峰',
+    gen:function(){ var a=Array(365).fill(0); return {gt:a, off:[]}; }
+  },
+  {
+    id:'seasonal', name:'🟡 换季过敏·波浪复发犬', desc:'S0 30天 → S1 14天 → S0 14天 → S1 3天 → S0 60天 → S1 21天 → S0',
+    gen:function(){
+      var a=Array(365).fill(0);
+      for(var i=30;i<44;i++) a[i]=1;
+      for(var i=58;i<61;i++) a[i]=1;
+      for(var i=121;i<142;i++) a[i]=1;
+      for(var i=240;i<256;i++) a[i]=1;
+      return {gt:a, off:[]};
+    }
+  },
+  {
+    id:'acute_cure', name:'🔴 突发重度→用药治愈犬', desc:'正常 50 天 → S1 5 天 → S2 18 天 → 用药好转回 S0',
+    gen:function(){
+      var a=Array(365).fill(0);
+      for(var i=50;i<55;i++) a[i]=1;
+      for(var i=55;i<73;i++) a[i]=2;
+      for(var i=73;i<79;i++) a[i]=1;
+      for(var i=210;i<222;i++) a[i]=2;
+      for(var i=222;i<227;i++) a[i]=1;
+      return {gt:a, off:[]};
+    }
+  },
+  {
+    id:'sick_start', name:'🟣 带病入库·首戴即 S2', desc:'买项圈就是为了治病：前 40 天重度 S2 → 逐步治好变 S0',
+    gen:function(){
+      var a=Array(365).fill(0);
+      for(var i=0;i<40;i++) a[i]=2;
+      for(var i=40;i<55;i++) a[i]=1;
+      return {gt:a, off:[]};
+    }
+  },
+  {
+    id:'oscillate', name:'🟠 极端敏感·S0/S1高频拉锯', desc:'全年在 S0/S1 边界反复横跳（压力测试防轰炸能力）',
+    gen:function(){
+      var a=Array(365).fill(0);
+      var i=15;
+      while(i<350){
+        for(var k=0;k<3 && i+k<365;k++) a[i+k]=1;
+        i += 7;
+        for(var k=0;k<2 && i+k<365;k++) a[i+k]=1;
+        i += 6;
+      }
+      return {gt:a, off:[]};
+    }
+  },
+  {
+    id:'disconnect', name:'⚫ 佛系主人·频繁断联犬', desc:'经常忘充电（约 30% 天数 <4h 断联），中途夹杂一轮 S2',
+    gen:function(){
+      var a=Array(365).fill(0), off=[];
+      for(var i=90;i<115;i++) a[i]=2;
+      for(var i=115;i<123;i++) a[i]=1;
+      for(var i=0;i<365;i++){ if(i%7===5 || i%7===6 || (i>150 && i<158)) off.push(i); }
+      return {gt:a, off:off};
+    }
+  },
+  {
+    id:'itchy_healthy', name:'🔵 天生爱挠健康犬(高基线)', desc:'无皮肤病但前 7 天爱挠易触 S1，Day 7 解锁个体基线+反馈后稳定 S0',
+    gen:function(){
+      var a=Array(365).fill(0);
+      return {gt:a, off:[], highBaseEarly:true};
+    }
+  },
+  {
+    id:'chronic_s2', name:'⚡ 极端·全年重度未治疗', desc:'365 天持续重度 S2（验证防疲劳推送，不天天轰炸 365 次）',
+    gen:function(){ return {gt:Array(365).fill(2), off:[]}; }
+  }
+];
+
+var curPreset = 'seasonal';
+var simSeed = 42;
+function mulberry32(a){ return function(){ a|=0; a=a+0x6D2B79F5|0; var t=Math.imul(a^a>>>15,1|a); t=t+Math.imul(t^t>>>7,61|t)^t; return ((t^t>>>14)>>>0)/4294967296; }; }
+
+function initSim(){
+  var box = document.getElementById('sim-presets');
+  box.innerHTML = PRESETS.map(function(p){
+    return '<button class="preset-btn'+(p.id===curPreset?' active':'')+'" id="pb-'+p.id+'" onclick="pickPreset(\''+p.id+'\')">'
+      + '<span class="pt">'+p.name+'</span><span class="pd">'+p.desc+'</span></button>';
+  }).join('');
+  runSim();
+  genRandomDog();
+}
+function pickPreset(id){
+  curPreset = id;
+  PRESETS.forEach(function(p){ var el=document.getElementById('pb-'+p.id); if(el) el.classList.toggle('active', p.id===id); });
+  runSim();
+}
+function rerollSim(){ simSeed = Math.floor(Math.random()*99999)+1; runSim(); }
+
+function runSim(){
+  var preset = PRESETS.filter(function(p){return p.id===curPreset;})[0] || PRESETS[0];
+  var debounceN = parseInt(document.getElementById('c-debounce').value, 10);
+  var coolDays = parseInt(document.getElementById('c-cool').value, 10);
+  var s2Rep = parseInt(document.getElementById('c-s2rep').value, 10);
+  var weeklyOn = document.getElementById('c-weekly').value === '1';
+  var noiseRate = parseFloat(document.getElementById('c-noise').value);
+
+  var data = preset.gen();
+  var gt = data.gt;
+  var offSet = {};
+  (data.off||[]).forEach(function(d){ offSet[d]=true; });
+  var rng = mulberry32(simSeed);
+
+  // Build raw model output (with occasional noise / disconnect)
+  var raw = [];
+  for(var d=0; d<365; d++){
+    if(offSet[d]){ raw.push(-1); continue; }
+    var v = gt[d];
+    if(data.highBaseEarly && d < 8){ v = 1; }
+    else if(rng() < noiseRate){
+      if(v === 0) v = rng() < 0.75 ? 1 : 2;
+      else if(v === 1) v = rng() < 0.5 ? 0 : 2;
+      else v = 1;
+    }
+    raw.push(v);
+  }
+
+  // Simulate App state (cold start + debounce + push rules)
+  var app = [];
+  var pushes = []; // per day: null or {type, badge, cls, text}
+  var validDays = 0;
+  var curState = 0;
+  var pendVal = null, pendCnt = 0;
+  var inEpisode = false;
+  var lastAlertDay = -999;
+  var lastS2PushDay = -999;
+  var s0Streak = 0;
+  var offStreak = 0;
+  var blockedNoise = 0;
+  var logs = [];
+
+  for(var d=0; d<365; d++){
+    var r = raw[d];
+    var p = null;
+    if(r === -1){
+      app.push(-1);
+      offStreak++;
+      if(offStreak === 2){
+        p = {type:'off', badge:'断联提醒', cls:'b-off', pcls:'p-off', text:'项圈已连续 2 天有效佩戴不足 4h，检查一下佩戴或电量吧'};
+      }
+      pushes.push(p);
+      if(p) logs.push({day:d+1, p:p});
+      continue;
+    }
+    offStreak = 0;
+    validDays++;
+
+    // Cold start Day 1-2
+    if(validDays < 3){
+      app.push(-2); // learning
+      pushes.push(null);
+      continue;
+    }
+    if(validDays === 3){
+      curState = r;
+      app.push(curState);
+      var lbl0 = ['S0 正常','S1 轻度留意','S2 建议关注/就医'][curState];
+      p = {type:'wk', badge:'首出报告', cls:'b-wk', pcls:'p-wk', text:'已完成 3 天基线学习，首份皮肤评估：'+lbl0+(curState===2?'（显著高于健康犬基准，建议关注/拍皮肤照）':'')};
+      if(curState > 0){ inEpisode = true; lastAlertDay = d; if(curState===2) lastS2PushDay = d; }
+      pushes.push(p); logs.push({day:d+1, p:p});
+      continue;
+    }
+
+    // Debounce logic
+    if(r === curState){
+      pendVal = null; pendCnt = 0;
+    } else {
+      if(pendVal === r){ pendCnt++; } else { pendVal = r; pendCnt = 1; }
+      if(pendCnt >= debounceN){
+        var prev = curState;
+        curState = r;
+        pendVal = null; pendCnt = 0;
+        // Transition triggers
+        if(curState === 2){
+          if(!inEpisode || prev === 1 || (d - lastAlertDay >= coolDays)){
+            p = {type:'alert', badge:'S2 预警', cls:'b-alert', pcls:'p-alert', text:'昨晚凌晨深睡反复挠醒，已确认升至 S2，建议拍张皮肤照或咨询兽医（含1步轻反馈）'};
+            lastAlertDay = d; lastS2PushDay = d;
+          }
+          inEpisode = true; s0Streak = 0;
+        } else if(curState === 1){
+          if(!inEpisode && (d - lastAlertDay >= coolDays)){
+            p = {type:'alert', badge:'S1 提醒', cls:'b-s1', pcls:'p-alert', text:'近 '+debounceN+' 天夜间抓挠较平时抬头（新发异常周期首日），建议留意皮肤并可1步反馈'};
+            lastAlertDay = d;
+          }
+          inEpisode = true; s0Streak = 0;
+        } else if(curState === 0){
+          s0Streak = 1;
+        }
+      } else {
+        if(r > curState && gt[d] === curState) blockedNoise++;
+      }
+    }
+
+    app.push(curState);
+
+    // Ongoing states when no transition push fired
+    if(!p){
+      if(validDays === 7){
+        p = {type:'wk', badge:'基线解锁', cls:'b-wk', pcls:'p-wk', text:'满 7 天！TA 的个体专属抓挠基线已建立，后续将采用群体+个体双基线判断'};
+      } else if(curState === 0){
+        if(inEpisode){
+          s0Streak++;
+          if(s0Streak >= 3){
+            inEpisode = false;
+            p = {type:'rec', badge:'好转恢复', cls:'b-rec', pcls:'p-rec', text:'好消息！已连续 3 天回落至 S0 正常区间，夜间睡得很安稳'};
+          }
+        } else if(weeklyOn && (d % 7 === 0)){
+          p = {type:'wk', badge:'周一安稳报', cls:'b-wk', pcls:'p-wk', text:'本周皮肤与睡眠都很安稳（S0 正常），继续保持～'};
+        }
+      } else if(curState === 2 && (d - lastS2PushDay >= s2Rep)){
+        p = {type:'alert', badge:'S2 复提醒', cls:'b-alert', pcls:'p-alert', text:'皮肤持续处于 S2 异常状态，如已在用药可日历打标「用药中」'};
+        lastS2PushDay = d;
+      }
+    }
+    pushes.push(p);
+    if(p) logs.push({day:d+1, p:p});
+  }
+
+  // Stats
+  var nAlert = logs.filter(function(x){return x.p.type==='alert';}).length;
+  var nRec = logs.filter(function(x){return x.p.type==='rec';}).length;
+  var nWk = logs.filter(function(x){return x.p.type==='wk';}).length;
+  var nOff = logs.filter(function(x){return x.p.type==='off';}).length;
+  var avgPerMonth = (logs.length / 12).toFixed(1);
+
+  document.getElementById('sim-kpis').innerHTML =
+    '<div class="kpi"><div class="kv" style="color:var(--cyan)">'+logs.length+' 次</div><div class="kl">全年 Push 总数（月均 '+avgPerMonth+' 次）</div></div>' +
+    '<div class="kpi"><div class="kv" style="color:var(--red)">'+nAlert+' 次</div><div class="kl">S1/S2 异常预警（含复提）</div></div>' +
+    '<div class="kpi"><div class="kv" style="color:var(--green)">'+nRec+' 次</div><div class="kl">好转恢复正向通知</div></div>' +
+    '<div class="kpi"><div class="kv" style="color:var(--blue)">'+nWk+' 次</div><div class="kl">周一安稳周报 + 里程碑</div></div>' +
+    '<div class="kpi"><div class="kv" style="color:var(--amber)">'+blockedNoise+' 次</div><div class="kl">防抖成功拦截的单日假警报</div></div>';
+
+  function stateCls(v){ return v===-1?'off':(v===-2?'learn':('s'+v)); }
+  function stateName(v){ return v===-1?'断联/佩戴不足':(v===-2?'冷启动学习中':['S0 正常','S1 轻度','S2 重度'][v]); }
+
+  function renderStrip(id, arr, isPush){
+    var el = document.getElementById(id);
+    var html = '';
+    for(var i=0; i<365; i++){
+      var c = isPush ? (arr[i] ? arr[i].pcls : 'p-none') : stateCls(arr[i]);
+      html += '<div class="sc '+c+'" onmouseenter="inspectDay('+i+')" onclick="inspectDay('+i+')"></div>';
+    }
+    el.innerHTML = html;
+  }
+  var scTop = synthScratch365(gt, raw, offSet, !!data.highBaseEarly, mulberry32(simSeed + 99));
+  window._simData = {gt:gt, raw:raw, app:app, pushes:pushes, sc:scTop, stateName:stateName};
+  renderScratchChart('strip-sc', scTop, gt, 'inspectDay');
+  document.getElementById('lbl-sc').textContent = scratchSummaryText(scTop);
+  renderStrip('strip-gt', gt, false);
+  renderStrip('strip-raw', raw, false);
+  renderStrip('strip-app', app, false);
+  renderStrip('strip-push', pushes, true);
+
+  var cnts = function(arr){
+    var c0=0,c1=0,c2=0;
+    arr.forEach(function(v){if(v===0)c0++; else if(v===1)c1++; else if(v===2)c2++;});
+    return 'S0 '+c0+'天 · S1 '+c1+'天 · S2 '+c2+'天';
+  };
+  document.getElementById('lbl-gt').textContent = cnts(gt);
+  document.getElementById('lbl-raw').textContent = cnts(raw);
+  document.getElementById('lbl-app').textContent = cnts(app);
+  document.getElementById('lbl-push').textContent = '共 '+logs.length+' 次（预警 '+nAlert+' · 恢复 '+nRec+' · 周报/里程碑 '+nWk+' · 断联 '+nOff+'）';
+
+  document.getElementById('log-summary').textContent = '当前策略下，这只狗一整年手机共收到 '+logs.length+' 条通知（月均 '+avgPerMonth+' 条）：';
+  if(_randDog) renderRandomDog();
+  document.getElementById('log-list').innerHTML = logs.length ? logs.map(function(x){
+    return '<div class="log-item"><span style="color:var(--muted)">第 '+x.day+' 天</span><span class="badge '+x.p.cls+'">'+x.p.badge+'</span><span>'+x.p.text+'</span></div>';
+  }).join('') : '<div class="log-item"><span>—</span><span>无推送</span><span>全年静默更新</span></div>';
+}
+
+// ==================== REALISTIC RANDOM DOG GENERATOR ====================
+var _randDog = null;
+var _randSeed = 1001;
+var DOG_NAMES = ['豆豆','奶茶','可乐','旺财','肉包','团子','球球','花生','雪碧','泡芙','奥利奥','布丁','年糕','土豆','芝麻','乐乐','糯米','芒果'];
+var BREEDS = ['柯基（中型）','泰迪（小型）','比熊（小型）','金毛（大型）','拉布拉多（大型）','法斗（中型）','边牧（中大）','柴犬（中型）','雪纳瑞（小型）','中华田园犬（中型）'];
+
+function synthScratch365(gt, raw, offSet, highBase, rng){
+  var arr = [];
+  var baseMult = highBase ? 2.1 : (0.75 + rng()*0.5);
+  var prevCnt = 12;
+  for(var d=0; d<365; d++){
+    if(offSet[d]){
+      arr.push({off:true, cnt:0, rate:0, dn:0, dur:0, ratio:0});
+      continue;
+    }
+    var g = gt[d];
+    var r = raw[d];
+    var cnt, dn, dur;
+    if(g === 0){
+      cnt = (6 + rng()*14) * baseMult;
+      dn = Math.max(0, Math.round((rng()<0.65 ? rng()*2 : 2+rng()*2) * (highBase?1.15:1)));
+      dur = 2.8 + rng()*2.6;
+      // Daytime play/bath spike if raw model had FP
+      if(r > 0 && !highBase){ cnt += 18 + rng()*22; dn += Math.floor(rng()*2); }
+    } else if(g === 1){
+      cnt = (28 + rng()*28) * (0.85 + rng()*0.3);
+      dn = 3 + Math.floor(rng()*6);
+      dur = 4.8 + rng()*3.4;
+    } else {
+      cnt = (72 + rng()*85) * (0.85 + rng()*0.3);
+      dn = 10 + Math.floor(rng()*18);
+      dur = 7.2 + rng()*5.8;
+    }
+    // Smooth slightly with previous day if same grade
+    if(d > 0 && gt[d] === gt[d-1] && !offSet[d-1]) cnt = 0.65*cnt + 0.35*prevCnt;
+    prevCnt = cnt;
+    var icnt = Math.max(0, Math.round(cnt));
+    var rate = +(icnt / 22.0).toFixed(2);
+    var baseDaily = 14 * baseMult;
+    arr.push({
+      off:false,
+      cnt:icnt,
+      rate:rate,
+      dn:Math.min(icnt, dn),
+      dur:+dur.toFixed(1),
+      ratio:+(icnt / Math.max(baseDaily, 4)).toFixed(1)
+    });
+  }
+  return arr;
+}
+function renderScratchChart(elId, scArr, gtArr, inspectFnName){
+  var maxC = 40;
+  scArr.forEach(function(x){ if(x.cnt > maxC) maxC = x.cnt; });
+  var h = '';
+  for(var i=0; i<365; i++){
+    var x = scArr[i];
+    if(x.off){
+      h += '<div class="sbar" onmouseenter="'+inspectFnName+'('+i+')" onclick="'+inspectFnName+'('+i+')"><div class="sbar-tot" style="height:6%;background:#374151"></div></div>';
+      continue;
+    }
+    var hp = Math.max(4, Math.min(100, Math.round(x.cnt / maxC * 100)));
+    var hdn = x.dn > 0 ? Math.max(3, Math.min(hp, Math.round((x.dn * 2.2) / maxC * 100))) : 0;
+    var col = gtArr[i]===2 ? '#ef4444' : (gtArr[i]===1 ? '#f59e0b' : '#22c55e');
+    h += '<div class="sbar" onmouseenter="'+inspectFnName+'('+i+')" onclick="'+inspectFnName+'('+i+')">'
+      + '<div class="sbar-tot" style="height:'+hp+'%;background:'+col+'"></div>'
+      + (hdn ? '<div class="sbar-dn" style="height:'+hdn+'%"></div>' : '')
+      + '</div>';
+  }
+  document.getElementById(elId).innerHTML = h;
+}
+function scratchSummaryText(scArr){
+  var n=0, sumC=0, sumDn=0, maxC=0;
+  scArr.forEach(function(x){ if(!x.off){ n++; sumC+=x.cnt; sumDn+=x.dn; if(x.cnt>maxC) maxC=x.cnt; } });
+  return '日均 '+Math.round(sumC/Math.max(n,1))+' 次 · 凌晨深睡日均 '+(sumDn/Math.max(n,1)).toFixed(1)+' 次 · 单日峰值 '+maxC+' 次';
+}
+function formatScratchLine(x){
+  if(!x || x.off) return '<span style="color:var(--muted)">📊 抓挠明细：当日有效佩戴不足 4h（断联跳过）</span>';
+  return '<span>📊 抓挠明细：全天 <b>'+x.cnt+' 次</b>（'+x.rate+'/h） · 凌晨深睡 0–5 点 <b style="color:#c084fc">'+x.dn+' 次</b> · 单次均长 <b>'+x.dur+' 秒</b> · 较平时基线 <b>'+x.ratio+'x</b></span>';
+}
+
+function evalPolicyOnDog(gt, offSet, highBaseEarly, rng){
+  var debounceN = parseInt(document.getElementById('c-debounce').value, 10);
+  var coolDays = parseInt(document.getElementById('c-cool').value, 10);
+  var s2Rep = parseInt(document.getElementById('c-s2rep').value, 10);
+  var weeklyOn = document.getElementById('c-weekly').value === '1';
+  var noiseRate = parseFloat(document.getElementById('c-noise').value);
+
+  var raw = [];
+  for(var d=0; d<365; d++){
+    if(offSet[d]){ raw.push(-1); continue; }
+    var v = gt[d];
+    if(highBaseEarly && d < 8){ v = 1; }
+    else if(rng() < noiseRate){
+      if(v === 0) v = rng() < 0.78 ? 1 : 2;
+      else if(v === 1) v = rng() < 0.5 ? 0 : 2;
+      else v = 1;
+    }
+    raw.push(v);
+  }
+  var app=[], pushes=[], logs=[];
+  var validDays=0, curState=0, pendVal=null, pendCnt=0, inEpisode=false, lastAlertDay=-999, lastS2PushDay=-999, s0Streak=0, offStreak=0, blockedNoise=0;
+  for(var d=0; d<365; d++){
+    var r = raw[d], p = null;
+    if(r === -1){
+      app.push(-1); offStreak++;
+      if(offStreak === 2) p = {type:'off', badge:'断联提醒', cls:'b-off', pcls:'p-off', text:'项圈已连续 2 天有效佩戴不足 4h，检查一下佩戴或电量吧'};
+      pushes.push(p); if(p) logs.push({day:d+1, p:p}); continue;
+    }
+    offStreak = 0; validDays++;
+    if(validDays < 3){ app.push(-2); pushes.push(null); continue; }
+    if(validDays === 3){
+      curState = r; app.push(curState);
+      var lbl0 = ['S0 正常','S1 轻度留意','S2 建议关注/就医'][curState];
+      p = {type:'wk', badge:'首出报告', cls:'b-wk', pcls:'p-wk', text:'已完成 3 天基线学习，首份皮肤评估：'+lbl0};
+      if(curState > 0){ inEpisode = true; lastAlertDay = d; if(curState===2) lastS2PushDay = d; }
+      pushes.push(p); logs.push({day:d+1, p:p}); continue;
+    }
+    if(r === curState){ pendVal = null; pendCnt = 0; }
+    else {
+      if(pendVal === r) pendCnt++; else { pendVal = r; pendCnt = 1; }
+      if(pendCnt >= debounceN){
+        var prev = curState; curState = r; pendVal = null; pendCnt = 0;
+        if(curState === 2){
+          if(!inEpisode || prev === 1 || (d - lastAlertDay >= coolDays)){
+            p = {type:'alert', badge:'S2 预警', cls:'b-alert', pcls:'p-alert', text:'昨晚凌晨深睡反复挠醒，已确认升至 S2，建议拍张皮肤照或咨询兽医'};
+            lastAlertDay = d; lastS2PushDay = d;
+          }
+          inEpisode = true; s0Streak = 0;
+        } else if(curState === 1){
+          if(!inEpisode && (d - lastAlertDay >= coolDays)){
+            p = {type:'alert', badge:'S1 提醒', cls:'b-s1', pcls:'p-alert', text:'近 '+debounceN+' 天夜间抓挠抬头（新发异常周期首日），建议留意皮肤并可1步反馈'};
+            lastAlertDay = d;
+          }
+          inEpisode = true; s0Streak = 0;
+        } else { s0Streak = 1; }
+      } else { if(r > curState && gt[d] === curState) blockedNoise++; }
+    }
+    app.push(curState);
+    if(!p){
+      if(validDays === 7) p = {type:'wk', badge:'基线解锁', cls:'b-wk', pcls:'p-wk', text:'满 7 天！TA 的个体专属抓挠基线已建立'};
+      else if(curState === 0){
+        if(inEpisode){ s0Streak++; if(s0Streak >= 3){ inEpisode = false; p = {type:'rec', badge:'好转恢复', cls:'b-rec', pcls:'p-rec', text:'好消息！已连续 3 天回落至 S0 正常区间，夜间睡得很安稳'}; } }
+        else if(weeklyOn && (d % 7 === 0)) p = {type:'wk', badge:'周一安稳报', cls:'b-wk', pcls:'p-wk', text:'本周皮肤与睡眠都很安稳（S0 正常），继续保持～'};
+      } else if(curState === 2 && (d - lastS2PushDay >= s2Rep)){
+        p = {type:'alert', badge:'S2 复提醒', cls:'b-alert', pcls:'p-alert', text:'皮肤持续处于 S2 异常状态，如已在用药可日历打标「用药中」'};
+        lastS2PushDay = d;
+      }
+    }
+    pushes.push(p); if(p) logs.push({day:d+1, p:p});
+  }
+  return {gt:gt, raw:raw, app:app, pushes:pushes, logs:logs, blockedNoise:blockedNoise};
+}
+
+function genRandomDog(){
+  _randSeed = Math.floor(Math.random()*900000) + 1000;
+  var rng = mulberry32(_randSeed);
+  var bias = document.getElementById('r-bias').value;
+  var wearMode = document.getElementById('r-wear').value;
+  var name = DOG_NAMES[Math.floor(rng()*DOG_NAMES.length)];
+  var breed = BREEDS[Math.floor(rng()*BREEDS.length)];
+
+  // Pick realistic constitution
+  var u = rng(), typeId, typeLabel;
+  if(bias === 'mostly_ok'){
+    if(u < 0.65){ typeId='healthy'; typeLabel='皮肤健康体质'; }
+    else if(u < 0.90){ typeId='mild_season'; typeLabel='轻度换季敏感'; }
+    else { typeId='one_flare'; typeLabel='偶发一次急性皮炎'; }
+  } else if(bias === 'complex'){
+    if(u < 0.35){ typeId='multi_season'; typeLabel='多轮换季复发体质'; }
+    else if(u < 0.68){ typeId='flare_relapse'; typeLabel='急性皮炎+中途复发'; }
+    else if(u < 0.88){ typeId='sick_start'; typeLabel='带病首戴+逐步康复'; }
+    else { typeId='chronic'; typeLabel='顽固慢性皮炎体质'; }
+  } else {
+    if(u < 0.45){ typeId='healthy'; typeLabel='皮肤健康体质'; }
+    else if(u < 0.75){ typeId='mild_season'; typeLabel='换季轻敏体质'; }
+    else if(u < 0.93){ typeId='one_flare'; typeLabel='偶发皮炎→用药治愈'; }
+    else { typeId='sick_start'; typeLabel='带病入库→长期调理'; }
+  }
+
+  // Wear habit
+  var discP = 0.05, wearLabel = '常态佩戴';
+  if(wearMode === 'good' || (wearMode==='auto' && rng()<0.35)){ discP=0.015; wearLabel='勤快佩戴'; }
+  else if(wearMode === 'lazy' || (wearMode==='auto' && rng()<0.25)){ discP=0.18; wearLabel='佛系佩戴(偶忘充电)'; }
+
+  var gt = Array(365).fill(0);
+  var events = [];
+  function addEp(st, s1a, s2d, s1b, tag){
+    var cur = st;
+    for(var k=0;k<s1a && cur<365;k++,cur++) gt[cur]=1;
+    for(var k=0;k<s2d && cur<365;k++,cur++) gt[cur]=2;
+    for(var k=0;k<s1b && cur<365;k++,cur++) gt[cur]=1;
+    events.push('第'+(st+1)+'~'+Math.min(365,cur)+'天 '+tag);
+  }
+
+  if(typeId === 'healthy'){
+    if(rng() < 0.45){
+      var st = 40 + Math.floor(rng()*260);
+      addEp(st, 3 + Math.floor(rng()*5), 0, 0, '短暂换季轻挠(S1)');
+    } else {
+      events.push('全年皮肤健康，仅穿插正常洗澡/外出偶发抓挠');
+    }
+  } else if(typeId === 'mild_season' || typeId === 'multi_season'){
+    // Realistic seasonal windows: spring(90-140), rainy(165-210), autumn(260-310)
+    var nEp = typeId === 'multi_season' ? (3 + Math.floor(rng()*2)) : (1 + Math.floor(rng()*3));
+    var windows = [35, 110, 185, 275];
+    for(var e=0; e<nEp; e++){
+      var st = Math.max(12, Math.min(340, windows[e%4] + Math.floor((rng()-0.5)*45)));
+      var dur = 5 + Math.floor(rng()*16);
+      var hasS2 = rng() < (typeId==='multi_season' ? 0.35 : 0.15);
+      if(hasS2) addEp(st, 3, 5+Math.floor(rng()*8), 4, '换季加重至S2后恢复');
+      else addEp(st, dur, 0, 0, '换季轻度S1('+dur+'天)');
+    }
+  } else if(typeId === 'one_flare' || typeId === 'flare_relapse'){
+    var st1 = 25 + Math.floor(rng()*120);
+    addEp(st1, 3+Math.floor(rng()*4), 10+Math.floor(rng()*16), 4+Math.floor(rng()*5), '突发皮炎S2→用药好转');
+    if(typeId === 'flare_relapse' || rng() < 0.45){
+      var st2 = Math.min(330, st1 + 65 + Math.floor(rng()*95));
+      addEp(st2, 5+Math.floor(rng()*10), rng()<0.5?8:0, 3, '间隔数月后再次复发');
+    }
+  } else if(typeId === 'sick_start'){
+    addEp(0, 0, 22+Math.floor(rng()*28), 8+Math.floor(rng()*10), '首戴即重度S2→治疗康复');
+    if(rng() < 0.5){
+      var st2 = 160 + Math.floor(rng()*120);
+      addEp(st2, 7+Math.floor(rng()*10), 0, 0, '半年后轻微复发(S1)');
+    }
+  } else if(typeId === 'chronic'){
+    addEp(0, 0, 60+Math.floor(rng()*60), 15, '长期重度S2→短暂缓解');
+    addEp(150+Math.floor(rng()*40), 5, 50+Math.floor(rng()*70), 12, '再次加重S2');
+  }
+
+  // Realistic disconnect days (occasional 1-day forget + 1-2 multi-day travel gaps)
+  var offSet = {};
+  for(var d=0; d<365; d++){ if(rng() < discP) offSet[d] = true; }
+  if(rng() < 0.55){
+    var tr = 30 + Math.floor(rng()*290);
+    var td = 3 + Math.floor(rng()*4);
+    for(var k=0;k<td && tr+k<365;k++) offSet[tr+k] = true;
+    events.push('第'+(tr+1)+'~'+(tr+td)+'天 外出/寄养未佩戴');
+  }
+
+  var highBase = (typeId === 'healthy' && rng() < 0.22);
+  if(highBase) events.push('天生爱挠高基线（Day 7 解锁个体基线后稳定）');
+
+  _randDog = {name:name, breed:breed, typeLabel:typeLabel, wearLabel:wearLabel, events:events, gt:gt, offSet:offSet, highBase:highBase, noiseSeed:_randSeed+7};
+  renderRandomDog();
+}
+
+function renderRandomDog(){
+  if(!_randDog) return;
+  var res = evalPolicyOnDog(_randDog.gt, _randDog.offSet, _randDog.highBase, mulberry32(_randDog.noiseSeed));
+  var logs = res.logs;
+  var nAlert = logs.filter(function(x){return x.p.type==='alert';}).length;
+  var nRec = logs.filter(function(x){return x.p.type==='rec';}).length;
+  var nWk = logs.filter(function(x){return x.p.type==='wk';}).length;
+  var nOff = logs.filter(function(x){return x.p.type==='off';}).length;
+  var avgM = (logs.length/12).toFixed(1);
+
+  document.getElementById('rand-story').innerHTML =
+    '<b>🐕 本次随机生成：「'+_randDog.name+'」· '+_randDog.breed+'</b> &nbsp;|&nbsp; 体质：<b>'+_randDog.typeLabel+'</b> &nbsp;|&nbsp; 习惯：<b>'+_randDog.wearLabel+'</b>' +
+    '<br><span style="color:var(--muted)">全年真实历程：'+_randDog.events.join('；')+'</span>';
+
+  document.getElementById('rand-kpis').innerHTML =
+    '<div class="kpi"><div class="kv" style="color:var(--cyan)">'+logs.length+' 次</div><div class="kl">全年 Push 总数（月均 '+avgM+' 次）</div></div>' +
+    '<div class="kpi"><div class="kv" style="color:var(--red)">'+nAlert+' 次</div><div class="kl">S1/S2 异常预警（含复提）</div></div>' +
+    '<div class="kpi"><div class="kv" style="color:var(--green)">'+nRec+' 次</div><div class="kl">好转恢复正向通知</div></div>' +
+    '<div class="kpi"><div class="kv" style="color:var(--blue)">'+nWk+' 次</div><div class="kl">周一安稳周报 + 里程碑</div></div>' +
+    '<div class="kpi"><div class="kv" style="color:var(--amber)">'+res.blockedNoise+' 次</div><div class="kl">防抖成功拦截单日假警报</div></div>';
+
+  function sc(v){ return v===-1?'off':(v===-2?'learn':('s'+v)); }
+  function sn(v){ return v===-1?'断联/佩戴不足':(v===-2?'冷启动学习中':['S0 正常','S1 轻度','S2 重度'][v]); }
+  var scRand = synthScratch365(res.gt, res.raw, _randDog.offSet, _randDog.highBase, mulberry32(_randDog.noiseSeed + 99));
+  window._randData = {gt:res.gt, raw:res.raw, app:res.app, pushes:res.pushes, sc:scRand, sn:sn};
+  renderScratchChart('rstrip-sc', scRand, res.gt, 'inspectRandDay');
+  document.getElementById('rlbl-sc').textContent = scratchSummaryText(scRand);
+  function draw(id, arr, isP){
+    var h='';
+    for(var i=0;i<365;i++){
+      var c = isP ? (arr[i]?arr[i].pcls:'p-none') : sc(arr[i]);
+      h += '<div class="sc '+c+'" onmouseenter="inspectRandDay('+i+')" onclick="inspectRandDay('+i+')"></div>';
+    }
+    document.getElementById(id).innerHTML = h;
+  }
+  draw('rstrip-gt', res.gt, false);
+  draw('rstrip-raw', res.raw, false);
+  draw('rstrip-app', res.app, false);
+  draw('rstrip-push', res.pushes, true);
+
+  var cnt = function(arr){ var a=0,b=0,c=0; arr.forEach(function(v){if(v===0)a++;else if(v===1)b++;else if(v===2)c++;}); return 'S0 '+a+'天 · S1 '+b+'天 · S2 '+c+'天'; };
+  document.getElementById('rlbl-gt').textContent = cnt(res.gt);
+  document.getElementById('rlbl-raw').textContent = cnt(res.raw);
+  document.getElementById('rlbl-app').textContent = cnt(res.app);
+  document.getElementById('rlbl-push').textContent = '共 '+logs.length+' 次（预警 '+nAlert+' · 恢复 '+nRec+' · 周报/里程碑 '+nWk+' · 断联 '+nOff+'）';
+  document.getElementById('rand-log-list').innerHTML = logs.length ? logs.map(function(x){
+    return '<div class="log-item"><span style="color:var(--muted)">第 '+x.day+' 天</span><span class="badge '+x.p.cls+'">'+x.p.badge+'</span><span>'+x.p.text+'</span></div>';
+  }).join('') : '<div class="log-item"><span>—</span><span>无推送</span><span>全年静默更新</span></div>';
+}
+
+function inspectRandDay(i){
+  var d = window._randData; if(!d) return;
+  var p = d.pushes[i];
+  document.getElementById('rday-inspect').innerHTML =
+    '<b>第 '+(i+1)+' 天</b> &nbsp;|&nbsp; 真实状态：<b>'+d.sn(d.gt[i])+'</b> &nbsp;→&nbsp; 模型原始输出：<b>'+d.sn(d.raw[i])+'</b> &nbsp;→&nbsp; App 展示：<b>'+d.sn(d.app[i])+'</b><br>' +
+    formatScratchLine(d.sc[i]) + '<br>' +
+    (p ? '<span style="color:var(--cyan)">📱 当日早 09:00 推送 ['+p.badge+']：'+p.text+'</span>' : '<span style="color:var(--muted)">🔕 当日不推 Push（App 首页早 08:30 静默更新）</span>');
+}
+
+function inspectDay(i){
+  var d = window._simData; if(!d) return;
+  var p = d.pushes[i];
+  document.getElementById('day-inspect').innerHTML =
+    '<b>第 '+(i+1)+' 天</b> &nbsp;|&nbsp; 真实状态：<b>'+d.stateName(d.gt[i])+'</b> &nbsp;→&nbsp; 模型原始输出：<b>'+d.stateName(d.raw[i])+'</b> &nbsp;→&nbsp; App 展示：<b>'+d.stateName(d.app[i])+'</b><br>' +
+    formatScratchLine(d.sc[i]) + '<br>' +
+    (p ? '<span style="color:var(--cyan)">📱 当日早 09:00 推送 ['+p.badge+']：'+p.text+'</span>' : '<span style="color:var(--muted)">🔕 当日不推 Push（App 首页早 08:30 静默更新）</span>');
+}
+
+(function init(){
+  var t = new URLSearchParams(window.location.search).get('tab');
+  if(t === 'product' || t === 'sim') switchTab(t);
+})();
+</script>
+</body>
+</html>

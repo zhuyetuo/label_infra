@@ -1,3 +1,4 @@
+import request from "@/utils/request";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import InferModeHelp from "@/components/InferModeHelp";
 import {
@@ -22,13 +23,14 @@ import {
 import { ArrowDownOutlined, DeleteOutlined, DownOutlined, ArrowUpOutlined, EditOutlined, EyeInvisibleOutlined, LinkOutlined, LockOutlined, PlusOutlined, QuestionCircleOutlined, ThunderboltOutlined, UnlockOutlined } from "@ant-design/icons";
 import { getMediaToken, mediaStreamUrl } from "@/api/media";
 import { aiPrelabel, getAiLabelInfo, getSampleMedia, scratchCrosscheck, type AiLabelInfo, type ScratchCross } from "@/api/samples";
+import { blankBadgeOf, getSampleVideoHealth } from "@/components/VideoHealthTag";
 import { getImuMeta } from "@/api/imu";
 import LowlightModal from "@/components/LowlightModal";
 import CamFixModal from "@/components/CamFixModal";
 import DogPicker from "@/components/DogPicker";
 import DogAvatar from "@/components/DogAvatar";
 import { NIGHT_VISION } from "@/config/features";
-import SegmentPanel, { formatMs, REVIEW_NOTE_PRESETS } from "@/components/SegmentPanel";
+import SegmentPanel, { formatMs, REVIEW_NOTE_PRESETS, rememberRelabel } from "@/components/SegmentPanel";
 import CandidatePanel, { candFocus } from "@/components/CandidatePanel";
 import SimilarFramePreview from "@/components/SimilarFramePreview";
 import SimilarHitsGrid from "@/components/SimilarHitsGrid";
@@ -45,7 +47,7 @@ import SyncedVideoGroup from "@/components/SyncedVideoGroup";
 import { TimeBus } from "@/utils/timeBus";
 import { useQuery } from "@tanstack/react-query";
 import { useAuthStore } from "@/stores/authStore";
-import { hintOf, modeLabelOf, type InferMode } from "@/utils/inferMode";
+import { archTagOfModelPath, hintOf, modeLabelOf, withArchPrefix, type InferMode } from "@/utils/inferMode";
 import { INFER_SELECT_PROPS, useInferModes } from "@/hooks/useInferModes";
 import { formatDuration, sampleDisplayName } from "@/utils/sampleName";
 import { getSavedBool, getSavedHeight, getSavedKeys, saveBool, saveHeight, saveKeys } from "@/utils/persistedSize";
@@ -63,7 +65,7 @@ import "./AnnotationWorkspace.css";
 import type { LabelDefinition, LabelItem, Task } from "@/types";
 import { candTitle } from "@/utils/candReason";
 import LoopWaveform, { type AdjustTarget, type LinkedAdjust, type LinkedNeighbor, type LoopInfo } from "@/components/LoopWaveform";
-import { segCarveMotion, segCreate, segDecide, segDedupe, segDelete, segEdit, segMarks, segMergeAdjacent, segResolveOverlap, segSendBackReviewer, segSplit, segTrimZeroSignal } from "@/api/segReview";
+import { segCarveMotion, segCreate, segDecide, segDedupe, segDelete, segEdit, segMarks, segMergeAdjacent, segResolveOverlap, segSendBackReviewer, segAiSplit, segAiSplitRevert, segSplit, segTrimZeroSignal } from "@/api/segReview";
 
 interface Props {
   task: Task | null;
@@ -90,6 +92,12 @@ interface Props {
   jumpToFocus?: boolean;
   /** 打开就循环这一段（片段 id）：数据池里点「看」、链接里的 ?seg= 都走它。波形浮窗跟着弹出，能直接改 */
   initialSegId?: number | null;
+  /** 隐藏「疑似片段」面板（训练集/数据池单条核对时不需要看疑似片段） */
+  hideCandidates?: boolean;
+  /** 训练集抽检模式：属于当前数据集的片段 id 集合、已抽检 id 集合，播放看完自动标记已抽检 */
+  datasetSegIds?: Set<number>;
+  checkedSegIds?: Set<number>;
+  onToggleCheckedSeg?: (itemId: number, checked: boolean) => void;
   labels: LabelDefinition[];
   /** 只读模式：审核/已提交的任务只能看不能改 */
   readOnly?: boolean;
@@ -343,6 +351,8 @@ export interface SegReviewCtx {
 }
 
 interface VideoSrc {
+  /** 黑屏检测的短字（黑屏 / 部分黑 / 读不出），播放器在视角名旁边标红 */
+  blank?: string;
   label: string;
   url: string;
   /** 这一路的第 0 秒在样本时间轴上是第几秒（见 SyncedVideoGroup） */
@@ -398,6 +408,10 @@ export default function AnnotationWorkspace({
   focusCandLabels,
   jumpToFocus,
   initialSegId,
+  hideCandidates,
+  datasetSegIds,
+  checkedSegIds,
+  onToggleCheckedSeg,
   labels,
   readOnly,
   onClose,
@@ -545,12 +559,44 @@ export default function AnnotationWorkspace({
   const bus = useMemo(() => new TimeBus(), [taskId]);
   // 片段区间循环：真正的循环逻辑在 bus/视频组件里跑，这里只留一份给按钮高亮/顶部提示用
   const [loopRange, setLoopRange] = useState<{ startMs: number; endMs: number } | null>(null);
+  const [isPlaying, setIsPlaying] = useState(false);
+  useEffect(() => {
+    setIsPlaying(bus.getPlaying());
+    return bus.onPlayingChange(setIsPlaying);
+  }, [bus]);
   // 机位纠正：就地循环看这一段该是哪一路画面（改的是整场录制）
   const [camFixOpen, setCamFixOpen] = useState(false);
   const [camFixRange, setCamFixRange] = useState<[number, number]>([0, 4000]);
   // 「找相似」：视频当前在第几秒（高频更新，放 ref 不放 state）
   const curSecRef = useRef(0);
-  useEffect(() => bus.onTime((sec) => { curSecRef.current = sec; }), [bus]);
+  const videoMetaRef = useRef<Array<{ id: number; label: string; offsetSec: number }>>([]);
+  const [sharingVideo, setSharingVideo] = useState(false);
+  const [wsJustEditedIds, setWsJustEditedIds] = useState<Set<number>>(() => new Set());
+  useEffect(() => { setWsJustEditedIds(new Set()); }, [taskId]);
+  const autoCheckedRef = useRef<Set<number>>(new Set());
+  const chartFilterRef = useRef<Set<number> | null>(null);
+  const dsCheckCtxRef = useRef({ items, datasetSegIds, checkedSegIds, onToggleCheckedSeg, focusLabelIds });
+  dsCheckCtxRef.current = { items, datasetSegIds, checkedSegIds, onToggleCheckedSeg, focusLabelIds };
+  useEffect(() => { autoCheckedRef.current.clear(); }, [taskId]);
+  useEffect(() => bus.onTime((sec) => {
+    curSecRef.current = sec;
+    const { items: curItems, datasetSegIds: dsIds, checkedSegIds: ckIds, onToggleCheckedSeg: onTog, focusLabelIds: fLids } = dsCheckCtxRef.current;
+    if (!dsIds || !dsIds.size || !onTog || !bus.getPlaying()) return;
+    const cf = chartFilterRef.current;
+    const ms = sec * 1000;
+    for (const it of curItems) {
+      if (it.id <= 0 || ckIds?.has(it.id) || autoCheckedRef.current.has(it.id)) continue;
+      // 只自动标记当前列表筛出来可见的类别，不顺带误标底层「活动」等其他轨片段
+      if (cf != null ? !cf.has(it.id) : (fLids?.length ? !fLids.includes(it.label_id) : false)) continue;
+      const dur = Math.max(1, it.end_time_ms - it.start_time_ms);
+      // 播放中走过片段 50%（或已播放满 1.2s）即刻标为已抽检，2x/4x/8x/16x 倍速循环绝不漏判
+      const triggerAt = it.start_time_ms + Math.min(1200, dur * 0.5);
+      if (ms >= triggerAt && ms <= it.end_time_ms + 600) {
+        autoCheckedRef.current.add(it.id);
+        onTog(it.id, true);
+      }
+    }
+  }), [bus]);
 
   // 刷新页面回来：停在刚才播到的那一刻、接着循环刚才那一段（波形小窗也就跟着回来）。
   // 每个任务一份，存在 localStorage；在任何 effect 之前读出来，免得开头的 0 秒先把它盖掉
@@ -706,6 +752,149 @@ export default function AnnotationWorkspace({
   // 多放一截反而看不出边界在哪；觉得起止不对就去改起止
   const setLoop = (r: { startMs: number; endMs: number } | null) =>
     bus.setLoop(r ? { start: Math.max(0, r.startMs) / 1000, end: r.endMs / 1000 } : null);
+  const copyTextSafe = async (txt: string) => {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(txt);
+        return true;
+      }
+    } catch {}
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = txt;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  };
+
+  const handleShareVideo = async (mode: "page" | "mp4" | "csv" | "json" | "bundle" | "task" = "page") => {
+    if (mode === "csv" || mode === "json" || mode === "bundle") {
+      setSharingVideo(true);
+      try {
+        const res = await request.post<unknown, {
+          sample_code?: string;
+          csv_url?: string | null;
+          csv_filename?: string | null;
+          json_url: string;
+          json_filename: string;
+          expires_days: number;
+        }>(`/tasks/${taskId}/share-data`, null, { params: { days: 7 } });
+        const abs = (u: string) => (u.startsWith("http") ? u : `${window.location.origin}${u}`);
+        if (mode === "csv") {
+          if (!res.csv_url) {
+            message.warning("当前样本暂无原始 IMU CSV 文件");
+            return;
+          }
+          const u = abs(res.csv_url);
+          const ok = await copyTextSafe(u);
+          if (ok) message.success("已复制原始 IMU CSV 下载直链（7 天有效，免登录/Python 可直接读取）");
+          else Modal.info({ title: "原始 IMU CSV 下载直链（7 天有效）", content: u });
+          return;
+        }
+        if (mode === "json") {
+          const u = abs(res.json_url);
+          const ok = await copyTextSafe(u);
+          if (ok) message.success("已复制标注标签 JSON 直链（7 天有效，免登录可直接查看/下载）");
+          else Modal.info({ title: "标注标签 JSON 直链（7 天有效）", content: u });
+          return;
+        }
+        // bundle: CSV + 标签 JSON + 视频分享页一次性复制，方便直接发给实习生做研究
+        const lines: string[] = [
+          `【研究数据分享】任务 #${taskId}${res.sample_code ? ` · ${res.sample_code}` : ""}（7 天免登录有效）`,
+        ];
+        if (res.csv_url) {
+          lines.push(`原始 IMU CSV：${abs(res.csv_url)}`);
+        }
+        lines.push(`标注标签 JSON：${abs(res.json_url)}`);
+        const metas = videoMetaRef.current;
+        if (metas.length > 0) {
+          try {
+            const toks = await Promise.all(metas.map((m) => getMediaToken(m.id, 168)));
+            const vp = new URLSearchParams();
+            vp.set("fids", metas.map((m) => String(m.id)).join(","));
+            vp.set("tokens", toks.map((t) => t.token).join(","));
+            vp.set("labels", metas.map((m) => m.label).join(","));
+            vp.set("offsets", metas.map((m) => String(m.offsetSec)).join(","));
+            vp.set("title", task?.sample_code ? `任务 #${taskId} · ${task.sample_code}` : `任务 #${taskId}`);
+            lines.push(`对照视频页：${window.location.origin}/video-share.html?${vp.toString()}`);
+          } catch {
+            // ignore video token error
+          }
+        }
+        const text = lines.join("\n");
+        const ok = await copyTextSafe(text);
+        if (ok) message.success("已一键复制完整研究数据分享包（CSV + 标签 JSON + 视频，7 天有效）");
+        else Modal.info({ title: "研究数据分享包（7 天有效）", content: <pre style={{ whiteSpace: "pre-wrap", fontSize: 12 }}>{text}</pre> });
+      } catch (e: any) {
+        message.error(e?.response?.data?.detail || "生成数据分享链接失败");
+      } finally {
+        setSharingVideo(false);
+      }
+      return;
+    }
+    if (mode === "task") {
+      const u = `${window.location.origin}/projects?task=${taskId}`;
+      const ok = await copyTextSafe(u);
+      if (ok) message.success("已复制平台任务链接（需登录）");
+      else Modal.info({ title: "平台任务链接", content: u });
+      return;
+    }
+    const metas = videoMetaRef.current;
+    if (!metas.length) {
+      message.warning("当前样本暂无可分享的视频文件");
+      return;
+    }
+    setSharingVideo(true);
+    try {
+      const toks = await Promise.all(metas.map((m) => getMediaToken(m.id, 168)));
+      if (mode === "mp4") {
+        const directUrl = mediaStreamUrl(metas[0].id, toks[0].token);
+        const fullUrl = directUrl.startsWith("http") ? directUrl : `${window.location.origin}${directUrl}`;
+        const ok = await copyTextSafe(fullUrl);
+        if (ok) message.success("已复制 MP4 原视频直链（7 天有效，可直接播放/下载）");
+        else Modal.info({ title: "MP4 原视频直链（7 天有效）", content: fullUrl });
+        return;
+      }
+      const p = new URLSearchParams();
+      p.set("fids", metas.map((m) => String(m.id)).join(","));
+      p.set("tokens", toks.map((t) => t.token).join(","));
+      p.set("labels", metas.map((m) => m.label).join(","));
+      p.set("offsets", metas.map((m) => String(m.offsetSec)).join(","));
+      const dogTitle = task?.sample_code ? `任务 #${taskId} · ${task.sample_code}` : `任务 #${taskId}`;
+      p.set("title", dogTitle);
+      if (loopRange && loopRange.endMs > loopRange.startMs) {
+        p.set("s", (loopRange.startMs / 1000).toFixed(2));
+        p.set("e", (loopRange.endMs / 1000).toFixed(2));
+      } else if (curSecRef.current > 0.5) {
+        p.set("t", curSecRef.current.toFixed(1));
+      }
+      const shareUrl = `${window.location.origin}/video-share.html?${p.toString()}`;
+      const ok = await copyTextSafe(shareUrl);
+      if (ok) {
+        const extra = loopRange
+          ? `（已锁定当前循环片段）`
+          : curSecRef.current > 0.5
+            ? `（已定位到当前进度）`
+            : "";
+        message.success(`已复制免登录视频分享链接（7 天有效）${extra}`);
+      } else {
+        Modal.info({ title: "免登录视频分享链接（7 天有效）", content: shareUrl });
+      }
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || "生成视频分享链接失败");
+    } finally {
+      setSharingVideo(false);
+    }
+  };
+
   /** 打开机位纠正：有循环区间就循环那一段，没有就播播放线前后几秒 */
   const openCamFix = () => {
     const t = curSecRef.current * 1000;
@@ -907,7 +1096,12 @@ export default function AnnotationWorkspace({
     const validEntries = entries
       .map(([label, id], i) => ({ i, label, id }))
       .filter((x): x is { i: number; label: string; id: number } => x.id != null);
-    const tokens = await Promise.all(validEntries.map((x) => getMediaToken(x.id)));
+    const [tokens, health] = await Promise.all([
+      Promise.all(validEntries.map((x) => getMediaToken(x.id))),
+      // 黑屏检测：查不到不影响播放
+      sampleId != null ? getSampleVideoHealth(sampleId).catch(() => ({} as Record<string, never>)) : Promise.resolve({} as Record<string, never>),
+    ]);
+    const metaList: Array<{ id: number; label: string; offsetSec: number }> = [];
     for (let k = 0; k < validEntries.length; k++) {
       const { i, label, id } = validEntries[k];
       cams.push({ value: `cam${i + 1}`, label });
@@ -915,8 +1109,10 @@ export default function AnnotationWorkspace({
       // 这一路的原点跟样本差多少：跨 session 挂过来的那一路（看全场的 cam7 / 室内笼位）
       // 差着几秒到几十分钟，不换算就是放了十几分钟之外的画面
       const off = (media.video_offsets_ms?.[i] ?? 0) / 1000;
-      vids.push({ label, url: mediaStreamUrl(id, token), offsetSec: off });
+      metaList.push({ id, label, offsetSec: off });
+      vids.push({ label, url: mediaStreamUrl(id, token), offsetSec: off, blank: blankBadgeOf(health[`cam${i + 1}`]) });
     }
+    videoMetaRef.current = metaList;
     setVideos(vids);
     setCamList(cams);
     setMediaSite(media.site ?? null);
@@ -1247,6 +1443,7 @@ export default function AnnotationWorkspace({
   // 几百段挤在一起一个个认太累。
   // 筛掉的段挪到时间轴外面（不删、不改顺序）——波形上拖动 / 右键是按下标对回 items 的
   const [chartFilter, setChartFilter] = useState<Set<number> | null>(null);
+  chartFilterRef.current = chartFilter;
   // 人工标注模式（按项目记在本机）：AI 片段先藏起来，从零自己标；在片段列表里选类别就把那几类的 AI 片段拿出来参考
   const manualKey = task?.project_id != null ? `smart-label:manual-mode:${task.project_id}` : null;
   const [manualMode, setManualModeState] = useState(false);
@@ -1536,6 +1733,7 @@ export default function AnnotationWorkspace({
   const relabelPiece = async (it: LabelItem, labelId: number) => {
     if (taskId == null || labelId === it.label_id) return;
     await segEdit(it.id, { start_time_ms: it.start_time_ms, end_time_ms: it.end_time_ms, label_id: labelId });
+    setWsJustEditedIds((prev) => new Set([...prev, it.id]));
     const d = await getDraft(taskId);
     loadItems(d.items);
     syncMain(d.items);
@@ -1663,11 +1861,33 @@ export default function AnnotationWorkspace({
     setPiecesOpenState(v);
     try { localStorage.setItem("smart-label:wave-pieces-open", v ? "1" : "0"); } catch { /* ignore */ }
   };
+  const curLoopItem = loopInfo?.itemId != null ? items.find((x) => x.id === loopInfo.itemId) : undefined;
+  const curLoopTrack = curLoopItem ? trackOf(labelById, curLoopItem.label_id) : null;
+  const overlappingMotionUnderLoop = curLoopItem && curLoopTrack === "behavior"
+    ? items.filter((x) => {
+        if (x.id === curLoopItem.id) return false;
+        if (trackOf(labelById, x.label_id) !== "motion") return false;
+        return Math.min(x.end_time_ms, curLoopItem.end_time_ms) - Math.max(x.start_time_ms, curLoopItem.start_time_ms) >= 200;
+      })
+    : [];
   const splitControls = (
     <>
       <Tooltip title={`把播放线压着的那一段拆成两段（类别不变${segReview ? "，都交回重审" : "，自动保存"}）。也可以在下面波形上按住 Alt 点要拆的位置，或按 Alt+S。拆出来的每段都能接着拆、改类别；点「▶」切到那一段调起止`}>
         <Button size="small" onClick={() => splitAtPlayheadRef.current()}>✂ 在播放线处拆开</Button>
       </Tooltip>
+      {overlappingMotionUnderLoop.length > 0 && taskId != null && !segReview && (!readOnly || canFlag) && (
+        <Popconfirm
+          title={`检测到下方压着 ${overlappingMotionUnderLoop.length} 段「${nameOf(overlappingMotionUnderLoop[0].label_id)}」`}
+          description="是否把压在具体行为下面的活动/静止按重叠处挖洞分成两段，由当前行为替换中间这段？"
+          okText="确认挖洞覆盖"
+          cancelText="取消"
+          onConfirm={() => void handleCarveMotion()}
+        >
+          <Button size="small" style={{ borderColor: "#faad14", color: "#faad14" }}>
+            ⚠ 挖洞覆盖下方「{nameOf(overlappingMotionUnderLoop[0].label_id)}」
+          </Button>
+        </Popconfirm>
+      )}
       {panelItems.length > 1 && (
         <Typography.Link style={{ fontSize: 12 }} onClick={() => setPiecesOpen(!piecesOpen)}>
           {segReview ? `拆成了 ${panelItems.length} 段` : `这段时间里 ${panelItems.length} 段`}
@@ -1982,10 +2202,12 @@ export default function AnnotationWorkspace({
   };
   const relabelItem = async (it: LabelItem, labelId: number) => {
     if (taskId == null || labelId === it.label_id) return;
+    rememberRelabel(task?.project_id, it.label_id, labelId);
     if (win) {
       const insideRemote = await splitForWindowRemote(it, win);
       if (insideRemote) {
         await segEdit(insideRemote.id, { start_time_ms: insideRemote.start_time_ms, end_time_ms: insideRemote.end_time_ms, label_id: labelId });
+        setWsJustEditedIds((prev) => new Set([...prev, insideRemote.id]));
         const d = await getDraft(taskId);
         loadItems(d.items);
         message.success(`已按窗口边界自动切分，仅将窗内部分改为「${nameOf(labelId)}」（窗外保持原样）`);
@@ -1993,6 +2215,7 @@ export default function AnnotationWorkspace({
       }
     }
     await segEdit(it.id, { start_time_ms: it.start_time_ms, end_time_ms: it.end_time_ms, label_id: labelId });
+    setWsJustEditedIds((prev) => new Set([...prev, it.id]));
     const d = await getDraft(taskId);
     loadItems(d.items);
     message.success(`已改成「${nameOf(labelId)}」`);
@@ -2123,6 +2346,17 @@ export default function AnnotationWorkspace({
 
   const updateItems = (ids: number[], patch: Partial<LabelItem>) => {
     const set = new Set(ids);
+    if (patch.label_id != null || patch.uncertain != null) {
+      setWsJustEditedIds((prev) => new Set([...prev, ...ids]));
+    }
+    if (patch.label_id != null) {
+      for (const id of ids) {
+        const prevIt = items.find((x) => x.id === id);
+        if (prevIt && prevIt.label_id !== patch.label_id) {
+          rememberRelabel(task?.project_id, prevIt.label_id, patch.label_id);
+        }
+      }
+    }
     if (win && !readOnly && (patch.label_id != null || patch.ai_confirmed === true)) {
       let didSplit = false;
       setItems((prev) =>
@@ -2699,7 +2933,7 @@ export default function AnnotationWorkspace({
     try { localStorage.setItem("ws-win-hint-ack", "1"); } catch { /* 隐私模式 */ }
   };
   // 当前任务里实际存在的面板（没跑过画面对照 / 不是从模型测试打分进来的就不显示对应面板），按用户顺序
-  const presentPanels: PanelKey[] = panelOrder.filter((k) => (k !== "cross" || hasCross) && (k !== "eval" || hasEval));
+  const presentPanels: PanelKey[] = panelOrder.filter((k) => (k !== "cross" || hasCross) && (k !== "eval" || hasEval) && (k !== "cands" || !hideCandidates));
   const shownPanels = presentPanels.filter((k) => !panelHidden.includes(k));
   /** 折叠掉的面板标签。查看模式下跟「新建片段」挤一行，不单独占一行把下面的面板区往下压 */
   const hiddenPanelKeys = panelHidden.filter((k) => presentPanels.includes(k));
@@ -2962,7 +3196,7 @@ export default function AnnotationWorkspace({
               }
             >
               <Tag style={{ margin: 0 }}>
-                当前：{aiInfo.mode ? modeLabelOf(aiInfo.mode) : "未知版本"}
+                当前：{aiInfo.mode ? withArchPrefix(archTagOfModelPath(aiInfo.model_path), modeLabelOf(aiInfo.mode)) : "未知版本"}
                 {aiInfo.model_path ? ` · ${aiInfo.model_path.split("/").slice(-1)[0]}` : ""}
               </Tag>
             </Tooltip>
@@ -3485,76 +3719,63 @@ export default function AnnotationWorkspace({
     ),
     children: (
       <>
-      {(() => {
-        const missing = (extraFocusSegments ?? []).filter(
-          (es) => !items.some((it) => focusIds.includes(it.label_id) && it.end_time_ms >= es.start_ms - 2000 && it.start_time_ms <= es.end_ms + 2000)
-        );
-        if (!missing.length) return null;
-        return (
-          <div
-            style={{
-              marginBottom: 8,
-              padding: "8px 10px",
-              borderRadius: 6,
-              background: "var(--sl-hl-blue)",
-              border: "1px solid rgba(59,130,246,0.35)",
-              display: "flex",
-              alignItems: "center",
-              gap: 6,
-              flexWrap: "wrap",
-            }}
-          >
-            <span style={{ fontSize: 12, fontWeight: 700, color: "var(--sl-text)" }}>
-              🔎 皮肤评估额外检出（未在「已标注片段」中，{missing.length} 段 · 点时间段直接跳转播放）：
-            </span>
-            {missing.map((es, eIdx) => {
-              const sMs = Math.max(0, es.start_ms - 1500);
-              const eMs = es.end_ms + 1500;
-              const active = loopRange != null && Math.abs(loopRange.startMs - sMs) < 500 && Math.abs(loopRange.endMs - eMs) < 500;
-              const fmtT = (ms: number) => {
-                const sec = Math.max(0, Math.floor(ms / 1000));
-                return `${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}`;
-              };
-              const durTxt = es.dur_s != null ? `${es.dur_s}s` : `${((es.end_ms - es.start_ms) / 1000).toFixed(1)}s`;
-              return (
-                <Tag
-                  key={eIdx}
-                  color={active ? "purple" : "blue"}
-                  style={{ cursor: "pointer", margin: 0, fontSize: 12, fontWeight: active ? 700 : 500 }}
-                  onClick={() => {
-                    setLoop({ startMs: sMs, endMs: eMs });
-                    bus.seek(sMs / 1000);
-                    bus.play("play");
-                  }}
-                >
-                  ▶ {fmtT(es.start_ms)}–{fmtT(es.end_ms)} ({durTxt})
-                </Tag>
-              );
-            })}
-            <div style={{ width: "100%", fontSize: 11, color: "var(--sl-text2)", marginTop: 2 }}>
-              注：这些片段在标注库「已标注片段」中尚未落盘（置信度偏低或未召回），对应低置信候选已自动在下方「疑似片段」筛选并置顶。
-            </div>
-          </div>
-        );
-      })()}
       <SegmentPanel
+        taskId={taskId}
         onFilterChange={setChartFilter}
         manualMode={manualMode}
         persistKey={taskId != null && !segReview ? `seg-panel:${taskId}` : null}
         controlsPortalTarget={segControlsHost}
         projectKey={task?.project_id ?? null}
-        focusMs={initialSeekMs}
+        focusMs={initialSeekMs ?? (initialSegId != null ? items.find((i) => i.id === initialSegId)?.start_time_ms ?? null : null)}
         focusWin={win}
-        items={win ? items.filter((i) => inWin(i.start_time_ms, i.end_time_ms)) : items}
+        items={(() => {
+          const base = win ? items.filter((i) => inWin(i.start_time_ms, i.end_time_ms)) : items;
+          if (!extraFocusSegments?.length || !focusIds.length) return base;
+          const missing = extraFocusSegments.filter(
+            (es) => !base.some((it) => focusIds.includes(it.label_id) && it.end_time_ms >= es.start_ms - 2000 && it.start_time_ms <= es.end_ms + 2000)
+          );
+          if (!missing.length) return base;
+          const virtuals: LabelItem[] = missing.map((es, idx) => ({
+            id: -100000 - idx,
+            label_id: focusIds[0],
+            start_time_ms: es.start_ms,
+            end_time_ms: es.end_ms,
+            source_type: "ai_generated",
+            is_modified: false,
+            ai_confidence: null,
+            ai_model_label: "__snapshot__",
+            ai_confirmed: false,
+            uncertain: false,
+            uncertain_reason: null,
+            from_candidate_id: null,
+            created_by: null,
+            origin_item_id: null,
+          }));
+          return [...base, ...virtuals];
+        })()}
         labels={labels}
         readOnly={readOnly}
         durationMs={durationMs}
         colorOf={colorOf}
         nameOf={nameOf}
+        datasetSegIds={datasetSegIds}
+        checkedSegIds={checkedSegIds}
+        onToggleCheckedSeg={onToggleCheckedSeg}
+        isPlaying={isPlaying}
         onSeek={(ms) => bus.seek(ms / 1000)}
-        onLoop={setLoop}
+        onLoop={(r) => {
+          if (r) {
+            setLoop(r);
+            bus.play("play");
+          } else {
+            bus.play("pause");
+            setLoop(null);
+          }
+        }}
         loopRange={loopRange}
         dupIds={dupIds}
+        externalJustEditedIds={wsJustEditedIds}
+        onClearExternalJustEdited={() => setWsJustEditedIds(new Set())}
         onUpdate={updateItems}
         onDelete={(id) => {
           if (!readOnly) setItems((prev) => prev.filter((x) => x.id !== id));
@@ -3569,6 +3790,47 @@ export default function AnnotationWorkspace({
         onMergeAdjacent={taskId != null && !segReview && (!readOnly || canFlag) ? handleMergeAdjacent : undefined}
         onTrimZeroSignal={taskId != null && hasCsv && !segReview && (!readOnly || canFlag) ? () => handleTrimZeroSignal() : undefined}
         onResolveOverlap={taskId != null && !segReview && (!readOnly || canFlag) ? handleResolveOverlap : undefined}
+        onAiSplit={async (id: number, mode: "auto" | "bark" = "auto") => {
+          const hide = message.loading(mode === "bark" ? "正在按脉冲停顿切分吠叫…" : "AI 专模正在细分该片段…", 0);
+          try {
+            const res = await segAiSplit(id, mode);
+            hide();
+            if ((res.n_bark ?? 0) > 0 || mode === "bark") {
+              message.success(
+                `已按波形停顿切分：吠叫 ${res.n_bark ?? 0} 段${res.n_still ? ` + 静止/休息 ${res.n_still} 段` : ""}${res.n_activity ? ` + 活动 ${res.n_activity} 段` : ""}（可随时点「还原原段」）`,
+                4
+              );
+            } else {
+              message.success(`已用 ${res.model_label || res.model || "AI"} 自动拆成：抓挠 ${res.n_scratch} 段${res.n_shake ? ` + 甩头/抖身 ${res.n_shake} 段` : ""} + 活动 ${res.n_activity} 段（均为 AI 待确认）`, 4);
+            }
+            if (taskId != null) {
+              const fresh = await getDraft(taskId);
+              setItems(fresh.items);
+              onSaved?.();
+            }
+          } catch (e: unknown) {
+            hide();
+            message.error((e as { response?: { data?: { detail?: string } } })?.response?.data?.detail || "AI 自动细分失败");
+          }
+        }}
+        onAiSplitRevert={async (itemIds: number[]) => {
+          const hide = message.loading("正在还原为原段…", 0);
+          try {
+            const res = await segAiSplitRevert(itemIds);
+            hide();
+            const durS = ((res.end_time_ms - res.start_time_ms) / 1000).toFixed(2);
+            message.success(`已合并还原为原段（${formatMs(res.start_time_ms)} – ${formatMs(res.end_time_ms)}，${durS}s）`, 4);
+            bus.seek(res.start_time_ms / 1000);
+            if (taskId != null) {
+              const fresh = await getDraft(taskId);
+              setItems(fresh.items);
+              onSaved?.();
+            }
+          } catch (e: unknown) {
+            hide();
+            message.error((e as { response?: { data?: { detail?: string } } })?.response?.data?.detail || "还原失败");
+          }
+        }}
         onSplit={(id) => {
           const idx = items.findIndex((x) => x.id === id);
           const it = items[idx];
@@ -3696,7 +3958,7 @@ export default function AnnotationWorkspace({
   };
 
   const renderPanel = (k: PanelKey) => {
-    const item = k === "imu" ? imuItem : k === "eval" ? evalItem : k === "cross" ? crossItem : k === "segs" ? segsItem : candsItem;
+    const item = k === "imu" ? imuItem : k === "eval" ? evalItem : k === "cross" ? crossItem : k === "segs" ? segsItem : (hideCandidates ? null : candsItem);
     if (!item) return null;
     const el = (
       <Collapse
@@ -4110,6 +4372,31 @@ export default function AnnotationWorkspace({
           {task && mediaSite !== "yingpeng" && (role === "admin" || role === "super_admin") && (
             <Tooltip title="画面不是这一间（或这只狗不在画面里）时用：循环看这一段，把放这只狗的那一路选成它实际的房间。改的是这一场录制，同时段的所有样本一起换">
               <Button size="small" onClick={openCamFix}>机位纠正</Button>
+            </Tooltip>
+          )}
+          {videos.length > 0 && (
+            <Tooltip title="一键复制免登录视频分享链接（7 天有效，自动带当前播放进度或循环片段）；点右侧箭头可复制 MP4 直链">
+              <Dropdown.Button
+                size="small"
+                loading={sharingVideo}
+                icon={<DownOutlined />}
+                onClick={() => handleShareVideo("page")}
+                menu={{
+                  items: [
+                    { key: "page", label: "🎬 复制免登录视频分享页（带进度/片段 · 7天）" },
+                    { key: "mp4", label: "📹 复制 MP4 原视频直链（可直接播/下载 · 7天）" },
+                    { type: "divider" as const },
+                    { key: "csv", label: "📊 复制原始 IMU CSV 直链（免登录下载/Python直读 · 7天）" },
+                    { key: "json", label: "🏷️ 复制标注标签 JSON 直链（免登录查看/下载 · 7天）" },
+                    { key: "bundle", label: "📦 一键复制研究包（CSV + 标签 JSON + 视频 · 7天）" },
+                    { type: "divider" as const },
+                    { key: "task", label: "🔗 复制平台任务链接（需登录）" },
+                  ],
+                  onClick: ({ key }) => handleShareVideo(key as "page" | "mp4" | "csv" | "json" | "bundle" | "task"),
+                }}
+              >
+                <LinkOutlined /> 分享视频/数据
+              </Dropdown.Button>
             </Tooltip>
           )}
           {win && (

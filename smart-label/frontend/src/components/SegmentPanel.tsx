@@ -3,8 +3,10 @@ import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { recentLabels, rememberLabel } from "@/utils/recentLabels";
 import LabelTreeSelect from "@/components/LabelTreeSelect";
-import { Button, Checkbox, Dropdown, Input, InputNumber, Modal, Popconfirm, Popover, Select, Space, Table, Tag, Tooltip, Typography, type MenuProps } from "antd";
-import { BarChartOutlined, CheckOutlined, DownOutlined, QuestionCircleOutlined, RetweetOutlined, WarningOutlined } from "@ant-design/icons";
+import { Button, Checkbox, Dropdown, Input, InputNumber, Modal, Popconfirm, Popover, Select, Space, Table, Tag, Tooltip, Typography, message, type MenuProps } from "antd";
+import request, { errMsg } from "@/utils/request";
+import InlineGateControl, { GATE_PRESETS, evalInlineGate, type GatePresetKey, type InlineGateCfg, type SegPhysMetrics } from "@/components/InlineGateControl";
+import { BarChartOutlined, CheckOutlined, DownOutlined, QuestionCircleOutlined, PauseCircleOutlined, PlayCircleOutlined, RetweetOutlined, WarningOutlined } from "@ant-design/icons";
 import type { LabelDefinition, LabelItem } from "@/types";
 import { TRACK_NAME, byId, descendantIds, isBehaviorTrack, trackOf } from "@/utils/labelTree";
 import { REASON_LABEL, candTitle } from "@/utils/candReason";
@@ -13,6 +15,39 @@ import { OVERLAP_KIND_NAME, computeOverlaps, type OverlapHit } from "@/utils/ove
 
 // 已标注片段列表：筛选、统计、AI 片段的人工确认/纠正都在这里。
 // 标注和审核共用（审核 readOnly，只能看不能改）。
+
+type SplitRow = LabelItem & {
+  __isGroup?: boolean;
+  __groupKey?: string;
+  __depth?: number;
+  __count?: number;
+  __summary?: string;
+  __collapsed?: boolean;
+  __childIds?: number[];
+  __pendingIds?: number[];
+  __level?: number;
+};
+
+function parseSplitPath(lbl?: string | null): string[] | null {
+  if (!lbl || !lbl.startsWith("S:")) return null;
+  const parts = lbl.slice(2).split(">").map((s) => s.trim()).filter(Boolean);
+  return parts.length ? parts : null;
+}
+
+function parseSpanTagMs(tag: string): [number, number] | null {
+  const m = /^(\d+)-(\d+)$/.exec(tag);
+  if (!m) return null;
+  return [Number(m[1]) * 1000, Number(m[2]) * 1000];
+}
+
+function hashNegId(key: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < key.length; i++) {
+    h ^= key.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return -((Math.abs(h) % 900000000) + 1000);
+}
 
 type SourceFilter =
   | "all"
@@ -162,19 +197,20 @@ const RELABEL_KEY = (pk: number | string | null | undefined) => `smart-label:rel
 function relabelHistory(pk: number | string | null | undefined): { from: number; to: number }[] {
   try { const v = JSON.parse(localStorage.getItem(RELABEL_KEY(pk)) || "[]"); return Array.isArray(v) ? v : []; } catch { return []; }
 }
-function rememberRelabel(pk: number | string | null | undefined, from: number, to: number) {
+export function rememberRelabel(pk: number | string | null | undefined, from: number, to: number) {
   if (from === to) return;
   try { localStorage.setItem(RELABEL_KEY(pk), JSON.stringify([...relabelHistory(pk), { from, to }].slice(-30))); } catch { /* ignore */ }
+  window.dispatchEvent(new CustomEvent("smart-label:relabel-hist"));
 }
 export function guessRelabel(hist: { from: number; to: number }[], from: number): number | null {
-  const pick = (xs: { from: number; to: number }[]) => {
-    const n = new Map<number, number>();
-    xs.forEach((x, k) => n.set(x.to, (n.get(x.to) ?? 0) + 1 + k / 1000));   // 一样多时越近的越靠前
-    let best: number | null = null, bn = 0;
-    for (const [to, c] of n) if (to !== from && c > bn) { best = to; bn = c; }
-    return best;
-  };
-  return pick(hist.filter((h) => h.from === from)) ?? pick(hist.slice(-10));
+  // 直接取「最近一次」改成的目标类别（先按同原类别找最近一次，没有就取全局最近一次），点完新类别立刻跟着换
+  for (let i = hist.length - 1; i >= 0; i--) {
+    if (hist[i].from === from && hist[i].to !== from) return hist[i].to;
+  }
+  for (let i = hist.length - 1; i >= 0; i--) {
+    if (hist[i].to !== from) return hist[i].to;
+  }
+  return null;
 }
 
 interface Props {
@@ -193,6 +229,7 @@ interface Props {
   /** 区间循环播放某段（反复看起止对不对）；传 null 停止。当前循环的区间用 loopRange 传回来高亮 */
   onLoop?: (range: { startMs: number; endMs: number } | null) => void;
   loopRange?: { startMs: number; endMs: number } | null;
+  isPlaying?: boolean;
   /** 改类别/起止/确认状态。改类别或起止时调用方负责把 AI 片段标成"已纠正"并清掉确认 */
   onUpdate: (
     ids: number[],
@@ -211,10 +248,18 @@ interface Props {
   onTrimZeroSignal?: () => Promise<void>;
   /** 冲突/重叠解决：由 winner 覆盖 loser（自动裁剪/拆分/删除 loser 的重叠部分） */
   onResolveOverlap?: (winnerId: number, loserId: number) => Promise<void>;
+  /** 训练集抽检模式：属于当前数据集的片段 id 集合、已抽检的 id 集合，以及切换回调 */
+  datasetSegIds?: Set<number>;
+  checkedSegIds?: Set<number>;
+  onToggleCheckedSeg?: (itemId: number, checked: boolean) => void;
   /** 只读时也能删（管理员 / 审核员直接删到服务器，不用认领）。删前都要确认 */
   canDeleteReadOnly?: boolean;
   /** 拆开这一段：播放线压在这段上就从播放线拆，否则对半拆 */
   onSplit?: (id: number) => void;
+  /** AI 自动把超长脏片段细分成 抓挠 + 活动 子段 */
+  onAiSplit?: (id: number, mode?: "auto" | "bark") => void | Promise<void>;
+  /** 把 AI细分 目录下的子段合回原来的 1 条原段 */
+  onAiSplitRevert?: (itemIds: number[]) => void | Promise<void>;
   /** 夜视增强：把这一段黑得看不见的画面捞出来看清楚（夜里那几路才用得上）。
    *  给的是整段起止，不是中点——抓挠是动作，单帧判不出来，得能循环播放 */
   onLowlight?: (startMs: number, endMs: number) => void;
@@ -253,11 +298,15 @@ interface Props {
    * 命中它的那条片段排到最前并高亮——不然人得在几十上百条里自己找刚点的是哪条。
    */
   focusMs?: number | null;
+  taskId?: number | null;
   /** 筛选（类别 / 来源 / 置信度）变了告诉外面：列表里留下的这些片段 id，工作台让波形图也只画它们；null = 没筛 */
   onFilterChange?: (itemIds: Set<number> | null) => void;
   /** 人工标注模式：没选类别时 AI 的片段先藏起来（列表和波形都不显示），从零自己标；
    *  选了类别（比如抓挠）就把这几类的 AI 片段拿出来当参考——半自动 */
   manualMode?: boolean;
+  /** 外部（如波形浮窗、只读快捷改类别）刚改过的片段 id，同样无视筛选保留显示 */
+  externalJustEditedIds?: Set<number>;
+  onClearExternalJustEdited?: () => void;
 }
 
 export default function SegmentPanel({
@@ -273,8 +322,12 @@ export default function SegmentPanel({
   onSeek,
   onLoop,
   loopRange,
+  isPlaying,
   onUpdate,
   onDelete,
+  datasetSegIds,
+  checkedSegIds,
+  onToggleCheckedSeg,
   canDeleteReadOnly,
   onRelabelRemote,
   onMarksRemote,
@@ -284,6 +337,8 @@ export default function SegmentPanel({
   onTrimZeroSignal,
   onResolveOverlap,
   onSplit,
+  onAiSplit,
+  onAiSplitRevert,
   onLowlight,
   onReturnToCandidate,
   dupIds,
@@ -297,7 +352,10 @@ export default function SegmentPanel({
   initialFlaggedOnly,
   controlsPortalTarget,
   focusMs,
+  taskId,
   projectKey,
+  externalJustEditedIds,
+  onClearExternalJustEdited,
 }: Props) {
   const labelMap = useMemo(() => byId(labels), [labels]);
   const usedTracks = useMemo(() => new Set(labels.map((l) => trackOf(labelMap, l.id)).filter(Boolean)), [labels, labelMap]);
@@ -403,16 +461,30 @@ export default function SegmentPanel({
   }, [adjacentGroups]);
   const isLooping = (startMs: number, endMs: number) =>
     loopRange != null && loopRange.startMs === startMs && loopRange.endMs === endMs;
-  // 每行的"循环"按钮：正在循环这一段时变成"停止"
+  // 每行的"循环播放"按钮：只有真正在播放且处于该段循环时才显示红色「停止播放」；
+  // 预览/暂停态显示显眼的蓝色「▶ 循环播放」，点一下直接开播
   const loopButton = (startMs: number, endMs: number) =>
     onLoop ? (
-      isLooping(startMs, endMs) ? (
-        <Button size="small" type="link" danger style={{ paddingInline: 4 }} icon={<RetweetOutlined />} onClick={() => onLoop(null)}>
+      isLooping(startMs, endMs) && isPlaying ? (
+        <Button
+          size="small"
+          type="primary"
+          danger
+          style={{ paddingInline: 8, height: 22, fontSize: 12 }}
+          icon={<PauseCircleOutlined />}
+          onClick={() => onLoop(null)}
+        >
           停止
         </Button>
       ) : (
-        <Button size="small" type="link" style={{ paddingInline: 4 }} icon={<RetweetOutlined />} onClick={() => onLoop({ startMs, endMs })}>
-          循环
+        <Button
+          size="small"
+          type="primary"
+          style={{ paddingInline: 8, height: 22, fontSize: 12 }}
+          icon={<PlayCircleOutlined />}
+          onClick={() => onLoop({ startMs, endMs })}
+        >
+          循环播放
         </Button>
       )
     ) : null;
@@ -463,7 +535,13 @@ export default function SegmentPanel({
   // 刚在这一屏改过的片段（改了类别、或标了待定）。筛选着「抓挠」时把一条改成
   // 「甩身体」，它立刻就不满足筛选条件了——要是直接消失，人根本确认不了自己
   // 刚才改成了什么。这里把这些 id 记下来，无视筛选一直显示，直到手动收起。
-  const [justEdited, setJustEdited] = useState<Set<number>>(new Set());
+  const [justEditedLocal, setJustEdited] = useState<Set<number>>(new Set());
+  const justEdited = useMemo(() => {
+    if (!externalJustEditedIds || externalJustEditedIds.size === 0) return justEditedLocal;
+    const merged = new Set(justEditedLocal);
+    for (const id of externalJustEditedIds) merged.add(id);
+    return merged;
+  }, [justEditedLocal, externalJustEditedIds]);
   const update: Props["onUpdate"] = (ids, patch) => {
     // 只有"会让它从当前筛选里掉出去"的改动才需要留住；确认/取消确认不算
     if (patch.label_id != null || patch.uncertain != null) {
@@ -508,7 +586,7 @@ export default function SegmentPanel({
   const sorted = useMemo(() => {
     const base = [...items].sort((a, b) => a.start_time_ms - b.start_time_ms);
     if (focusMs == null) return base;
-    const hit = (i: LabelItem) => i.start_time_ms <= focusMs && focusMs < i.end_time_ms;
+    const hit = (i: LabelItem) => i.start_time_ms - 1500 <= focusMs && focusMs <= i.end_time_ms + 1500;
     const near = (i: LabelItem) => Math.abs(i.start_time_ms - focusMs);
     const hits = base.filter(hit).sort((a, b) => near(a) - near(b));
     if (hits.length === 0) return base;
@@ -579,17 +657,126 @@ export default function SegmentPanel({
       </Popover>
     );
   };
+
+  // 工作台内一键 6 轴物理门控即时预览
+  const [gatePreset, setGatePreset] = useState<GatePresetKey>("off");
+  const [gateCfg, setGateCfg] = useState<InlineGateCfg>(GATE_PRESETS.off);
+  const [gateHideBlocked, setGateHideBlocked] = useState(false);
+  const [gateMetrics, setGateMetrics] = useState<Record<string, SegPhysMetrics>>({});
+  const [gateMetricsTaskId, setGateMetricsTaskId] = useState<number | null>(null);
+  const [gateSizeGroup, setGateSizeGroup] = useState<"small" | "medlarge">("medlarge");
+  const [gateLiveFull, setGateLiveFull] = useState<{ small: InlineGateCfg; medlarge: InlineGateCfg } | null>(null);
+  const [gateLoading, setGateLoading] = useState(false);
+  const [gateSaving, setGateSaving] = useState(false);
+
+  const loadGateMetrics = async (force = false) => {
+    if (!taskId) return;
+    if (!force && gateMetricsTaskId === taskId && Object.keys(gateMetrics).length > 0) return;
+    setGateLoading(true);
+    try {
+      const data = await request.get<
+        never,
+        {
+          size_group?: "small" | "medlarge";
+          live_config?: { small?: Partial<InlineGateCfg>; medlarge?: Partial<InlineGateCfg> };
+          metrics?: Record<string, SegPhysMetrics>;
+        }
+      >(`/tasks/${taskId}/gate-metrics`);
+      const sz = data.size_group === "small" ? "small" : "medlarge";
+      setGateSizeGroup(sz);
+      setGateMetrics(data.metrics || {});
+      setGateMetricsTaskId(taskId);
+      if (data.live_config) {
+        setGateLiveFull({
+          small: { ...GATE_PRESETS.strict, ...(data.live_config.small || {}) },
+          medlarge: { ...GATE_PRESETS.strict, ...(data.live_config.medlarge || {}) },
+        });
+      }
+    } catch (e) {
+      message.error(`拉取门控物理指标失败：${errMsg(e)}`);
+    } finally {
+      setGateLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    setGateMetrics({});
+    setGateMetricsTaskId(null);
+    if (taskId && gateCfg.enabled) {
+      loadGateMetrics(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [taskId]);
+
+  const handleSelectGatePreset = (k: GatePresetKey) => {
+    setGatePreset(k);
+    if (k === "live" && gateLiveFull) {
+      setGateCfg({ ...gateLiveFull[gateSizeGroup], enabled: true });
+    } else if (k !== "live" && k !== "custom") {
+      setGateCfg({ ...GATE_PRESETS[k] });
+    }
+    if (k !== "off") loadGateMetrics(false);
+  };
+
+  const handlePatchGateCfg = (patch: Partial<InlineGateCfg>) => {
+    setGatePreset("custom");
+    setGateCfg((prev) => ({ ...prev, ...patch }));
+    loadGateMetrics(false);
+  };
+
+  const handleSaveGateLive = async () => {
+    setGateSaving(true);
+    try {
+      const payload = {
+        small: gateSizeGroup === "small" ? gateCfg : (gateLiveFull?.small ?? GATE_PRESETS.strict),
+        medlarge: gateSizeGroup === "medlarge" ? gateCfg : (gateLiveFull?.medlarge ?? GATE_PRESETS.strict),
+      };
+      const saved = await request.put<never, { small: InlineGateCfg; medlarge: InlineGateCfg }>(
+        "/model-versions/gate-tuner/config",
+        payload
+      );
+      setGateLiveFull(saved);
+      message.success(`已保存为线上「${gateSizeGroup === "small" ? "小型犬" : "中大型犬"}」默认门控（无需重启立即生效）`);
+    } catch (e) {
+      message.error(`保存线上门控失败：${errMsg(e)}`);
+    } finally {
+      setGateSaving(false);
+    }
+  };
+
+  const gateEvalMap = useMemo(() => {
+    const m = new Map<number, { pass: boolean; reasons: string[] }>();
+    if (!gateCfg.enabled) return m;
+    for (const [sid, feat] of Object.entries(gateMetrics)) {
+      m.set(Number(sid), evalInlineGate(feat, gateCfg));
+    }
+    return m;
+  }, [gateMetrics, gateCfg]);
+
+  const gateStats = useMemo(() => {
+    let total = 0;
+    let blocked = 0;
+    gateEvalMap.forEach((v) => {
+      total++;
+      if (!v.pass) blocked++;
+    });
+    return { total, blocked };
+  }, [gateEvalMap]);
+
   const filtered = useMemo(
     () =>
       sorted.filter((i) => {
         // 刚改过的一律留着，好让人核对自己改成了什么
         if (justEdited.has(i.id)) return true;
+        const matchLabel = (item: LabelItem) =>
+          filterLabelSet.has(item.label_id) ||
+          (item.ai_label_id != null && filterLabelSet.has(item.ai_label_id));
         if (filterSource === "overlap") {
           if (!overlaps.has(i.id)) return false;
-          if (filterLabels.length && !filterLabelSet.has(i.label_id)) return false;
+          if (filterLabels.length && !matchLabel(i)) return false;
           return true;
         }
-        if (filterLabels.length && !filterLabelSet.has(i.label_id)) return false;
+        if (filterLabels.length && !matchLabel(i)) return false;
         const st = aiState(i);
         if (manualMode && !filterLabels.length && filterSource === "all" && st) return false;
         if (filterSource === "ai" && !st) return false;
@@ -616,15 +803,182 @@ export default function SegmentPanel({
         if (filterSource.startsWith("seg_") && i.uncertain) return false;
         if (minConf != null && (i.ai_confidence == null || i.ai_confidence * 100 < minConf)) return false;
         if (maxConf != null && (i.ai_confidence == null || i.ai_confidence * 100 > maxConf)) return false;
+        if (gateCfg.enabled && gateHideBlocked) {
+          const ev = gateEvalMap.get(i.id);
+          if (ev && !ev.pass) return false;
+        }
         return true;
       }),
-    [sorted, filterLabelSet, filterSource, minConf, maxConf, justEdited, overlaps, manualMode]
+    [sorted, filterLabelSet, filterSource, minConf, maxConf, justEdited, overlaps, manualMode, gateCfg.enabled, gateHideBlocked, gateEvalMap]
   );
   const filterActive = !!manualMode || filterLabels.length > 0 || filterSource !== "all" || minConf != null || maxConf != null;
   useEffect(() => {
     onFilterChange?.(filterActive ? new Set(filtered.map((i) => i.id)) : null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filtered, filterActive]);
+
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
+  const [tableSort, setTableSort] = useState<{ field: "dur" | "conf" | null; order: "ascend" | "descend" | null }>({ field: null, order: null });
+  const toggleGroup = (gKey: string) =>
+    setCollapsedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(gKey)) next.delete(gKey);
+      else next.add(gKey);
+      return next;
+    });
+
+  // 把带多级 AI细分 谱系（S:18-52 / S:18-52>33-52）的子段组织成可折叠的二级/三级目录
+  const displayRows = useMemo<SplitRow[]>(() => {
+    const hasAnySplit = filtered.some((i) => parseSplitPath(i.ai_model_label) !== null);
+    if (!hasAnySplit) {
+      if (!tableSort.field || !tableSort.order) return filtered;
+      const mul = tableSort.order === "ascend" ? 1 : -1;
+      const durOf = (i: LabelItem) =>
+        focusWin ? Math.min(i.end_time_ms, focusWin.e) - Math.max(i.start_time_ms, focusWin.s) : i.end_time_ms - i.start_time_ms;
+      return [...filtered].sort((a, b) =>
+        tableSort.field === "dur"
+          ? (durOf(a) - durOf(b)) * mul
+          : ((a.ai_confidence ?? -1) - (b.ai_confidence ?? -1)) * mul
+      );
+    }
+
+    const rootMap = new Map<string, LabelItem[]>();
+    for (const i of filtered) {
+      const p = parseSplitPath(i.ai_model_label);
+      if (p) {
+        const rk = p[0];
+        const arr = rootMap.get(rk);
+        if (arr) arr.push(i);
+        else rootMap.set(rk, [i]);
+      }
+    }
+    // 把落在 AI细分原段 时间区间内的其它片段（如去重/消重叠切出来的中间「活动」段）也归入该目录按时间穿插显示
+    const rootBounds = new Map<string, [number, number]>();
+    for (const [rk, members] of rootMap.entries()) {
+      const parsed = parseSpanTagMs(rk);
+      const minS = parsed ? parsed[0] : Math.min(...members.map((m) => m.start_time_ms));
+      const maxE = parsed ? parsed[1] : Math.max(...members.map((m) => m.end_time_ms));
+      rootBounds.set(rk, [minS, maxE]);
+    }
+    const absorbedIds = new Set<number>();
+    const existingInRoot = new Set<number>(filtered.filter((x) => parseSplitPath(x.ai_model_label) !== null).map((x) => x.id));
+    for (const i of sorted) {
+      if (existingInRoot.has(i.id) || parseSplitPath(i.ai_model_label)) continue;
+      for (const [rk, [minS, maxE]] of rootBounds.entries()) {
+        if (i.start_time_ms >= minS - 500 && i.end_time_ms <= maxE + 500) {
+          rootMap.get(rk)!.push(i);
+          absorbedIds.add(i.id);
+          break;
+        }
+      }
+    }
+
+    const emitNode = (prefixParts: string[], members: LabelItem[], out: SplitRow[]) => {
+      const gKey = prefixParts.join(">");
+      const level = prefixParts.length;
+      const collapsed = collapsedGroups.has(gKey);
+      const spanTag = prefixParts[prefixParts.length - 1];
+      const parsedSpan = parseSpanTagMs(spanTag);
+      const minS = parsedSpan ? parsedSpan[0] : Math.min(...members.map((m) => m.start_time_ms));
+      const maxE = parsedSpan ? parsedSpan[1] : Math.max(...members.map((m) => m.end_time_ms));
+      const cntByLbl = new Map<string, number>();
+      const pendingIds: number[] = [];
+      for (const m of members) {
+        const nm = nameOf(m.label_id);
+        cntByLbl.set(nm, (cntByLbl.get(nm) ?? 0) + 1);
+        if (aiState(m) === "pending") pendingIds.push(m.id);
+      }
+      const summary = Array.from(cntByLbl.entries())
+        .map(([k, v]) => `${k} ${v}`)
+        .join(" · ");
+
+      out.push({
+        ...(members[0] as LabelItem),
+        id: hashNegId(gKey),
+        start_time_ms: minS,
+        end_time_ms: maxE,
+        __isGroup: true,
+        __groupKey: gKey,
+        __depth: level - 1,
+        __level: level,
+        __count: members.length,
+        __summary: summary,
+        __collapsed: collapsed,
+        __childIds: members.filter((m) => parseSplitPath(m.ai_model_label) !== null).map((m) => m.id),
+        __pendingIds: pendingIds,
+      });
+      if (collapsed) return;
+
+      // 直接子段 + 更深一层子目录，按时间先后交错排列
+      const subMap = new Map<string, LabelItem[]>();
+      const direct: LabelItem[] = [];
+      for (const m of members) {
+        const p = parseSplitPath(m.ai_model_label) || [];
+        if (p.length > level) {
+          const nextSeg = p[level];
+          const arr = subMap.get(nextSeg);
+          if (arr) arr.push(m);
+          else subMap.set(nextSeg, [m]);
+        } else {
+          direct.push(m);
+        }
+      }
+      type Entry = { t: number; kind: "item"; item: LabelItem } | { t: number; kind: "sub"; seg: string; list: LabelItem[] };
+      const entries: Entry[] = direct.map((item) => ({ t: item.start_time_ms, kind: "item", item }));
+      for (const [seg, list] of subMap.entries()) {
+        entries.push({ t: Math.min(...list.map((x) => x.start_time_ms)), kind: "sub", seg, list });
+      }
+      entries.sort((a, b) => a.t - b.t);
+      for (const e of entries) {
+        if (e.kind === "item") {
+          out.push({ ...e.item, __depth: level });
+        } else {
+          emitNode([...prefixParts, e.seg], e.list, out);
+        }
+      }
+    };
+
+    // 先组装顶层节点（普通段 + 根目录），按当前列排序后再展开子段，保证子段永远紧跟在父目录下面不被拆散
+    type TopEntry =
+      | { kind: "item"; item: LabelItem; dur: number; conf: number; origIdx: number }
+      | { kind: "root"; rootKey: string; members: LabelItem[]; dur: number; conf: number; origIdx: number };
+    const tops: TopEntry[] = [];
+    const emittedRoots = new Set<string>();
+    let seq = 0;
+    const durOf = (i: LabelItem) =>
+      focusWin ? Math.min(i.end_time_ms, focusWin.e) - Math.max(i.start_time_ms, focusWin.s) : i.end_time_ms - i.start_time_ms;
+
+    for (const i of filtered) {
+      const p = parseSplitPath(i.ai_model_label);
+      if (!p) {
+        if (absorbedIds.has(i.id)) continue;
+        tops.push({ kind: "item", item: i, dur: durOf(i), conf: i.ai_confidence ?? -1, origIdx: seq++ });
+      } else if (!emittedRoots.has(p[0])) {
+        emittedRoots.add(p[0]);
+        const members = rootMap.get(p[0])!;
+        const parsed = parseSpanTagMs(p[0]);
+        const minS = parsed ? parsed[0] : Math.min(...members.map((m) => m.start_time_ms));
+        const maxE = parsed ? parsed[1] : Math.max(...members.map((m) => m.end_time_ms));
+        const maxConf = Math.max(...members.map((m) => m.ai_confidence ?? -1));
+        tops.push({ kind: "root", rootKey: p[0], members, dur: maxE - minS, conf: maxConf, origIdx: seq++ });
+      }
+    }
+
+    if (tableSort.field && tableSort.order) {
+      const mul = tableSort.order === "ascend" ? 1 : -1;
+      tops.sort((a, b) => {
+        const d = tableSort.field === "dur" ? a.dur - b.dur : a.conf - b.conf;
+        return d !== 0 ? d * mul : a.origIdx - b.origIdx;
+      });
+    }
+
+    const out: SplitRow[] = [];
+    for (const t of tops) {
+      if (t.kind === "item") out.push(t.item);
+      else emitNode([t.rootKey], t.members, out);
+    }
+    return out;
+  }, [filtered, collapsedGroups, labelMap, tableSort, focusWin]);
 
   // 按类别统计：数量、总时长、置信度范围、待确认/已确认/已纠正/人工各多少
   const stats = useMemo(() => {
@@ -721,7 +1075,12 @@ export default function SegmentPanel({
     setRecent(recentLabels(projectKey));
   };
   const [relabelHist, setRelabelHist] = useState(() => relabelHistory(projectKey));
-  useEffect(() => setRelabelHist(relabelHistory(projectKey)), [projectKey]);
+  useEffect(() => {
+    setRelabelHist(relabelHistory(projectKey));
+    const onUpd = () => setRelabelHist(relabelHistory(projectKey));
+    window.addEventListener("smart-label:relabel-hist", onUpd);
+    return () => window.removeEventListener("smart-label:relabel-hist", onUpd);
+  }, [projectKey]);
   const canRelabel = !readOnly || !!onRelabelRemote;
   /** 改一条的类别：编辑模式改草稿，只看模式直接落库；都记一笔「从什么改成什么」，下次好猜 */
   const relabel = (i: LabelItem, to: number) => {
@@ -729,6 +1088,7 @@ export default function SegmentPanel({
     rememberRelabel(projectKey, i.label_id, to);
     setRelabelHist(relabelHistory(projectKey));
     noteLabel(to);
+    setJustEdited((prev) => new Set([...prev, i.id]));
     if (readOnly) void onRelabelRemote?.(i, to);
     else update([i.id], { label_id: to });
   };
@@ -996,9 +1356,26 @@ export default function SegmentPanel({
             </>
           )}
         </Typography.Text>
+        {taskId != null && (
+          <InlineGateControl
+            preset={gatePreset}
+            onSelectPreset={handleSelectGatePreset}
+            cfg={gateCfg}
+            onPatchCfg={handlePatchGateCfg}
+            hideBlocked={gateHideBlocked}
+            onHideBlockedChange={setGateHideBlocked}
+            sizeGroup={gateSizeGroup}
+            totalScratch={gateStats.total}
+            blockedCount={gateStats.blocked}
+            loading={gateLoading}
+            onOpenLoad={() => loadGateMetrics(false)}
+            onSaveLive={handleSaveGateLive}
+            saving={gateSaving}
+          />
+        )}
         {justEdited.size > 0 && (
           <Tooltip title="改过类别/标了待定的那几条现在无视筛选一直显示，核对完可以收起来">
-            <Button size="small" onClick={() => setJustEdited(new Set())}>
+            <Button size="small" onClick={() => { setJustEdited(new Set()); onClearExternalJustEdited?.(); }}>
               收起刚改的 {justEdited.size} 条
             </Button>
           </Tooltip>
@@ -1205,12 +1582,18 @@ export default function SegmentPanel({
       <Table
         size="small"
         rowKey="id"
-        dataSource={filtered}
+        dataSource={displayRows}
         pagination={false}
+        onChange={(_pag, _flt, sorter) => {
+          const st = Array.isArray(sorter) ? sorter[0] : sorter;
+          const k = st?.columnKey === "dur" || st?.columnKey === "conf" ? st.columnKey : null;
+          setTableSort({ field: st?.order ? k : null, order: (st?.order as "ascend" | "descend" | null) ?? null });
+        }}
         // 勾选是为了批量改类别。只读时不给——看的人改不了，多一列白占宽度
         rowSelection={readOnly ? undefined : {
           selectedRowKeys: picked,
-          onChange: (keys) => setPicked(keys as number[]),
+          onChange: (keys) => setPicked((keys as number[]).filter((k) => k > 0)),
+          getCheckboxProps: (r: SplitRow) => ({ disabled: !!r.__isGroup }),
           columnWidth: 36,
           // 表头那个全选只管**当前筛出来的**，跟人看到的一致；想连没筛出来的
           // 一起改，先把筛选清掉
@@ -1220,11 +1603,12 @@ export default function SegmentPanel({
         virtual
         scroll={{ x: 900, y: 220 }}
         locale={{ emptyText: items.length ? "没有符合筛选条件的片段" : "还没有标注片段" }}
-        rowClassName={(i) =>
+        rowClassName={(i: SplitRow) =>
           [
-            aiState(i) === "pending" ? "seg-row--pending" : "",
+            i.__isGroup ? "seg-row--split-group" : "",
+            !i.__isGroup && aiState(i) === "pending" ? "seg-row--pending" : "",
             // 点「去修」进来的那一条：排在最前还不够，几十行里第一行也未必显眼
-            focusMs != null && i.start_time_ms <= focusMs && focusMs < i.end_time_ms
+            !i.__isGroup && focusMs != null && i.start_time_ms - 1500 <= focusMs && focusMs <= i.end_time_ms + 1500
               ? "seg-row--focus"
               : "",
           ]
@@ -1232,12 +1616,71 @@ export default function SegmentPanel({
             .join(" ")
         }
         columns={[
+          ...(datasetSegIds && datasetSegIds.size > 0
+            ? [{
+                title: <Tooltip title="播放看完这段会自动标「已抽检」，也可手动点切换，避免重复看">抽检</Tooltip>,
+                width: 82,
+                render: (_: unknown, raw: LabelItem) => {
+                  const i = raw as SplitRow;
+                  if (i.__isGroup) {
+                    return (
+                      <Button
+                        size="small"
+                        type="text"
+                        style={{ padding: "0 4px", color: "#fa8c16", fontWeight: 700 }}
+                        onClick={() => toggleGroup(i.__groupKey!)}
+                      >
+                        {i.__collapsed ? "▸ 展开" : "▾ 收起"}
+                      </Button>
+                    );
+                  }
+                  if (!datasetSegIds.has(i.id)) {
+                    const gDone = !!checkedSegIds?.has(i.id);
+                    return (
+                      <Tooltip
+                        title={
+                          gDone
+                            ? "不在当前训练集中，但已看过并记入「全局已核」，别的数据集无需重复看（点击可取消）"
+                            : "不在当前训练集中（常见原因：落在测试集保护窗口内被自动隔离），播放看完或点击也会记入「全局已核」"
+                        }
+                      >
+                        <Tag
+                          color={gDone ? "cyan" : undefined}
+                          style={{
+                            margin: 0,
+                            fontSize: 11,
+                            color: gDone ? undefined : "#777",
+                            borderStyle: gDone ? "solid" : "dashed",
+                            cursor: onToggleCheckedSeg ? "pointer" : "default",
+                          }}
+                          onClick={() => onToggleCheckedSeg?.(i.id, !gDone)}
+                        >
+                          {gDone ? "✓ 全局已核" : "非本集"}
+                        </Tag>
+                      </Tooltip>
+                    );
+                  }
+                  const done = !!checkedSegIds?.has(i.id);
+                  return (
+                    <Tag
+                      color={done ? "green" : "default"}
+                      style={{ margin: 0, cursor: onToggleCheckedSeg ? "pointer" : "default", fontSize: 11 }}
+                      onClick={() => onToggleCheckedSeg?.(i.id, !done)}
+                    >
+                      {done ? "✓ 已抽检" : "未抽检"}
+                    </Tag>
+                  );
+                },
+              }]
+            : []),
           // 分了互斥轨的项目：一列灰字写这段在哪条轨（同轨互斥、跨轨可同时标），没分轨的项目不出这列
           ...(usedTracks.size
             ? [{
                 title: <Tooltip title="互斥轨：同一轨的片段时间上互斥，不同轨的可以同时存在（卧着 + 静止 + 舔前爪）">轨</Tooltip>,
                 width: 46,
-                render: (_: unknown, i: LabelItem) => {
+                render: (_: unknown, raw: LabelItem) => {
+                  const i = raw as SplitRow;
+                  if (i.__isGroup) return <span style={{ fontSize: 12, color: "#fa8c16" }}>目录</span>;
                   const t = trackOf(labelMap, i.label_id);
                   return <span style={{ fontSize: 12, color: "#999" }}>{t ? TRACK_NAME[t] : "—"}</span>;
                 },
@@ -1246,9 +1689,25 @@ export default function SegmentPanel({
           {
             title: "标签",
             // 「抓挠-头颈耳-右眼周/颊」这种三级标签就有 12 个字，150px 装不下
-            width: 200,
-            render: (_, i: LabelItem) => (
-              <>
+            width: 220,
+            render: (_, raw: LabelItem) => {
+              const i = raw as SplitRow;
+              const depth = i.__depth ?? 0;
+              if (i.__isGroup) {
+                const lvlTitle = (i.__level ?? 1) === 1 ? "AI细分原段" : `L${i.__level} 二次细分`;
+                return (
+                  <div
+                    style={{ paddingLeft: depth * 14, cursor: "pointer", display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}
+                    onClick={() => toggleGroup(i.__groupKey!)}
+                  >
+                    <span style={{ color: "#fa8c16", fontWeight: 700 }}>{i.__collapsed ? "▸" : "▾"}</span>
+                    <Tag color="orange" style={{ margin: 0 }}>{lvlTitle} ({i.__count}段)</Tag>
+                  </div>
+                );
+              }
+              return (
+              <div style={{ paddingLeft: depth > 0 ? depth * 14 : 0, display: "flex", alignItems: "center", flexWrap: "wrap" }}>
+                {depth > 0 && <span style={{ color: "#fa8c16", marginRight: 4, fontSize: 12, opacity: 0.85 }}>└</span>}
                 {/* 同类别、起止一模一样的两行：界面上分毫不差，人根本不知道该删哪条。
                     而这些片段是原样送去算「抓了几次、共多久」的，同一次会被算成两次。
                     新的重复已经在保存时挡掉了，库里的老数据挡不住——至少让它显出来 */}
@@ -1273,7 +1732,12 @@ export default function SegmentPanel({
                     title="改类别"
                   />
                 )}
-                {marksOf(i).map((m) => {
+                {i.uncertain && (
+                  <Tooltip title="画面看不清，跳过不参与训练和测试打分（在「更多」里可取消）">
+                    <Tag color="purple" style={{ marginLeft: 4, marginInlineEnd: 0 }}>👁 看不清</Tag>
+                  </Tooltip>
+                )}
+                {marksOf(i).filter((m) => !(i.uncertain && m === "unclear")).map((m) => {
                   const k = MARK_KINDS.find((x) => x.value === m);
                   return k ? (
                     <Tooltip key={m} title={<>{k.label}{i.mark_note ? <><br />备注：{i.mark_note}</> : null}</>}>
@@ -1281,13 +1745,16 @@ export default function SegmentPanel({
                     </Tooltip>
                   ) : null;
                 })}
-              </>
-            ),
+              </div>
+              );
+            },
           },
           {
             title: "开始",
             width: 120,
-            render: (_, i: LabelItem) => {
+            render: (_, raw: LabelItem) => {
+              const i = raw as SplitRow;
+              if (i.__isGroup) return <span style={{ color: "#fa8c16" }}>{formatMs(i.start_time_ms)}</span>;
               const s = focusWin ? Math.max(i.start_time_ms, focusWin.s) : i.start_time_ms;
               const clippedL = !!focusWin && i.start_time_ms < focusWin.s;
               const label = clippedL ? (
@@ -1305,7 +1772,9 @@ export default function SegmentPanel({
           {
             title: "结束",
             width: 120,
-            render: (_, i: LabelItem) => {
+            render: (_, raw: LabelItem) => {
+              const i = raw as SplitRow;
+              if (i.__isGroup) return <span style={{ color: "#fa8c16" }}>{formatMs(i.end_time_ms)}</span>;
               const e = focusWin ? Math.min(i.end_time_ms, focusWin.e) : i.end_time_ms;
               const clippedR = !!focusWin && i.end_time_ms > focusWin.e;
               const label = clippedR ? (
@@ -1322,13 +1791,15 @@ export default function SegmentPanel({
           },
           {
             title: "时长",
+            key: "dur",
             width: 145,
-            sorter: (a: LabelItem, b: LabelItem) => {
-              const da = focusWin ? Math.min(a.end_time_ms, focusWin.e) - Math.max(a.start_time_ms, focusWin.s) : a.end_time_ms - a.start_time_ms;
-              const db = focusWin ? Math.min(b.end_time_ms, focusWin.e) - Math.max(b.start_time_ms, focusWin.s) : b.end_time_ms - b.start_time_ms;
-              return da - db;
-            },
-            render: (_, i: LabelItem) => {
+            sorter: true,
+            sortOrder: tableSort.field === "dur" ? tableSort.order : null,
+            render: (_, raw: LabelItem) => {
+              const i = raw as SplitRow;
+              if (i.__isGroup) {
+                return <span style={{ color: "#fa8c16", fontWeight: 600 }}>{`${((i.end_time_ms - i.start_time_ms) / 1000).toFixed(2)}s`}</span>;
+              }
               const s = focusWin ? Math.max(i.start_time_ms, focusWin.s) : i.start_time_ms;
               const e = focusWin ? Math.min(i.end_time_ms, focusWin.e) : i.end_time_ms;
               const clipped = !!focusWin && (i.start_time_ms < focusWin.s || i.end_time_ms > focusWin.e);
@@ -1366,16 +1837,21 @@ export default function SegmentPanel({
           },
           {
             title: "置信度",
+            key: "conf",
             width: 90,
-            sorter: (a: LabelItem, b: LabelItem) => (a.ai_confidence ?? -1) - (b.ai_confidence ?? -1),
-            render: (_, i: LabelItem) =>
-              i.ai_confidence == null ? (
+            sorter: true,
+            sortOrder: tableSort.field === "conf" ? tableSort.order : null,
+            render: (_, raw: LabelItem) => {
+              const i = raw as SplitRow;
+              if (i.__isGroup) return <span style={{ color: "#888" }}>—</span>;
+              return i.ai_confidence == null ? (
                 <span style={{ color: "#bbb" }}>—</span>
               ) : (
                 <Tag color={confColor(i.ai_confidence)} style={{ marginRight: 0 }}>
                   {(i.ai_confidence * 100).toFixed(0)}%
                 </Tag>
-              ),
+              );
+            },
           },
           {
             title: (
@@ -1384,7 +1860,14 @@ export default function SegmentPanel({
               </Tooltip>
             ),
             width: 190,
-            render: (_, i: LabelItem) => {
+            render: (_, raw: LabelItem) => {
+              const i = raw as SplitRow;
+              if (i.__isGroup) {
+                return <span style={{ fontSize: 12, color: "#d9d9d9" }}>{i.__summary}</span>;
+              }
+              if (i.ai_model_label === "__snapshot__") {
+                return <Tag color="blue" style={{ margin: 0 }}>模型快照（未入标注库）</Tag>;
+              }
               const st = aiState(i);
               // 刚改过的：说清楚它为什么还留在这儿（已经不符合当前筛选了）
               // 重跑之后跟人工已定片段重叠的：多半是同一段被这一版又标了一遍，
@@ -1394,7 +1877,14 @@ export default function SegmentPanel({
                   <Tag color="volcano" style={{ marginLeft: 4 }}>疑似重复</Tag>
                 </Tooltip>
               ) : null;
-              const modelTag = i.ai_model_label ? (
+              const spPath = parseSplitPath(i.ai_model_label);
+              const modelTag = spPath ? (
+                <Tooltip title={`AI 细分第 ${spPath.length} 级子段（谱系：${spPath.join(" → ")}s）`}>
+                  <Tag color="orange" style={{ marginRight: 4, fontSize: 11, lineHeight: "17px", padding: "0 5px" }}>
+                    AI细分·L{spPath.length}
+                  </Tag>
+                </Tooltip>
+              ) : i.ai_model_label ? (
                 <Tooltip title={`该片段由模型 ${i.ai_model_label} 预测生成`}>
                   <Tag color="geekblue" style={{ marginRight: 4, fontSize: 11, lineHeight: "17px", padding: "0 5px" }}>
                     {i.ai_model_label}
@@ -1427,8 +1917,8 @@ export default function SegmentPanel({
                     {modelTag}
                     {okTag}
                     {flagTag}
-                    <Tooltip title={`${k?.hint ?? "拿不准"}；留着当记录，但不参与模型训练`}>
-                      <Tag color="purple">{k ? `待定·${k.short}` : "待定"}</Tag>
+                    <Tooltip title={`${k?.hint ?? "画面看不清"}；留着当记录，不参与训练和测试打分`}>
+                      <Tag color="purple">看不清</Tag>
                     </Tooltip>
                     {editsTag}
                     {justTag}
@@ -1436,9 +1926,20 @@ export default function SegmentPanel({
                   </>
                 );
               }
+              const gateEv = gateCfg.enabled ? gateEvalMap.get(i.id) : undefined;
+              const gateTag = gateEv ? (
+                gateEv.pass ? (
+                  <Tag color="green" style={{ fontSize: 11 }}>✓ 门控过</Tag>
+                ) : (
+                  <Tooltip title={`将被物理门控拦截原因：${gateEv.reasons.join(" · ")}`}>
+                    <Tag color="error" style={{ fontSize: 11 }}>🚫 门控拦: {gateEv.reasons.slice(0, 2).join("·")}</Tag>
+                  </Tooltip>
+                )
+              ) : null;
               return (
                 <>
                   {modelTag}
+                  {gateTag}
                   {okTag}
                   {flagTag}
                   {st === "pending" ? (
@@ -1502,14 +2003,62 @@ export default function SegmentPanel({
             ),
             // 高频操作保留在行内（跳转 / 循环 / 改类别 / 通过 / 更多 / 删除），低频项收进「更多」下拉，避免挤出右边界
             width: 340,
-            render: (_, i: LabelItem) => {
+            render: (_, raw: LabelItem) => {
+              const i = raw as SplitRow;
+              if (i.__isGroup) {
+                const pendingIds = i.__pendingIds ?? [];
+                return (
+                  <Space size={4}>
+                    <Button size="small" type="link" style={{ paddingInline: 4, color: "#fa8c16" }} onClick={() => toggleGroup(i.__groupKey!)}>
+                      {i.__collapsed ? `展开 (${i.__count})` : "收起目录"}
+                    </Button>
+                    <Button size="small" type="link" style={{ paddingInline: 4 }} onClick={() => onSeek(i.start_time_ms)}>
+                      跳转
+                    </Button>
+                    {loopButton(i.start_time_ms, i.end_time_ms)}
+                    {!readOnly && pendingIds.length > 0 && (
+                      <Button size="small" type="link" style={{ paddingInline: 4, color: "#52c41a" }} onClick={() => update(pendingIds, { ai_confirmed: true })}>
+                        全部通过 ({pendingIds.length})
+                      </Button>
+                    )}
+                    {onAiSplitRevert && (i.__childIds?.length ?? 0) > 0 && (
+                      <Popconfirm
+                        title={`把这 ${i.__childIds!.length} 条子段还原合回原段？`}
+                        description="会合并回拆分前的 1 条片段，方便重新处理。"
+                        okText="确认还原"
+                        cancelText="取消"
+                        onConfirm={() => onAiSplitRevert(i.__childIds!)}
+                      >
+                        <Button size="small" type="link" style={{ paddingInline: 4, color: "#999" }}>
+                          还原原段
+                        </Button>
+                      </Popconfirm>
+                    )}
+                  </Space>
+                );
+              }
               const st = aiState(i);
               const showSegApprove = !!(onSegApprove && i.id > 0 && !i.review_note);
               const moreItems: NonNullable<MenuProps["items"]> = [];
+              if (!readOnly) {
+                moreItems.push(
+                  i.uncertain
+                    ? {
+                        key: "uncertain-off",
+                        label: <span style={{ color: "#52c41a" }}>✓ 取消看不清</span>,
+                        onClick: () => { const left = marksOf(i).filter((m) => m !== "unclear").join(","); update([i.id], { uncertain: false, uncertain_reason: null, marks: left || null }); },
+                      }
+                    : {
+                        key: "uncertain-on",
+                        label: <span style={{ color: "#faad14" }}>👁 看不清（跳过不计分）</span>,
+                        onClick: () => { const left = marksOf(i).filter((m) => m !== "unclear").join(","); update([i.id], { uncertain: true, uncertain_reason: "no_view", marks: left || null }); },
+                      },
+                );
+              }
               if (canMark && (i.id > 0 || !readOnly)) {
                 moreItems.push({
                   key: "mark",
-                  label: `🔖 备忘${i.marks ? `（${marksOf(i).length}）` : ""}`,
+                  label: `🔖 写备忘${i.marks ? `（${marksOf(i).length}）` : ""}`,
                   onClick: () => openMarks(i),
                 });
               }
@@ -1571,30 +2120,42 @@ export default function SegmentPanel({
                   onClick: () => update([i.id], { ai_confirmed: false }),
                 });
               }
-              if (!readOnly) {
-                if (i.uncertain) {
-                  moreItems.push({
-                    key: "uncertain-off",
-                    label: "取消待定",
-                    onClick: () => update([i.id], { uncertain: false, uncertain_reason: null }),
-                  });
-                } else {
-                  moreItems.push({
-                    key: "uncertain",
-                    label: "待定",
-                    children: UNCERTAIN_KINDS.map((k) => ({
-                      key: `unc:${k.value}`,
-                      label: k.label,
-                      onClick: () => update([i.id], { uncertain: true, uncertain_reason: k.value }),
-                    })),
-                  });
-                }
-              }
+
               if (!readOnly && onSplit) {
                 moreItems.push({
                   key: "split",
                   label: "✂ 拆开",
                   onClick: () => onSplit(i.id),
+                });
+              }
+              if (onAiSplit && (i.end_time_ms - i.start_time_ms) >= 4000 && i.ai_model_label !== "__snapshot__") {
+                moreItems.push({
+                  key: "ai-split",
+                  label: "✨ AI自动细分（抓挠/甩头/活动）",
+                  onClick: () => {
+                    Modal.confirm({
+                      title: "用 AI 专模自动细分这段片段？",
+                      content: "会自动切分里面的抓挠、甩头/抖身和非抓挠（活动），拆成独立子段供你核对微调起止。",
+                      okText: "开始 AI 细分",
+                      cancelText: "取消",
+                      onOk: () => onAiSplit(i.id, "auto"),
+                    });
+                  },
+                });
+              }
+              if (onAiSplit && (i.end_time_ms - i.start_time_ms) >= 2500 && i.ai_model_label !== "__snapshot__") {
+                moreItems.push({
+                  key: "ai-split-bark",
+                  label: "🔊 AI切分吠叫（按停顿自动切）",
+                  onClick: () => {
+                    Modal.confirm({
+                      title: "按波形脉冲与停顿自动切分「吠叫」？",
+                      content: "会自动按 0.25s 3轴加速度脉冲把每次吠叫切分成独立「吠叫」片段，较长停顿标为静止/活动，并收纳在目录里（随时可还原原段）。",
+                      okText: "开始切分吠叫",
+                      cancelText: "取消",
+                      onOk: () => onAiSplit(i.id, "bark"),
+                    });
+                  },
                 });
               }
               if (!readOnly && i.from_candidate_id != null && onReturnToCandidate) {
@@ -1621,6 +2182,16 @@ export default function SegmentPanel({
               const playS = focusWin ? Math.max(i.start_time_ms, focusWin.s) : i.start_time_ms;
               const playE = focusWin ? Math.min(i.end_time_ms, focusWin.e) : i.end_time_ms;
 
+              if (i.ai_model_label === "__snapshot__") {
+                return (
+                  <Space size={0} wrap={false}>
+                    <Button size="small" type="link" style={{ paddingInline: 4 }} onClick={() => onSeek(playS)}>
+                      跳转
+                    </Button>
+                    {loopButton(playS, playE)}
+                  </Space>
+                );
+              }
               return (
                 <Space size={0} wrap={false}>
                   <Button size="small" type="link" style={{ paddingInline: 4 }} onClick={() => onSeek(playS)}>
@@ -1668,6 +2239,19 @@ export default function SegmentPanel({
                       撤销
                     </Button>
                   ) : null}
+                  {onAiSplit && (i.end_time_ms - i.start_time_ms) >= 6000 && i.ai_model_label !== "__snapshot__" && (
+                    <Popconfirm
+                      title="用 AI 专模自动细分这段片段？"
+                      description="会自动切分里面的抓挠、甩头/抖身和非抓挠（活动），拆成独立子段供你核对微调起止。"
+                      okText="开始 AI 细分"
+                      cancelText="取消"
+                      onConfirm={() => onAiSplit(i.id)}
+                    >
+                      <Button size="small" type="link" style={{ paddingInline: 4, color: "#fa8c16" }}>
+                        AI细分
+                      </Button>
+                    </Popconfirm>
+                  )}
                   {moreItems.length > 0 && (
                     <Dropdown menu={{ items: moreItems }} trigger={["click"]}>
                       <Button size="small" type="link" style={{ paddingInline: 4, color: (i.review_note || i.marks) ? "#faad14" : undefined }}>

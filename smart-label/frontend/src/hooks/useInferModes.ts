@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { listEdgeModels, listServerModels } from "@/api/modelEval";
 import { listModelVersions } from "@/api/training";
 import { useAuthStore } from "@/stores/authStore";
-import { EDGE_BOARD_HINT, EDGE_MODE_HINT, EDGE_RAW_HINT, INFER_MODE_HINT, INFER_MODE_OPTIONS } from "@/utils/inferMode";
+import { EDGE_BOARD_HINT, EDGE_MODE_HINT, EDGE_RAW_HINT, INFER_MODE_HINT, INFER_MODE_OPTIONS, archTagOfModelPath, withArchPrefix } from "@/utils/inferMode";
 
 /**
  * AI 预标注的「版本」下拉选项：线上模型 + 端侧模型，分两组。
@@ -81,11 +81,17 @@ export function useInferModes() {
   const archTagOf = (mt?: string) => {
     const k = (mt ?? "").trim().toLowerCase();
     if (!k) return "";
-    if (k === "cnn") return " [1D-CNN]";
-    if (k === "xgb") return " [XGB]";
-    if (k === "rf") return " [RF]";
-    return ` [${k.toUpperCase()}]`;
+    if (k === "cnn") return "[1D-CNN]";
+    if (k === "xgb") return "[XGB]";
+    if (k === "rf") return "[RF]";
+    return `[${k.toUpperCase()}]`;
   };
+
+  // 「默认模型」那几行跑的就是这一个模型：标签带上算法名，不然跟下面
+  // 「其它模型」组里的 [RF] / [1D-CNN] 对不上，看不出默认的是哪种
+  const defaultArch = archTagOfModelPath(
+    (srv?.models ?? []).find((m) => m.is_default)?.model_path,
+  );
   // 训练记录里「启用」了的才上架。训一次多一版，全列出来的话训几十版下拉就没法用了
   const listedJobs = useMemo(
     () => new Set((versions ?? []).filter((v) => v.listed).map((v) => v.algo_job_id)),
@@ -106,7 +112,11 @@ export function useInferModes() {
       // 分组名要短：弹出列表按最长那行撑开，标题太长会把整个列表撑得很宽。
       // 三组分别是什么，问号里那张表讲（InferModeHelp）
       label: "算法服务 · 默认模型",
-      options: INFER_MODE_OPTIONS.map((o) => ({ ...o, title: INFER_MODE_HINT[o.value] })),
+      options: INFER_MODE_OPTIONS.map((o) => ({
+        ...o,
+        label: withArchPrefix(defaultArch, o.label),
+        title: INFER_MODE_HINT[o.value],
+      })),
     };
     const STARRED_IDS = new Set([61]);
     const sortedServerModels = [...serverModels].sort((a, b) => {
@@ -133,11 +143,16 @@ export function useInferModes() {
             const vid = mv?.id;
             const arch = archTagOf(mv?.model_type);
             const starPrefix = vid && STARRED_IDS.has(vid) ? "★ 推荐 · " : "";
+            // 算法名统一放最前面（跟默认模型那组同一个格式），后面才是
+            // 推荐 / 记录号 / 轴数 / 指标，扫列表时先看到跑的是什么
             const name = t
-              ? `${starPrefix}训练记录 #${vid ?? `?(算法#${t.job_id})`}${arch} · ${t.axes === 3 ? "3轴" : "6轴"}` +
-                // 负例挖掘模型：批量预标注勾「只补负例候选」时选这种
-                (negClassesOf(t.classes ?? []).length ? " · 负例挖掘" : "") +
-                (typeof t.macro_f1 === "number" ? ` · F1 ${t.macro_f1.toFixed(2)}` : "")
+              ? withArchPrefix(
+                  arch,
+                  `${starPrefix}训练记录 #${vid ?? `?(算法#${t.job_id})`} · ${t.axes === 3 ? "3轴" : "6轴"}` +
+                    // 负例挖掘模型：批量预标注勾「只补负例候选」时选这种
+                    (negClassesOf(t.classes ?? []).length ? " · 负例挖掘" : "") +
+                    (typeof t.macro_f1 === "number" ? ` · F1 ${t.macro_f1.toFixed(2)}` : ""),
+                )
               : m.tag;
             const origin = t
               ? `训练记录里训出来的（数据集 ${t.dataset ?? "?"}${t.classes ? `，类别：${t.classes.join("/")}` : ""}）。`
@@ -199,9 +214,12 @@ export function useInferModes() {
           const vid = mv?.id;
           const arch = archTagOf(mv?.model_type);
           const name = t
-            ? `训练记录 #${vid ?? `?(算法#${t.job_id})`}${arch} · 端侧` +
-              (m.n_channels ? ` · ${m.n_channels === 5 ? "3轴" : "6轴"}` : "") +
-              (typeof m.edge?.macro_f1 === "number" ? ` · F1 ${m.edge.macro_f1.toFixed(2)}` : "")
+            ? withArchPrefix(
+                arch,
+                `训练记录 #${vid ?? `?(算法#${t.job_id})`} · 端侧` +
+                  (m.n_channels ? ` · ${m.n_channels === 5 ? "3轴" : "6轴"}` : "") +
+                  (typeof m.edge?.macro_f1 === "number" ? ` · F1 ${m.edge.macro_f1.toFixed(2)}` : ""),
+              )
             : m.tag;
           return [
             {
@@ -223,7 +241,7 @@ export function useInferModes() {
         }),
       },
     ];
-  }, [edgeModels, serverModels, versionByJob]);
+  }, [edgeModels, serverModels, versionByJob, defaultArch]);
   // eslint 会抱怨 listedJobs 没进依赖：它已经通过 edgeModels/serverModels 体现了
 
   // 「其它模型」这一组单独给出去：模型对比那页自己拼下拉（它要的是"跑哪几个

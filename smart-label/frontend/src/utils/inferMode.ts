@@ -63,6 +63,25 @@ export const modeLabelOf = (m: string) =>
     ? `端侧 · ${edgeTagOf(m)} · ${EDGE_POST_LABEL[edgePostOf(m)] ?? INFER_MODE_LABEL[edgePostOf(m)] ?? edgePostOf(m)}`
     : (INFER_MODE_LABEL[m] ?? m);
 
+/** 模型文件 → 算法标签。服务端默认模型（is_default）没有 model_type——它不是
+ *  训练记录里训出来的，没有那份 meta——只有路径。所以按文件认：
+ *  .pt 是 1D-CNN，路径带 xgb 是 XGB，其余 pkl 是 RF；认不出来返回空串。
+ *  **不写死「RF」**：默认模型可以用「启用」换成别的，写死之后界面会撒谎。 */
+export const archTagOfModelPath = (path?: string | null) => {
+  const p = (path ?? "").toLowerCase();
+  if (!p) return "";
+  if (p.endsWith(".pt")) return "[1D-CNN]";
+  if (p.includes("xgb")) return "[XGB]";
+  if (p.endsWith(".pkl")) return "[RF]";
+  return "";
+};
+
+/** 算法标签统一放最前面：`[RF] 稳定版v2`。认不出算法就原样返回。
+ *  下拉里「默认模型」「其它模型」「端侧」三组、历史记录、工作台都用这一个格式，
+ *  免得同一个东西在有的地方是前缀、有的地方缀在尾巴上。 */
+export const withArchPrefix = (arch: string, label: string) =>
+  arch ? `${arch} ${label}` : label;
+
 /** 某个版本的说明文案。端侧的不在 INFER_MODE_HINT 那张表里（它是运行时才知道的），
  *  直接用 INFER_MODE_HINT[m] 会在端侧那几个上拿到 undefined。 */
 export const hintOf = (m: string) => {

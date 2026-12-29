@@ -194,6 +194,8 @@ class BulkTaskCreate(BaseModel):
     assigned_to: int | None = None
     # ai_assisted 时自动跑预标注用哪个版本：stable / viterbi / raw，留空用配置默认
     infer_mode: str | None = None
+    # 辅补漏模型：主模型跑完后按顺序再跑，只补主模型漏掉的前景行为（不覆盖主模型的片段）
+    aux_infer_modes: list[str] = []
 
 
 class BulkTaskCreateResult(BaseModel):

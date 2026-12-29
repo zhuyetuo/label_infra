@@ -411,3 +411,28 @@ export interface AllProjectsJobsStatus {
 
 export const getProjectsJobsStatus = (ids: number[]) =>
   request.get<never, AllProjectsJobsStatus>("/projects/jobs-status", { params: { ids: ids.join(",") } });
+
+export interface RelabeledSegmentItem {
+  item_id: number;
+  task_id: number;
+  sample_code: string;
+  start_ms: number;
+  end_ms: number;
+  ai_label_id: number;
+  ai_label_name: string;
+  label_id: number;
+  label_name: string;
+  seg_status: string | null;
+  touched_at: string | null;
+  touched_by_name: string | null;
+}
+
+export const listRelabeledSegments = (projectId: number) =>
+  request.get<never, { total: number; items: RelabeledSegmentItem[] }>(
+    `/projects/${projectId}/relabeled-segments`,
+  );
+
+export const revertRelabeledSegment = (projectId: number, itemId: number) =>
+  request.post<never, { item_id: number; from_label_id: number; label_id: number; label_name: string }>(
+    `/projects/${projectId}/relabeled-segments/${itemId}/revert`,
+  );

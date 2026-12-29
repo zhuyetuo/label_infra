@@ -31,14 +31,20 @@ def _floats(v: str | None) -> list[float] | None:
     return [float(x) for x in v.split(",") if x.strip()] if v else None
 
 
-def _qfilter(project_ids: str | None = None, dog_ids: str | None = None, task_ids: str | None = None,
+def _strs(v: str | None) -> list[str] | None:
+    return [x.strip() for x in v.split(",") if x.strip()] if v else None
+
+
+def _qfilter(project_ids: str | None = None, dog_ids: str | None = None,
+             sites: str | None = None, dog_sizes: str | None = None, task_ids: str | None = None,
              date_from: date | None = None, date_to: date | None = None, sample_hz: str | None = None,
              min_sec: float | None = None, label_names: str | None = None,
              reviewer_ids: str | None = None, reviewed_from: date | None = None,
              reviewed_to: date | None = None) -> data_pool.PoolFilter:
     """GET 的筛选参数：多个值逗号分隔"""
     return data_pool.PoolFilter(
-        project_ids=_ids(project_ids), dog_ids=_ids(dog_ids), task_ids=_ids(task_ids),
+        project_ids=_ids(project_ids), dog_ids=_ids(dog_ids),
+        sites=_strs(sites), dog_sizes=_strs(dog_sizes), task_ids=_ids(task_ids),
         date_from=date_from, date_to=date_to, sample_hz=_floats(sample_hz), min_sec=min_sec,
         label_names=[x for x in label_names.split(",") if x.strip()] if label_names else None,
         reviewer_ids=_ids(reviewer_ids), reviewed_from=reviewed_from, reviewed_to=reviewed_to)
@@ -66,6 +72,8 @@ async def get_items(f: data_pool.PoolFilter = Depends(_qfilter), sort: str = "lo
 class PoolFilterIn(BaseModel):
     project_ids: list[int] | None = None
     dog_ids: list[int] | None = None
+    sites: list[str] | None = None
+    dog_sizes: list[str] | None = None
     task_ids: list[int] | None = None
     date_from: date | None = None
     date_to: date | None = None

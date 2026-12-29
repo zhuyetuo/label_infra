@@ -51,6 +51,9 @@ FEATURE_NAMES = [
     ("sec_per_day", "每日抓挠总秒数(Whistle口径)"),
     ("deep_night_rate", "凌晨深睡抓挠(0~5点)"),
     ("rest_interrupted_rate", "静息态打断抓挠"),
+    ("m2_acc", "爆发活力 M2ACC (g)"),
+    ("m30_acc", "运动活力 M30ACC (g)"),
+    ("m60_acc", "日常活力 M60ACC (g)"),
 ]
 
 
@@ -223,7 +226,11 @@ def delete_model(model_id: str) -> bool:
 
 _VET_DOG_ALIASES: list[tuple[str, str]] = [
     ("卡斯罗旺财", "旺财1"),
-    ("拳师犬小白", "小白(博朗旺)"),
+    ("拳师犬小白", "小白1"),
+    ("拳师犬富贵", "富贵"),
+    ("富贵", "富贵"),
+    ("小黄", "小黄"),
+    ("大黑", "大黑"),
     ("东德牧羊犬奥迪", "奥迪"),
     ("拉布拉多小七", "小七"),
     ("拳师犬平安", "平安"),
@@ -245,6 +252,8 @@ _VET_DOG_ALIASES: list[tuple[str, str]] = [
 
 def _match_vet_dog(dog_folder: str) -> str:
     low = str(dog_folder or "").strip().lower()
+    if low in ("小白(博朗旺)", "小白（博朗旺）"):
+        return "小白1"
     for pat, target in _VET_DOG_ALIASES:
         if pat in low:
             return target
@@ -391,6 +400,8 @@ async def build_pool(db: AsyncSession, source: str = "ai") -> dict:
                 "cluster": float(sr.get("cluster_count") or 0.0),
                 "night_cnt": float(sr.get("night_event_count") or 0.0),
                 "zn": float(sr.get("zn") or 0.0),
+                **({"deep_night": float(sr["deep_night_event_count"])} if sr.get("deep_night_event_count") is not None else {}),
+                **({"rest_int": float(sr["rest_interrupted_count"])} if sr.get("rest_interrupted_count") is not None else {}),
                 "pm_c_val": None,
                 "pm_c_tier": sr.get("proxy_tier") or "S0",
                 "proxy_s": sr.get("proxy_tier") or "S0",
@@ -435,6 +446,8 @@ async def build_pool(db: AsyncSession, source: str = "ai") -> dict:
 
     items: list[dict] = []
     dog_imus_seen: dict[str, set[str]] = {}
+    from app.services.mxacc_service import load_mxacc_cache
+    mxacc_pool_cache = load_mxacc_cache()
     for dname, grp in sorted(by_dog_raw.items()):
         grp.sort(key=lambda x: x["date"])
         parsed_grp = []
@@ -545,6 +558,10 @@ async def build_pool(db: AsyncSession, source: str = "ai") -> dict:
                 "rest_interrupted_rate": round(float(g.get("rest_int", g["night_cnt"] * 0.5)) / max(wear_h, 1.0), 4),
             }
             d_str = g["date"]
+            _mx = mxacc_pool_cache.get(f"{dname}|{d_str}") or {}
+            feats["m2_acc"] = round(float(_mx.get("m2_acc") or 0.0), 3)
+            feats["m30_acc"] = round(float(_mx.get("m30_acc") or 0.0), 3)
+            feats["m60_acc"] = round(float(_mx.get("m60_acc") or 0.0), 3)
             vet_g = vet_by_key.get((dname, d_str))
             if not vet_g:
                 # ±1 day alignment fallback (skin disease severity persists across adjacent days)
@@ -586,6 +603,7 @@ async def build_pool(db: AsyncSession, source: str = "ai") -> dict:
                 "missing_hours": missing_h,
                 "quality_tier": qt,
                 "event_count": int(round(ev_cnt)),
+                "rest_interrupted_count": int(round(float(g.get("rest_int", 0)))),
                 "duration_min": round(dur_min, 2),
                 "pm_c_value": g["pm_c_val"],
                 "pm_c_tier": g["pm_c_tier"],
@@ -678,6 +696,17 @@ def _make_clf(algo: str):
         return HierarchicalOrderedLogistic(sigma_beta=1.0, sigma_alpha=0.8)
     if algo == "bhm_nb":
         return HierarchicalNBAnomaly(dispersion=2.5)
+    if algo == "ens":
+        from sklearn.ensemble import VotingClassifier
+        return VotingClassifier(
+            estimators=[
+                ("xgb", _make_clf("xgb")),
+                ("gbdt", _make_clf("gbdt")),
+                ("rf", _make_clf("rf")),
+            ],
+            voting="soft",
+            weights=[1.0, 1.2, 1.0],
+        )
     if algo == "rf":
         return RandomForestClassifier(n_estimators=140, max_depth=6, class_weight="balanced", random_state=42)
     if algo == "logreg":
@@ -811,7 +840,11 @@ async def train_skin_model(
 
     imp_list = []
     raw_imp = None
-    if hasattr(clf, "feature_importances_"):
+    if hasattr(clf, "estimators_") and not hasattr(clf, "feature_importances_"):
+        imps = [e.feature_importances_ for e in clf.estimators_ if hasattr(e, "feature_importances_")]
+        if imps:
+            raw_imp = np.mean(imps, axis=0)
+    elif hasattr(clf, "feature_importances_"):
         raw_imp = clf.feature_importances_
     elif hasattr(clf, "named_steps") and "logisticregression" in clf.named_steps:
         raw_imp = np.abs(clf.named_steps["logisticregression"].coef_).mean(axis=0)
@@ -1079,6 +1112,7 @@ async def evaluate_models(
                     "missing_hours": r["missing_hours"],
                     "quality_tier": r["quality_tier"],
                     "event_count": r["event_count"],
+            "rest_interrupted_count": int(r.get("rest_interrupted_count") or 0),
                     "scratch_per_h": r["features"]["scratch_per_h"],
                     "rel_count_ratio": r["features"]["rel_count_ratio"],
                     "pm_tier": pt,
@@ -1314,6 +1348,8 @@ async def get_daily_results(
             except Exception:
                 bundle = None
 
+    from app.services.mxacc_service import load_mxacc_cache
+    mxacc_cache = load_mxacc_cache()
     daily_rows = []
     tier_counts = {"S0": 0, "S1": 0, "S2": 0, "数据不足": 0, "断联跳过": 0}
     for i, r in enumerate(rows_chrono):
@@ -1354,6 +1390,9 @@ async def get_daily_results(
             "valid_days_30d": r.get("valid_days_30d", 0),
             "vet_grade": r["vet_grade"],
             "human_tier": r.get("human_tier"),
+            "m2_acc": (mxacc_cache.get(f"{r['dog_name']}|{r['date']}") or {}).get("m2_acc"),
+            "m30_acc": (mxacc_cache.get(f"{r['dog_name']}|{r['date']}") or {}).get("m30_acc"),
+            "m60_acc": (mxacc_cache.get(f"{r['dog_name']}|{r['date']}") or {}).get("m60_acc"),
         })
 
     daily_rows.sort(key=lambda x: (x["date"], x["dog_name"]), reverse=True)
@@ -1392,7 +1431,19 @@ async def get_day_scratches(
 
     dog_map = await imu_dog_map()
     d_obj = _dt.date.fromisoformat(stat_date)
+    day_start_hour = 0
+    if source and str(source).startswith("snap:"):
+        sid_q = str(source).split(":", 1)[1]
+        for sn in list_snapshots():
+            if sn.get("id") == sid_q:
+                day_start_hour = int(sn.get("day_start_hour") or 0)
+                break
 
+    date_filter = (
+        Sample.session_date.in_([d_obj, d_obj + _dt.timedelta(days=1)])
+        if day_start_hour > 0
+        else (Sample.session_date == d_obj)
+    )
     # LEFT JOIN Task so samples without labeling tasks (e.g. studio yingpeng videos) are still included!
     sample_rows = (
         await db.execute(
@@ -1405,10 +1456,11 @@ async def get_day_scratches(
                 Sample.ai_label_path,
                 Task.id,
                 Task.status,
+                Sample.session_date,
             )
             .outerjoin(Task, Task.sample_id == Sample.id)
-            .where(Sample.session_date == d_obj)
-            .order_by(Sample.sample_code, Task.id.desc())
+            .where(date_filter)
+            .order_by(Sample.session_date, Sample.sample_code, Task.id.desc())
         )
     ).all()
 
@@ -1420,7 +1472,7 @@ async def get_day_scratches(
     by_sid: dict[int, dict] = {}
     all_tids_by_sid: dict[int, list[int]] = {}
     cam1_paths: set[str] = set()
-    for sid, code, vdur, vcam1, imu_csv, ai_path, tid, status in sample_rows:
+    for sid, code, vdur, vcam1, imu_csv, ai_path, tid, status, s_date in sample_rows:
         sid_i = int(sid)
         if sid_i in by_sid:
             if tid is not None:
@@ -1429,14 +1481,22 @@ async def get_day_scratches(
         m = imu_re.search(str(code or ""))
         if not m:
             continue
+        tm = time_re.search(str(code or ""))
+        if day_start_hour > 0 and tm:
+            hh = int(tm.group(2))
+            if s_date == d_obj and hh < day_start_hour:
+                continue
+            if s_date > d_obj and hh >= day_start_hour:
+                continue
         imu = f"IMU{m.group(1)}"
         dname = canonical_dog_name(imu, dog_map, date_str=stat_date)
         if dname != dog_name:
             continue
         if vcam1:
             cam1_paths.add(str(vcam1))
-        tm = time_re.search(str(code or ""))
         time_str = f"{tm.group(2)}:{tm.group(3)}:{tm.group(4)}" if tm else ""
+        if day_start_hour > 0 and s_date > d_obj and time_str:
+            time_str = f"次日 {time_str}"
         base_dt = None
         if tm:
             try:

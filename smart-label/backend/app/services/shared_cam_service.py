@@ -56,12 +56,30 @@ def _free_slot(s: Sample) -> str | None:
     return None
 
 
+_CAM_MAPS: dict[str, dict[int, int]] = {}  # plan() 开头从机位核对表载入：session → {文件名 cam 号: 实际几号间}
+
+
+def _real_cam_of(path: str) -> int | None:
+    """这一路实际拍的是几号间：机位核对页纠正过就按纠正，否则按文件名。
+    **不能直接用文件名的 camN**：摄像头重插后文件名会错位（博朗旺 12-01 文件名 cam2 拍的是 3 号间），
+    按文件名补挂，小七的样本就挂上了隔壁平安的画面"""
+    cam, _imu = site_layout.parse_cam_imu(path)
+    if cam is None:
+        return None
+    m = _SESSION_RE.search(os.path.basename(path or ""))
+    if m:
+        key = f"multicam_{m.group(1)}_{m.group(2)}{m.group(3)}{m.group(4)}{m.group(5)}"
+        return _CAM_MAPS.get(key, {}).get(cam, cam)
+    return cam
+
+
 def _sample_cams(s: Sample) -> set[int]:
     cams: set[int] = set()
-    for p in _paths(s):
+    for slot, p in zip(_SLOTS, _paths(s)):
         if not p:
             continue
-        cam, _imu = site_layout.parse_cam_imu(p)
+        v = (s.video_cams or {}).get(slot)
+        cam = int(v) if v is not None else _real_cam_of(p)
         if cam is not None:
             cams.add(cam)
     return cams
@@ -116,7 +134,7 @@ def _scan_dir_videos(nas_root: str, rel_day_dir: str) -> list[tuple[int, int, st
         if cam is None or start is None:
             continue
         rel_path = os.path.join(rel_day_dir, fname).replace("\\", "/")
-        out.append((cam, start, rel_path))
+        out.append((_real_cam_of(rel_path), start, rel_path))
     return out
 
 
@@ -124,6 +142,9 @@ async def plan(db: AsyncSession, day_dir: str | None = None) -> dict:
     """算出「哪些样本该补挂哪一路（室内补户外 cam7 / 户外补室内笼位）、偏移多少」。不写库。"""
     rows = (await db.execute(select(Sample))).scalars().all()
     nas_root = settings.nas_root
+    from app.services import cam_map_service  # 函数内导入，避免循环导入
+    _CAM_MAPS.clear()
+    _CAM_MAPS.update(await cam_map_service.mappings_by_session(db))
 
     # 按 (day_dir, cam_idx) 汇总该天该机位的全部可用视频：(start_ms, path, dur_ms)
     # 同一天同一场同一机位可能有多份配对文件名（cam7_imu9 / cam7_imu11 / cam7_raw），
@@ -163,7 +184,7 @@ async def plan(db: AsyncSession, day_dir: str | None = None) -> dict:
         for p in _paths(s):
             if not p:
                 continue
-            cam, _imu = site_layout.parse_cam_imu(p)
+            cam = _real_cam_of(p)  # 候选池按实际房间登记
             start = session_start_ms(p)
             if cam is not None and start is not None:
                 _register(_day_dir(p), cam, start, p, dur)
@@ -295,6 +316,11 @@ async def apply(db: AsyncSession, day_dir: str | None = None) -> dict:
             continue
         path = it["path"]
         setattr(s, cols[it["slot"]], path)
+        if s.video_cams:
+            # 人工核对过的样本：新挂的这一路也记下实际房间，不然别处按文件名算又会错
+            real = _real_cam_of(path)
+            if real is not None:
+                s.video_cams = {**s.video_cams, it["slot"]: real}
         offsets = dict(s.video_offsets_ms or {})
         offsets[it["slot"]] = int(it["offset_ms"])
         s.video_offsets_ms = offsets

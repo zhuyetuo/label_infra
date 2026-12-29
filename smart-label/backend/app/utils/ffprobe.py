@@ -69,7 +69,7 @@ def probe_video(path: str) -> dict | None:
     return probe_video_reason(path)[0]
 
 
-def measure_csv_hz(path: str, probe_rows: int = 400) -> float | None:
+def measure_csv_hz(path: str, probe_rows: int = 2000) -> float | None:
     """
     量一下这份 CSV 的采样率（Hz）。
 
@@ -164,7 +164,13 @@ def measure_csv_hz(path: str, probe_rows: int = 400) -> float | None:
     span = sum(kept)
     if span <= 0:
         return None
-    return round(len(kept) / span, 1)
+    raw_hz = len(kept) / span
+    # 吸附到真实硬件名义采样档位（16 / 25 / 50 Hz），彻底消除 BLE 传输抖动/粘包造成的 54Hz/62.9Hz/2149Hz 假波动
+    if raw_hz < 20.0:
+        return 16.0
+    if raw_hz < 35.0:
+        return 25.0
+    return 50.0
 
 
 def count_csv_rows(path: str) -> int | None:

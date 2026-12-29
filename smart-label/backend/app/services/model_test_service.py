@@ -257,6 +257,17 @@ async def describe_items(db: AsyncSession, items: list[ModelTestItem]) -> list[d
         .where(AiCandidate.task_id.in_(tids), AiCandidate.round_no == Task.round_no))).all():
         cands[tid].append((name, getattr(st, "value", str(st)), int(a), int(b)))
 
+    from app.models.user import User as _User
+    checker_ids = {it.checked_by for it in items if it.checked_by is not None}
+    checker_names: dict[int, str] = {}
+    if checker_ids:
+        checker_names = {
+            uid: (dn or un)
+            for uid, dn, un in (await db.execute(
+                select(_User.id, _User.display_name, _User.username).where(_User.id.in_(checker_ids))
+            )).all()
+        }
+
     out: list[dict] = []
     for it in items:
         t, s = tasks.get(it.task_id), samples.get(it.sample_id)
@@ -376,8 +387,11 @@ async def describe_items(db: AsyncSession, items: list[ModelTestItem]) -> list[d
             "leaf": dict(Counter(n for n, a, b in leaf_segs.get(it.task_id, []) if a < we and b > ws)),
             # 人工核对过这一段（看过窗口里的片段、该调的调了）。打分可以只用核对过的
             "checked": it.checked_at is not None,
+            "checked_by": it.checked_by,
+            "checked_by_name": checker_names.get(it.checked_by) if it.checked_by is not None else None,
             "checked_at": it.checked_at.isoformat(timespec="minutes") if it.checked_at else None,
         })
+    await _attach_suspect_miss(db, out, samples)
     return out
 
 
@@ -979,3 +993,115 @@ async def plan_run(db: AsyncSession, set_id: int, plan: dict) -> dict:
             "video_hours": round(sum(p["end_ms"] - p["start_ms"] for p in picks) / 3600_000, 2),
             "by_source": dict(Counter("人工标过" if p["human"] else "AI 预标" for p in picks)),
             "warnings": warnings}
+
+
+async def _attach_suspect_miss(db: AsyncSession, rows: list[dict], samples: dict[int, Any]) -> None:
+    """自动检测测试集窗口里的「疑似人工漏标」：
+    窗口里没有人工「抓挠」标注（且不含甩头/吃/喝/舔/啃等已知易混动作），
+    但近期服务端高精度模型（viterbi_strict）高置信（峰值≥85%或均值≥72%）且持续≥4秒判为抓挠。
+    """
+    from app.core.config import settings
+    from app.models.inference_run import SampleInferenceRun
+    from app.services.ai_prelabel_service import parse_ts as _parse_ts
+
+    _NON_BG = {"抓挠", "甩头/抖身", "进食", "饮水", "舔", "啃", "蹭"}
+    cand_rows = [
+        r for r in rows
+        if not any(k in (r.get("labels") or {}) for k in _NON_BG)
+    ]
+    for r in rows:
+        r["suspect_miss"] = None
+    if not cand_rows:
+        return
+
+    sids = sorted({r["sample_id"] for r in cand_rows if r.get("sample_id")})
+    if not sids:
+        return
+
+    run_rows = (await db.execute(
+        select(SampleInferenceRun.sample_id, SampleInferenceRun.mode, SampleInferenceRun.json_path)
+        .where(
+            SampleInferenceRun.sample_id.in_(sids),
+            SampleInferenceRun.mode.like("srv:train%@viterbi_strict"),
+        )
+        .order_by(SampleInferenceRun.id.desc())
+    )).all()
+
+    runs_by_sid: dict[int, list[tuple[str, str]]] = defaultdict(list)
+    for sid, mode, jpath in run_rows:
+        if len(runs_by_sid[sid]) < 3 and jpath:
+            runs_by_sid[sid].append((mode, jpath))
+
+    # Cache parsed scratch spans per json_path: list of (start_ms, end_ms, conf_max, conf_mean)
+    json_cache: dict[str, list[tuple[int, int, float, float]]] = {}
+
+    def _load_scratches(sid: int, jpath: str) -> list[tuple[int, int, float, float]]:
+        if jpath in json_cache:
+            return json_cache[jpath]
+        full = os.path.join(settings.nas_root, jpath.lstrip("/"))
+        spans: list[tuple[int, int, float, float]] = []
+        if os.path.isfile(full):
+            try:
+                with open(full, encoding="utf-8") as f:
+                    data = json.load(f)
+                s_obj = samples.get(sid)
+                t0 = _parse_ts(data.get("start_ts"))
+                if t0 is None:
+                    # Fallback: earliest segment timestamp across all classes
+                    all_ts = []
+                    for slist in (data.get("segments") or {}).values():
+                        for seg in slist or []:
+                            ts = _parse_ts(seg.get("start_ts"))
+                            if ts:
+                                all_ts.append(ts)
+                    if all_ts:
+                        t0 = min(all_ts)
+                if t0 is not None:
+                    for seg in (data.get("segments") or {}).get("抓挠") or []:
+                        a = _parse_ts(seg.get("start_ts"))
+                        b = _parse_ts(seg.get("end_ts"))
+                        if a and b and b > a:
+                            s_ms = int(round((a - t0).total_seconds() * 1000))
+                            e_ms = int(round((b - t0).total_seconds() * 1000))
+                            cmax = float(seg.get("conf_max") or seg.get("confidence") or 0.0)
+                            cmean = float(seg.get("conf_mean") or cmax)
+                            spans.append((s_ms, e_ms, cmax, cmean))
+            except Exception:
+                pass
+        json_cache[jpath] = spans
+        return spans
+
+    for r in cand_rows:
+        sid = r.get("sample_id")
+        ws, we = int(r.get("start_ms") or 0), int(r.get("end_ms") or 0)
+        if not sid or we <= ws:
+            continue
+        hit_modes: list[str] = []
+        best_conf = 0.0
+        best_dur = 0.0
+        best_s, best_e = ws, we
+        for mode, jpath in runs_by_sid.get(sid, []):
+            spans = _load_scratches(sid, jpath)
+            matched_this = False
+            for a, b, cmax, cmean in spans:
+                ov_s = max(ws, a)
+                ov_e = min(we, b)
+                ov_s_sec = (ov_e - ov_s) / 1000.0
+                if ov_s_sec >= 4.0 and (cmax >= 0.85 or cmean >= 0.72):
+                    matched_this = True
+                    if cmax > best_conf or (cmax == best_conf and ov_s_sec > best_dur):
+                        best_conf = max(cmax, cmean)
+                        best_dur = ov_s_sec
+                        best_s, best_e = ov_s, ov_e
+            if matched_this:
+                short_m = mode.replace("srv:", "").replace("@viterbi_strict", "")
+                hit_modes.append(short_m)
+        if hit_modes:
+            r["suspect_miss"] = {
+                "count": len(hit_modes),
+                "max_conf": round(best_conf, 2),
+                "dur_sec": round(best_dur, 1),
+                "models": hit_modes[:3],
+                "start_ms": best_s,
+                "end_ms": best_e,
+            }

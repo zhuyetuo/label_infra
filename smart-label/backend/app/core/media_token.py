@@ -24,10 +24,11 @@ def _sig(payload: str) -> str:
     return hmac.new(settings.jwt_secret.encode(), payload.encode(), hashlib.sha256).hexdigest()[:32]
 
 
-def issue_media_token(file_id: int, variant: str = "") -> str:
+def issue_media_token(file_id: int, variant: str = "", ttl_hours: int | None = None) -> str:
     if variant not in VARIANTS:
         raise ValueError(f"未知 token 类型：{variant}")
-    expires_at = int(time.time()) + settings.media_token_ttl_hours * 3600
+    hours = settings.media_token_ttl_hours if ttl_hours is None else max(1, min(168, int(ttl_hours)))
+    expires_at = int(time.time()) + hours * 3600
     if not variant:
         return f"{expires_at}.{_sig(f'{file_id}.{expires_at}')}"
     return f"{expires_at}.{variant}.{_sig(f'{file_id}.{expires_at}.{variant}')}"

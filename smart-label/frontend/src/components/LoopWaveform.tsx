@@ -858,9 +858,9 @@ export default function LoopWaveform({
     if (lkR && info?.rightNeighbor && !info.rightNeighbor.touching && Math.abs(eTarget - info.rightNeighbor.s) <= SNAP_MS) {
       eTarget = info.rightNeighbor.s;
     }
-    // 联动相邻边界时，保证左右邻居至少保留 0.3s，不会被挤没或起止反转
-    const minS = lkL && info?.leftNeighbor ? Math.max(lo, info.leftNeighbor.s + 300) : lo;
-    const maxE = lkR && info?.rightNeighbor ? Math.min(hi, info.rightNeighbor.e - 300) : hi;
+    // 不再用邻居起止硬卡死拖动（避免被只剩 0.3s 的极短邻居挡住拖不动）；保存时仅在邻居剩余 ≥0.3s 时才联动缩短它
+    const minS = lo;
+    const maxE = hi;
     // 只能在拉回来的这截数据里调；起止至少隔 0.2 秒
     const s1 = Math.round(Math.min(Math.max(minS, sTarget), maxE - 200) / 10) * 10;
     const e1 = Math.round(Math.max(Math.min(maxE, eTarget), s1 + 200) / 10) * 10;
@@ -885,8 +885,8 @@ export default function LoopWaveform({
     const eff = altKey ? !linkMode : linkMode;
     // 整段平移：长度不变，挪到头就停在头上
     const len = e0 - s0;
-    const minS = eff && info?.leftNeighbor ? Math.max(lo, info.leftNeighbor.s + 300) : lo;
-    const maxE = eff && info?.rightNeighbor ? Math.min(hi, info.rightNeighbor.e - 300) : hi;
+    const minS = lo;
+    const maxE = hi;
     const s1 = Math.min(Math.max(minS, s0), Math.max(minS, maxE - len));
     const n = setRange(s1, s1 + len, { left: eff, right: eff });
     seekTo(n.s);

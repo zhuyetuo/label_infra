@@ -275,6 +275,10 @@ export interface ABSegRow {
 export interface ABSampleDiff {
   sample_id: number;
   sample_code: string;
+  dog_name?: string | null;
+  dog_size?: string | null;
+  site?: string | null;
+  imu?: string | null;
   project_id?: number | null;
   task_id?: number | null;
   n_a: number;
