@@ -8,6 +8,7 @@ import request, { errMsg } from "@/utils/request";
 import { useAuthStore } from "@/stores/authStore";
 import DeliveryImuWave, { ImuTag, loadImuWindow } from "@/components/DeliveryImuWave";
 import ItchAnalyticsPanel, { type ItchMetricKey } from "@/components/ItchAnalyticsPanel";
+import CareAnalyticsPanel, { type CareEngineView } from "@/components/CareAnalyticsPanel";
 
 interface LocateCam {
   video_url: string; filename: string; camera: string; label?: string; imu: string;
@@ -1367,10 +1368,15 @@ export default function AppDelivery() {
   const [highlightKeyMap, setHighlightKeyMap] = useState<Record<string, string>>({});
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
 
-  // 热力日历视图模式：按月 | 全部 | 准确率 | 瘙痒分析
-  const [calMode, setCalMode] = useState<"month" | "all" | "accuracy" | "itch">(() => {
+  // 热力日历视图模式：按月 | 全部 | 准确率 | 瘙痒分析 | 日常护理
+  const [calMode, setCalMode] = useState<"month" | "all" | "accuracy" | "itch" | "care">(() => {
     const v = searchParams.get("view");
-    return v === "all" || v === "accuracy" || v === "itch" ? v : "month";
+    return v === "all" || v === "accuracy" || v === "itch" || v === "care" ? v : "month";
+  });
+  const [careCategory, setCareCategory] = useState<string>(() => searchParams.get("care_cat") || "all");
+  const [careEngine, setCareEngine] = useState<CareEngineView>(() => {
+    const eg = searchParams.get("care_eng");
+    return eg === "rule" || eg === "context" ? eg : "fused";
   });
   const calModeRef = useRef(calMode);
   calModeRef.current = calMode;
@@ -2170,7 +2176,10 @@ export default function AppDelivery() {
   useEffect(() => {
     const next = new URLSearchParams();
     if (calMode !== "month") next.set("view", calMode);
-    if (calMode === "itch") {
+    if (calMode === "care") {
+      if (careCategory && careCategory !== "all") next.set("care_cat", careCategory);
+      if (careEngine !== "fused") next.set("care_eng", careEngine);
+    } else if (calMode === "itch") {
       if (itchMetric !== "rate_per_hour") next.set("metric", itchMetric);
       if (itchBarScope !== "day") next.set("scope", itchBarScope);
       if (!(itchLines.self && itchLines.pop && itchLines.ema3)) {
@@ -2206,6 +2215,8 @@ export default function AppDelivery() {
     }
   }, [
     calMode,
+    careCategory,
+    careEngine,
     itchMetric,
     itchBarScope,
     itchLines,
@@ -2316,7 +2327,7 @@ export default function AppDelivery() {
       setData(merged);
       const firstKey = mergedDogs[0] ? `${mergedDogs[0].site || merged.site}::${mergedDogs[0].dog_name}` : "";
       setActiveDog((prev) => {
-        if (calModeRef.current === "itch" && prev) return prev;
+        if ((calModeRef.current === "itch" || calModeRef.current === "care") && prev) return prev;
         return mergedDogs.some((d) => `${d.site || merged.site}::${d.dog_name}` === prev) ? prev : firstKey;
       });
       if (!silent) {
@@ -2358,7 +2369,7 @@ export default function AppDelivery() {
       if (list.length > 0 && autoPreview) {
         const merged = buildMergedDays(list, siteFilter);
         // 在瘙痒分析视图下，如果 URL 本身未锁定某天（且没有待打开的视频 seq），保持未锁定状态，不强塞默认日期
-        if (calModeRef.current === "itch" && !selectedDate && pendingSeqRef.current == null) {
+        if ((calModeRef.current === "itch" || calModeRef.current === "care") && !selectedDate && pendingSeqRef.current == null) {
           // keep selectedDate === ""
         } else {
           const pref =
@@ -2999,6 +3010,47 @@ export default function AppDelivery() {
     void openVideoFor(dog, targetEv, playPool, true, opts?.triStage ? "std" : "off");
   };
 
+  const openClipFromCare = async (
+    dt: string,
+    dogKey: string,
+    opts?: { seq?: number; filterSeqs?: number[]; triStage?: boolean },
+  ) => {
+    const card = calData.byDate.get(dt);
+    if (!card) {
+      message.warning(`未找到 ${dt} 的日历数据`);
+      return;
+    }
+    setSelectedDate(dt);
+    setActiveDog(dogKey);
+    let payload: DeliveryPayload | null = data && data.date === dt ? data : null;
+    const findDog = (pl: DeliveryPayload | null) =>
+      pl?.dogs.find((d) => `${d.site || pl.site}::${d.dog_name}` === dogKey) ?? null;
+    let dog = findDog(payload);
+    if (!dog) {
+      const hide = message.loading(`正在加载 ${dt} 护理序列视频与波形...`, 0);
+      try {
+        const cachedKeys = card.dogs.filter((x) => x.cached).map((x) => x.key);
+        payload = (await runGenerateFor(card, cachedKeys.length > 0 ? cachedKeys : [dogKey], false, true)) ?? null;
+        dog = findDog(payload);
+      } finally {
+        hide();
+      }
+    }
+    if (!dog || !dog.events || dog.events.length === 0) {
+      message.warning(`未在 ${dt} 缓存中找到该犬事件流`);
+      return;
+    }
+    const allEvs = dog.events;
+    const subList =
+      opts?.filterSeqs && opts.filterSeqs.length > 0
+        ? allEvs.filter((e) => opts.filterSeqs!.includes(e.seq))
+        : [];
+    const exactEv = opts?.seq != null ? allEvs.find((e) => e.seq === opts.seq) : undefined;
+    const playPool = subList.length > 0 ? subList : exactEv ? [exactEv] : allEvs.slice(0, 30);
+    const targetEv = exactEv ?? playPool[0];
+    void openVideoFor(dog, targetEv, playPool, true, opts?.triStage ? "std" : "off");
+  };
+
   // 热力日历数据：按月（标准 7 列月历） / 全部（所有有数据的日期紧凑方块）
   const calData = useMemo(() => {
     const byDate = new Map<string, MergedDayCard>();
@@ -3160,10 +3212,10 @@ export default function AppDelivery() {
             size="small"
             value={calMode === "all" ? "month" : calMode}
             onChange={(v) => {
-              const nv = v as "month" | "accuracy" | "itch";
+              const nv = v as "month" | "accuracy" | "itch" | "care";
               calModeRef.current = nv;
               setCalMode(nv);
-              if (nv !== "itch" && visibleDays.length > 0) {
+              if (nv !== "itch" && nv !== "care" && visibleDays.length > 0) {
                 if (selectedDate) {
                   if (!data || data.date !== selectedDate) {
                     const target = visibleDays.find((x) => x.date === selectedDate);
@@ -3179,6 +3231,7 @@ export default function AppDelivery() {
               { label: "日历复核", value: "month" },
               { label: "准确率", value: "accuracy" },
               { label: "瘙痒分析", value: "itch" },
+              { label: "日常护理", value: "care" },
             ]}
           />
           <Tooltip
@@ -3328,7 +3381,7 @@ export default function AppDelivery() {
       {/* 二级工作区：瘙痒分析 / 准确率 / 日历复核 各自独立，绝不混叠 */}
       <div
         style={{
-          flex: (calMode === "itch" || calMode === "accuracy" || !data) ? 1 : "none",
+          flex: (calMode === "itch" || calMode === "care" || calMode === "accuracy" || !data) ? 1 : "none",
           minHeight: 0,
           display: "flex",
           flexDirection: "column",
@@ -3336,10 +3389,10 @@ export default function AppDelivery() {
           borderRadius: 8,
           background: token.colorBgContainer,
           border: `1px solid ${token.colorBorderSecondary}`,
-          overflow: (calMode === "itch" || calMode === "accuracy") ? "hidden" : "visible",
+          overflow: (calMode === "itch" || calMode === "care" || calMode === "accuracy") ? "hidden" : "visible",
         }}
       >
-        <div style={{ display: (calMode === "itch" || calMode === "accuracy") ? "none" : "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: (calMode === "month" && !!data && !calExpanded) ? 0 : 6 }}>
+        <div style={{ display: (calMode === "itch" || calMode === "care" || calMode === "accuracy") ? "none" : "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: (calMode === "month" && !!data && !calExpanded) ? 0 : 6 }}>
           <Space size={6} wrap>
             {(calMode === "month" || calMode === "all") && calData.months.length > 0 && (() => {
               const mIdx = calData.months.indexOf(calData.curMonth);
@@ -3774,6 +3827,31 @@ export default function AppDelivery() {
             );
           };
 
+          if (calMode === "care") {
+            return (
+              <CareAnalyticsPanel
+                model={edgeModel}
+                siteFilter={siteFilter}
+                selectedDogKey={activeDog}
+                categoryProp={careCategory}
+                engineProp={careEngine}
+                onSelectDog={(dk) => setActiveDog(dk)}
+                onChangeCategory={(c) => setCareCategory(c)}
+                onChangeEngine={(eg) => setCareEngine(eg)}
+                onPreviewClip={(dt, dogKey, opts) => {
+                  void openClipFromCare(dt, dogKey, opts);
+                }}
+                onJumpDayDog={(dt, dogKey) => {
+                  const card = calData.byDate.get(dt);
+                  calModeRef.current = "month";
+                  setCalMode("month");
+                  setActiveMonth(dt.slice(0, 7));
+                  if (card) pickDay(card);
+                  window.setTimeout(() => setActiveDog(dogKey), 0);
+                }}
+              />
+            );
+          }
           if (calMode === "itch") {
             return (
               <ItchAnalyticsPanel
@@ -4005,7 +4083,7 @@ export default function AppDelivery() {
       </div>
 
       {/* 3. 当日复核工作台（仅在日历/全部模式下展示，一屏自适应内部滚动） */}
-      {calMode !== "itch" && calMode !== "accuracy" && (!data ? (
+      {calMode !== "itch" && calMode !== "care" && calMode !== "accuracy" && (!data ? (
         <div style={{ marginTop: 8, textAlign: "center", padding: "10px 0", fontSize: 12, opacity: 0.55 }}>
           点击日历任意日期开始复核
         </div>

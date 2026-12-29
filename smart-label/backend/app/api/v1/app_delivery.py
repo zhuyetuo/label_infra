@@ -2570,3 +2570,98 @@ async def get_itch_analytics(
         _ITCH_ANALYTICS_CACHE.clear()
     _ITCH_ANALYTICS_CACHE[ck] = (_t.monotonic(), out)
     return ok(out)
+
+
+class CareReviewIn(BaseModel):
+    episode_id: str
+    verdict: str  # confirm | relabel | reject | clear
+    actual_category: str | None = None
+    note: str | None = None
+
+
+class CareSequenceGuessIn(BaseModel):
+    hour: float = 15.0
+    core_dur_min: float = 35.0
+    pre_active_min: float = 12.0
+    pre_walk_streak_min: float = 0.0
+    pre_sleep_ratio: float = 0.0
+    core_unworn_ratio: float = 0.95
+    core_rest_ratio: float = 0.05
+    core_active_ratio: float = 0.0
+    switch_rate_per_min: float = 0.0
+    short_bursts: int = 0
+    post_active_min: float = 6.5
+    post_scratch_cnt: int = 3
+    paired_takeover: bool = False
+    charging: bool | None = False
+    dog_itch_rate_h: float = 0.6
+
+
+@router.get("/care-analytics")
+async def get_care_analytics(
+    model: str = Query("srv:edge_m2m_16s_3ax_ssl_best@viterbi_strict"),
+    gap_mode: str = Query("bridge_short"),
+    slice_checkpoints: bool = Query(True),
+    force: bool = Query(False),
+):
+    from app.services.care_sequence_service import compute_care_analytics
+    out = await compute_care_analytics(
+        model=model,
+        gap_mode=gap_mode,
+        slice_checkpoints=bool(slice_checkpoints),
+        force=bool(force),
+    )
+    return ok(out)
+
+
+@router.post("/care-reviews")
+async def save_care_episode_review(body: CareReviewIn, user=Depends(get_current_user)):
+    import asyncio
+    from app.services.care_sequence_service import invalidate_care_cache, save_care_review_sync
+    reviewer = getattr(user, "display_name", None) or getattr(user, "username", None) or "user"
+    saved = await asyncio.to_thread(
+        save_care_review_sync,
+        body.episode_id,
+        body.verdict,
+        body.actual_category,
+        body.note,
+        str(reviewer),
+    )
+    invalidate_care_cache()
+    return ok({"episode_id": body.episode_id, "review": saved})
+
+
+@router.post("/care-sequence-guess")
+async def guess_care_sequence(body: CareSequenceGuessIn):
+    from app.services.care_sequence_service import CARE_BY_KEY, score_sequence_features
+    feat = body.model_dump()
+    scored = score_sequence_features(feat)
+    fcat = scored["fused"]["category"]
+    meta = CARE_BY_KEY.get(fcat)
+    # 生成通俗易懂的自然语言深度推理摘要
+    nar_parts = []
+    if feat["core_unworn_ratio"] >= 0.5:
+        nar_parts.append(
+            f"核心段检测到项圈被摘下约 {feat['core_dur_min']:.1f} 分钟"
+            + ("，但配对备用圈同步接管佩戴" if feat["paired_takeover"] else "")
+            + ("，且摘下期间电池存在充电升压" if feat["charging"] is True else ("，且电池电压无充电爬升（非充电临时摘除）" if feat["charging"] is False else ""))
+        )
+        nar_parts.append(
+            f"重戴后 20 分钟内活跃 {feat['post_active_min']:.1f} 分钟、伴随高频抖挠 {feat['post_scratch_cnt']} 次"
+        )
+    else:
+        if feat["pre_walk_streak_min"] >= 10:
+            nar_parts.append(f"前序存在连续 {feat['pre_walk_streak_min']:.1f} 分钟的外出持续行走")
+        nar_parts.append(
+            f"核心段持续 {feat['core_dur_min']:.1f} 分钟（静止占比 {int(feat['core_rest_ratio']*100)}%，动静切换 {feat['switch_rate_per_min']:.1f} 次/分，短微振/微挣扎 {feat['short_bursts']} 次）"
+        )
+        if feat["post_scratch_cnt"] > 0:
+            nar_parts.append(f"紧接爆发 {feat['post_scratch_cnt']} 次短促甩头/抓挠脉冲（该犬日常瘙痒基线 {feat['dog_itch_rate_h']:.2f} 次/h）")
+    conclusion = (
+        f"综合前后序列，最可能正在进行「{meta['icon']} {meta['name']}」（置信度 {scored['fused']['confidence']}%）。建议系统动作：{scored['fused']['reminder_action']}"
+        if meta
+        else f"综合上下文特征，更倾向于非洗护日常或自发瘙痒行为（置信度 {scored['fused']['confidence']}%），不触发洗护周期重置。"
+    )
+    scored["narrative"] = "；".join(nar_parts) + "。 " + conclusion
+    return ok(scored)
+
