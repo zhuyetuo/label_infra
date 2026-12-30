@@ -26,6 +26,11 @@ export interface ItchDailyRow {
   hourly_counts?: number[];
   dur_buckets?: [number, number, number];
   wear_hours: number;
+  raw_wear_hours?: number;
+  desk_idle_hours?: number;
+  desk_idle_tag?: string;
+  wear_status?: "ok" | "short" | "unworn";
+  suspect_level?: string;
   rate_per_hour: number | null;
   dynamic_baseline_rate?: number;
   dynamic_baseline_count?: number;
@@ -81,6 +86,12 @@ export interface ItchDogBaseline {
   sleep_interrupt_pct?: number;
   latest_sleep_interrupt_count?: number;
   latest_sleep_hours?: number;
+  last_day_date?: string;
+  last_day_wear_status?: "ok" | "short" | "unworn";
+  last_day_wear_hours?: number;
+  ok_days?: number;
+  short_days?: number;
+  unworn_days?: number;
 }
 
 export interface ItchAnalyticsResp {
@@ -100,6 +111,9 @@ export interface ItchAnalyticsResp {
 
 export type ItchMetricKey = "rate_per_hour" | "scratch_count" | "scratch_duration_s" | "max_scratch_duration_s" | "sleep_interrupt_count";
 type MetricKey = ItchMetricKey;
+
+const wearStatusOf = (r: ItchDailyRow): "ok" | "short" | "unworn" =>
+  r.wear_status ?? (r.wear_hours < 4 ? "unworn" : r.wear_hours < 12 ? "short" : "ok");
 
 const SITE_SHORT: Record<string, string> = {
   bolangwang: "博朗旺",
@@ -482,13 +496,14 @@ export default function ItchAnalyticsPanel({
   }, [data, activeDogKey]);
 
   const levelCounts = useMemo(() => {
-    let c0 = 0, c1 = 0, c2 = 0;
+    let c0 = 0, c1 = 0, c2 = 0, na = 0;
     for (const d of filteredDogs) {
       if (d.latest_c_level === "C2") c2++;
       else if (d.latest_c_level === "C1") c1++;
-      else c0++;
+      else if (d.latest_c_level === "C0") c0++;
+      else na++;
     }
-    return { c0, c1, c2 };
+    return { c0, c1, c2, na };
   }, [filteredDogs]);
 
   if (loading && !data) {
@@ -521,7 +536,10 @@ export default function ItchAnalyticsPanel({
   const PAD_X = 18;
   const plotW = Math.max(160, cw - PAD_X * 2);
 
-  const vals = dogRows.map((r) => {
+  const wsArr = dogRows.map((r) => wearStatusOf(r));
+  const isUnworn = (i: number) => wsArr[i] === "unworn";
+  const vals = dogRows.map((r, i) => {
+    if (wsArr[i] === "unworn") return 0;
     const v = r[metric];
     return typeof v === "number" && Number.isFinite(v) ? v : 0;
   });
@@ -545,17 +563,40 @@ export default function ItchAnalyticsPanel({
     dogRows.length <= 1 ? PL + cw / 2 : PL + PAD_X + (i / (dogRows.length - 1)) * plotW;
   const yAt = (v: number) => PT + ch - (Math.max(0, Math.min(v, yMax)) / yMax) * ch;
 
-  const mainPath = dogRows.map((_, i) => `${i === 0 ? "M" : "L"}${xAt(i).toFixed(1)},${yAt(vals[i]).toFixed(1)}`).join(" ");
+  // 未佩戴日不画点、不把折线拽到 0：实测线只连有佩戴数据的日子；跨过未佩戴日的那一段改成浅灰虚线
+  const drawnIdx = dogRows.map((_, i) => i).filter((i) => !isUnworn(i));
+  let mainPath = "";
+  let gapPath = "";
+  for (let k = 0; k < drawnIdx.length; k++) {
+    const i = drawnIdx[k];
+    const pt = `${xAt(i).toFixed(1)},${yAt(vals[i]).toFixed(1)}`;
+    if (k === 0) {
+      mainPath += `M${pt}`;
+      continue;
+    }
+    const prev = drawnIdx[k - 1];
+    if (i - prev > 1) {
+      gapPath += `M${xAt(prev).toFixed(1)},${yAt(vals[prev]).toFixed(1)} L${pt} `;
+      mainPath += ` M${pt}`;
+    } else {
+      mainPath += ` L${pt}`;
+    }
+  }
   const areaPath =
-    dogRows.length > 1
-      ? `${mainPath} L${xAt(dogRows.length - 1).toFixed(1)},${(PT + ch).toFixed(1)} L${xAt(0).toFixed(1)},${(PT + ch).toFixed(1)} Z`
+    drawnIdx.length > 1
+      ? `M${xAt(drawnIdx[0]).toFixed(1)},${(PT + ch).toFixed(1)} ` +
+        drawnIdx.map((i) => `L${xAt(i).toFixed(1)},${yAt(vals[i]).toFixed(1)}`).join(" ") +
+        ` L${xAt(drawnIdx[drawnIdx.length - 1]).toFixed(1)},${(PT + ch).toFixed(1)} Z`
       : "";
   const selfPath = dogRows.map((_, i) => `${i === 0 ? "M" : "L"}${xAt(i).toFixed(1)},${yAt(dynSelfVals[i]).toFixed(1)}`).join(" ");
   const emaPath = dogRows.map((_, i) => `${i === 0 ? "M" : "L"}${xAt(i).toFixed(1)},${yAt(emaVals[i]).toFixed(1)}`).join(" ");
 
+  const greyCol = isDark ? "rgba(255,255,255,0.38)" : "#9ca3af";
   const pointColor = (r: ItchDailyRow) => {
-    const c = r.c_ref_level || "C0";
-    return C_COLOR[c]?.fg || "#73d13d";
+    const ws = wearStatusOf(r);
+    if (ws === "unworn") return greyCol;
+    if (ws === "short") return r.suspect_level ? (C_COLOR[r.suspect_level]?.fg || greyCol) : greyCol;
+    return C_COLOR[r.c_ref_level || ""]?.fg || greyCol;
   };
 
   // ── 全局几何避障引擎：对所有可见折线（主线 / 动态个体基线 / 3日平滑线）按 4px 步长密集采样整条线段，
@@ -578,7 +619,19 @@ export default function ItchAnalyticsPanel({
         }
       }
     };
-    addPolyline(dogRows.map((_, i) => yAt(vals[i])));
+    {
+      // 只按实际画出的点采样（未佩戴日不画）
+      for (let k = 0; k < drawnIdx.length - 1; k++) {
+        const a = drawnIdx[k], b = drawnIdx[k + 1];
+        const x0 = xAt(a), y0 = yAt(vals[a]), x1 = xAt(b), y1 = yAt(vals[b]);
+        const steps = Math.max(2, Math.ceil(Math.abs(x1 - x0) / 4));
+        for (let s = 0; s <= steps; s++) {
+          const t = s / steps;
+          samples.push({ x: x0 + (x1 - x0) * t, y: y0 + (y1 - y0) * t });
+        }
+      }
+      if (drawnIdx.length === 1) samples.push({ x: xAt(drawnIdx[0]), y: yAt(vals[drawnIdx[0]]) });
+    }
     if (showSelfBase && hasSelfCurve) {
       addPolyline(dogRows.map((_, i) => yAt(dynSelfVals[i])));
     }
@@ -594,7 +647,8 @@ export default function ItchAnalyticsPanel({
     const yPop = showPopBase && th.popLine <= yMax ? yAt(th.popLine) : -999;
     for (let i = 0; i < dogRows.length; i++) {
       const isHov = hoverIdx === i;
-      const show = dogRows.length <= 16 || isHov || i === dogRows.length - 1 || i % Math.ceil(dogRows.length / 10) === 0;
+      const show =
+        !isUnworn(i) && (dogRows.length <= 16 || isHov || i === dogRows.length - 1 || i % Math.ceil(dogRows.length / 10) === 0);
       const x = xAt(i);
       const y = yAt(vals[i]);
       const hasTwoLines = dogRows.length <= 14;
@@ -725,6 +779,7 @@ export default function ItchAnalyticsPanel({
           }
           // 避开每个数据点的圆点本身与已排好的点数值文字盒
           for (let pi = 0; pi < dogRows.length; pi++) {
+            if (isUnworn(pi)) continue;
             const px = xAt(pi);
             const py = yAt(vals[pi]);
             const dDot = Math.hypot(Math.max(0, Math.abs(px - cx) - (halfW + 5)), Math.max(0, Math.abs(py - cy) - 9));
@@ -911,6 +966,10 @@ export default function ItchAnalyticsPanel({
           {levelCounts.c2 > 0 && <Tag color="error" style={{ margin: 0, fontWeight: 600, fontSize: 11 }}>C2 {levelCounts.c2}只</Tag>}
           {levelCounts.c1 > 0 && <Tag color="warning" style={{ margin: 0, fontWeight: 600, fontSize: 11 }}>C1 {levelCounts.c1}只</Tag>}
           <Tag color="success" style={{ margin: 0, fontSize: 11 }}>C0 {levelCounts.c0}只</Tag>
+          {levelCounts.na > 0 && <Tag style={{ margin: 0, fontSize: 11 }}>未评级 {levelCounts.na}只</Tag>}
+          <Tooltip title="佩戴三档：≥12h 实心点正式评级｜4~12h 虚线空心点“佩戴不足”不评级｜<4h 或项圈静置桌面 判“未佩戴”不画点（底部灰×）。后两档都不计入个体基线与3日平滑。">
+            <Tag style={{ margin: 0, fontSize: 11, cursor: "help" }}>● 满戴 ◌ 不足 × 未戴</Tag>
+          </Tooltip>
         </div>
       </div>
 
@@ -943,8 +1002,10 @@ export default function ItchAnalyticsPanel({
                 </div>
                 {grp.dogs.map((d) => {
                   const isSel = d.dog_key === activeDogKey;
-                  const cl = d.latest_c_level || "C0";
-                  const cc = C_COLOR[cl] || C_COLOR.C0;
+                  const cl = d.latest_c_level && C_COLOR[d.latest_c_level] ? d.latest_c_level : "未评级";
+                  const cc = C_COLOR[cl] || { fg: greyCol, bg: "transparent", bd: greyCol };
+                  const lastWs = d.last_day_wear_status;
+                  const lastStale = !!d.last_day_date && d.last_day_date !== d.latest_date && !!lastWs && lastWs !== "ok";
                   return (
                     <div
                       key={d.dog_key}
@@ -988,6 +1049,13 @@ export default function ItchAnalyticsPanel({
                           基线 {d.median_rate_per_hour}/h
                         </span>
                       </div>
+                      {(lastStale || cl === "未评级") && (
+                        <div style={{ marginTop: 2, fontSize: 10.5, color: lastWs === "unworn" ? greyCol : pal.amber }}>
+                          {lastStale
+                            ? `${d.last_day_date!.slice(5)} ${lastWs === "unworn" ? "未佩戴" : `佩戴不足 ${d.last_day_wear_hours}h`} · 上方为 ${d.latest_date.slice(5)} 满戴数据`
+                            : "暂无满 12h 佩戴日，未正式评级"}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -1091,7 +1159,7 @@ export default function ItchAnalyticsPanel({
                   </span>
                   {focusRow && (
                     <span style={{ fontWeight: 700, color: pointColor(focusRow) }}>
-                      {focusRow.whistle_tier} → {focusRow.c_ref_level}
+                      {wearStatusOf(focusRow) === "ok" ? `${focusRow.whistle_tier} → ${focusRow.c_ref_level}` : `${focusRow.whistle_tier} · 不评级`}
                     </span>
                   )}
                 </div>
@@ -1399,9 +1467,10 @@ export default function ItchAnalyticsPanel({
                       <path d={emaPath} fill="none" stroke={pal.peach} strokeWidth={1.5} strokeDasharray="3,3" />
                     )}
 
-                    {/* 当日实测主面积 + 主折线 */}
+                    {/* 当日实测主面积 + 主折线（跨未佩戴日用浅灰虚线衔接） */}
                     {areaPath && <path d={areaPath} fill="url(#itchAreaGrad)" />}
-                    {dogRows.length > 1 && <path d={mainPath} fill="none" stroke={th.lineColor} strokeWidth={2.5} />}
+                    {gapPath && <path d={gapPath} fill="none" stroke={greyCol} strokeWidth={1.2} strokeDasharray="3,4" />}
+                    {drawnIdx.length > 1 && <path d={mainPath} fill="none" stroke={th.lineColor} strokeWidth={2.5} />}
 
                     {/* 实测圆点与点击锁定/播放热区层（单击锁定日期以查看右侧24h详情，再次单击已锁定点或双击直接播视频） */}
                     {dogRows.map((r, i) => {
@@ -1455,10 +1524,30 @@ export default function ItchAnalyticsPanel({
                             />
                           )}
                           <rect x={x - 16} y={PT} width={32} height={ch} fill="transparent" />
-                          {isPin && (
-                            <circle cx={x} cy={y} r={9} fill="rgba(255,133,192,0.20)" stroke="#ff85c0" strokeWidth={1.5} />
-                          )}
-                          <circle cx={x} cy={y} r={isHov || isPin ? 6 : 4.2} fill={pCol} stroke={pal.dotStroke} strokeWidth={1.6} />
+                          {(() => {
+                            const ws = wsArr[i];
+                            if (ws === "unworn") {
+                              // 未佩戴：不画数据点，只在底部标一个灰色小叉
+                              const by = PT + ch - 5;
+                              return (
+                                <g>
+                                  {isPin && <circle cx={x} cy={by} r={8} fill="rgba(255,133,192,0.20)" stroke="#ff85c0" strokeWidth={1.5} />}
+                                  <path d={`M${x - 3},${by - 3} L${x + 3},${by + 3} M${x + 3},${by - 3} L${x - 3},${by + 3}`} stroke={greyCol} strokeWidth={1.4} />
+                                </g>
+                              );
+                            }
+                            const rr = isHov || isPin ? 6 : 4.2;
+                            return (
+                              <g>
+                                {isPin && <circle cx={x} cy={y} r={9} fill="rgba(255,133,192,0.20)" stroke="#ff85c0" strokeWidth={1.5} />}
+                                {ws === "short" ? (
+                                  <circle cx={x} cy={y} r={rr} fill={pal.dotStroke} stroke={pCol} strokeWidth={1.8} strokeDasharray="2,1.5" />
+                                ) : (
+                                  <circle cx={x} cy={y} r={rr} fill={pCol} stroke={pal.dotStroke} strokeWidth={1.6} />
+                                )}
+                              </g>
+                            );
+                          })()}
                           {showDate && (
                             <text
                               x={x}
@@ -1591,7 +1680,7 @@ export default function ItchAnalyticsPanel({
                         }}
                       >
                         <div style={{ fontWeight: 700, color: pointColor(hr) }}>
-                          {hr.date} · {hr.whistle_tier} → {hr.c_ref_level}
+                          {hr.date} · {wearStatusOf(hr) === "ok" ? `${hr.whistle_tier} → ${hr.c_ref_level}` : `${hr.whistle_tier} · 不评级`}
                           <span style={{ fontWeight: 400, opacity: 0.85, marginLeft: 6 }}>
                             {pinnedDate === hr.date
                               ? "（📌 已固定该天 · 再点一下直接播视频）"
@@ -1611,8 +1700,15 @@ export default function ItchAnalyticsPanel({
                           {(hr.sleep_interrupt_bouts ?? 0) > (hr.sleep_interrupt_count ?? 0) ? `（醒后连挠 ${hr.sleep_interrupt_bouts} 段）` : ""}
                           {" · "}深睡0-5h <b>{hr.deep_night_interrupt_count ?? 0} 次</b>
                         </div>
+                        {wearStatusOf(hr) !== "ok" && (
+                          <div style={{ color: pal.amber }}>
+                            {wearStatusOf(hr) === "unworn"
+                              ? `⚠ 未佩戴：有效佩戴 ${hr.wear_hours}h${(hr.desk_idle_hours ?? 0) > 0 ? `（另有 ${hr.desk_idle_hours}h 疑似项圈静置在桌面/充电）` : ""}，当天不评级、不计入基线`
+                              : `⚠ 佩戴不足 12h：仅 ${hr.wear_hours}h，漏掉部分时段（如夜间），不给正式等级、不计入基线${hr.suspect_level ? `；已折算到 ${hr.suspect_level} 水平，建议补戴复核` : ""}`}
+                          </div>
+                        )}
                         <div style={{ opacity: 0.72 }}>
-                          有效佩戴 {hr.wear_hours}h（累计 {hr.total_green_days} 绿灯天）· 夜间 {hr.night_count} 次 · 10min簇发 {hr.cluster_count ?? 0} 次
+                          有效佩戴 {hr.wear_hours}h{(hr.desk_idle_hours ?? 0) > 0 && wearStatusOf(hr) !== "unworn" ? `（已扣除桌面静置 ${hr.desk_idle_hours}h）` : ""}（累计 {hr.total_green_days} 绿灯天）· 夜间 {hr.night_count} 次 · 10min簇发 {hr.cluster_count ?? 0} 次
                         </div>
                       </div>
                     );
@@ -1952,6 +2048,18 @@ export default function ItchAnalyticsPanel({
                     key: "wc",
                     width: 128,
                     render: (_: unknown, r: ItchDailyRow) => {
+                      const ws = wearStatusOf(r);
+                      if (ws === "unworn") {
+                        return <span style={{ color: greyCol, fontSize: 11.5 }}>未佩戴 · 不评级</span>;
+                      }
+                      if (ws === "short") {
+                        const sc = r.suspect_level ? C_COLOR[r.suspect_level] : null;
+                        return (
+                          <span style={{ fontSize: 11.5, color: sc ? sc.fg : greyCol, border: `1px dashed ${sc ? sc.bd : greyCol}`, borderRadius: 4, padding: "0 4px" }}>
+                            佩戴不足{r.suspect_level ? ` · 疑似${r.suspect_level}` : ""}
+                          </span>
+                        );
+                      }
                       const cl = r.c_ref_level || "C0";
                       const cc = C_COLOR[cl];
                       return cc ? (
@@ -1968,9 +2076,12 @@ export default function ItchAnalyticsPanel({
                     dataIndex: "rate_per_hour",
                     width: 92,
                     sorter: (a, b) => (a.rate_per_hour ?? -1) - (b.rate_per_hour ?? -1),
-                    render: (v: number | null, r: ItchDailyRow) => (
-                      <span style={{ color: pointColor(r), fontWeight: 700 }}>{v ?? "-"}</span>
-                    ),
+                    render: (v: number | null, r: ItchDailyRow) =>
+                      wearStatusOf(r) === "unworn" ? (
+                        <span style={{ color: greyCol }}>-</span>
+                      ) : (
+                        <span style={{ color: pointColor(r), fontWeight: wearStatusOf(r) === "ok" ? 700 : 400 }}>{v ?? "-"}</span>
+                      ),
                   },
                   {
                     title: "次数",
@@ -2050,7 +2161,21 @@ export default function ItchAnalyticsPanel({
                     },
                   },
                   { title: "夜间", dataIndex: "night_count", width: 56 },
-                  { title: "佩戴", dataIndex: "wear_hours", width: 68, render: (v: number) => `${v}h` },
+                  {
+                    title: "佩戴",
+                    dataIndex: "wear_hours",
+                    width: 74,
+                    render: (v: number, r: ItchDailyRow) => {
+                      const ws = wearStatusOf(r);
+                      const col = ws === "ok" ? undefined : ws === "short" ? pal.amber : greyCol;
+                      const desk = r.desk_idle_hours ?? 0;
+                      return (
+                        <Tooltip title={desk > 0 ? `原始 ${r.raw_wear_hours ?? v}h，其中 ${desk}h 全程无动作，判为项圈静置桌面/充电，已扣除` : undefined}>
+                          <span style={{ color: col }}>{v}h{desk > 0 ? "*" : ""}</span>
+                        </Tooltip>
+                      );
+                    },
+                  },
                   {
                     title: "",
                     width: 54,

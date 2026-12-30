@@ -2084,10 +2084,71 @@ def _median_f(vals: list[float]) -> float:
     return float(s[mid]) if n % 2 == 1 else 0.5 * (s[mid - 1] + s[mid])
 
 
+# 佩戴三档门控：<4h 未佩戴（不评级）/ 4~12h 佩戴不足（不给正式等级，仅提示疑似偏高）/ ≥12h 正常佩戴正式评级
+_WEAR_UNWORN_H = 4.0
+_WEAR_FULL_H = 12.0
+# 桌面静置假佩戴：项圈放桌上/充电时阈值略高于未佩戴门限，会被判成「静止/睡眠」
+_DESK_FULLDAY_ACT_S = 600.0      # 全天活动 <10min
+_DESK_FULLDAY_ACT_RATIO = 0.012  # 且活动占比 <1.2%，且 0 抓挠 → 整天视为未佩戴
+_DESK_BLOCK_S = 11.5 * 3600.0    # 连续 ≥11.5h 无任何 ≥6s 活动、无抓挠 → 该段静止视为桌面静置
+
+
+def _desk_idle_intervals(all_evs: list[dict], summ: dict, cov: dict) -> tuple[float, float, list[tuple[float, float]], str]:
+    """返回 (有效佩戴秒, 桌面静置秒, 桌面静置区间列表, 标记)。标记: '' / 'full_day_desk' / 'long_block'。"""
+    notworn_s = float(summ.get("notworn_s") or summ.get("unworn_s") or 0.0)
+    covered_s = float(cov.get("raw_covered_s") or 0.0)
+    if covered_s <= 0:
+        covered_s = sum(float(e.get("duration_s") or 0.0) for e in all_evs)
+    raw_wear_s = max(0.0, covered_s - notworn_s)
+    act_s = float(summ.get("active_s") or 0.0)
+    sc_cnt = sum(1 for e in all_evs if int(e.get("class_id", -1)) == 3)
+
+    def _still_iv() -> list[tuple[float, float]]:
+        return [
+            (float(e.get("start_ts") or 0.0), float(e.get("start_ts") or 0.0) + float(e.get("duration_s") or 0.0))
+            for e in all_evs if int(e.get("class_id", -1)) == 1
+        ]
+
+    if raw_wear_s > 0 and sc_cnt == 0 and act_s < _DESK_FULLDAY_ACT_S and act_s / raw_wear_s < _DESK_FULLDAY_ACT_RATIO:
+        return 0.0, raw_wear_s, _still_iv(), "full_day_desk"
+
+    desk_iv: list[tuple[float, float]] = []
+    run_iv: list[tuple[float, float]] = []
+    run_span = 0.0
+    for e in all_evs:
+        cid = int(e.get("class_id", -1))
+        dur = float(e.get("duration_s") or 0.0)
+        st = float(e.get("start_ts") or 0.0)
+        if cid == 3 or (cid == 2 and dur >= 6.0):
+            if run_span >= _DESK_BLOCK_S:
+                desk_iv.extend(run_iv)
+            run_iv, run_span = [], 0.0
+        else:
+            run_span += dur
+            if cid == 1:
+                run_iv.append((st, st + dur))
+    if run_span >= _DESK_BLOCK_S:
+        desk_iv.extend(run_iv)
+    desk_s = sum(b - a for a, b in desk_iv)
+    eff = max(0.0, raw_wear_s - desk_s)
+    if desk_s > 0 and sc_cnt == 0 and act_s < _DESK_FULLDAY_ACT_S and act_s / max(eff, 1.0) < _DESK_FULLDAY_ACT_RATIO:
+        return 0.0, raw_wear_s, _still_iv(), "full_day_desk"
+    return eff, desk_s, desk_iv, ("long_block" if desk_s > 0 else "")
+
+
+def _wear_status(wear_h: float) -> str:
+    if wear_h < _WEAR_UNWORN_H:
+        return "unworn"
+    if wear_h < _WEAR_FULL_H:
+        return "short"
+    return "ok"
+
+
 def _classify_whistle_c(rate_h: float | None, dur_s: float, wear_h: float, max_dur_s: float, rel_self: float | None) -> tuple[str, str]:
-    """返回 (whistle_tier_short, c_ref_level: C0/C1/C2)，综合 Whistle 折算 24h 秒数、频次与个体基线偏离。"""
-    if wear_h < 4.0 or rate_h is None:
-        return ("佩戴不足(<4h)", "—")
+    """返回 (whistle_tier_short, c_ref_level: C0/C1/C2)，综合 Whistle 折算 24h 秒数、频次与个体基线偏离。
+    仅对 ≥4h 计算参考档位；调用方再按佩戴三档决定是否作为正式等级输出。"""
+    if wear_h < _WEAR_UNWORN_H or rate_h is None:
+        return ("未佩戴(<4h)", "—")
     norm_sec = dur_s * (24.0 / max(wear_h, 4.0))
     if norm_sec < 52.0:
         w_short = "Whistle①极少"
@@ -2145,6 +2206,7 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
                 (dog.get("events") or []),
                 key=lambda x: float(x.get("start_ts") or 0.0),
             )
+            eff_wear_s, desk_s, desk_iv, desk_tag = _desk_idle_intervals(all_evs, summ, cov)
             sc_events = [e for e in all_evs if int(e.get("class_id", -1)) == 3]
             sc_cnt = len(sc_events)
             durs = [float(e.get("duration_s") or 0.0) for e in sc_events]
@@ -2171,6 +2233,11 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
                         sleep_segs.append([es, ee])
                     saw_sc_since_sleep = False
             valid_sleep = [sg for sg in sleep_segs if (sg[1] - sg[0]) >= 300.0]
+            if desk_iv:
+                # 桌面静置时段里的「睡眠」是假的（项圈没戴），过半落在静置区间内的睡眠段直接剔除
+                def _desk_ov(a: float, b: float) -> float:
+                    return sum(max(0.0, min(b, d1) - max(a, d0)) for d0, d1 in desk_iv)
+                valid_sleep = [sg for sg in valid_sleep if _desk_ov(sg[0], sg[1]) < 0.5 * (sg[1] - sg[0])]
             sleep_spans: list[list[float]] = []
             if day_start_ts > 0:
                 for sl_s, sl_e in valid_sleep:
@@ -2321,16 +2388,15 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
                     ])
 
             sleep_s_val = float(summ.get("sleep_s") or 0.0)
-            if sleep_s_val <= 0 and valid_sleep:
+            if desk_iv or (sleep_s_val <= 0 and valid_sleep):
                 sleep_s_val = sum((sg[1] - sg[0]) for sg in valid_sleep)
             sleep_h = round(min(24.0, sleep_s_val / 3600.0), 2)
-            notworn_s = float(summ.get("notworn_s") or summ.get("unworn_s") or 0.0)
-            covered_s = float(cov.get("raw_covered_s") or 0.0)
-            if covered_s <= 0:
-                covered_s = sum(float(e.get("duration_s") or 0.0) for e in all_evs)
-            wear_s = max(0.0, covered_s - notworn_s)
-            wear_h = round(min(24.0, wear_s / 3600.0), 2)
-            rate_h = round(sc_cnt / wear_h, 3) if wear_h >= 1.0 else None
+            raw_wear_h = round(min(24.0, (eff_wear_s + desk_s) / 3600.0), 2)
+            wear_h = round(min(24.0, eff_wear_s / 3600.0), 2)
+            wear_status = _wear_status(wear_h)
+            if wear_status == "unworn":
+                sleep_h = 0.0
+            rate_h = round(sc_cnt / wear_h, 3) if wear_status != "unworn" else None
             raw_rows.append({
                 "date": ds,
                 "site": d_site,
@@ -2352,6 +2418,10 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
                 "hourly_counts": hourly,
                 "dur_buckets": [b_short, b_mid, b_long],
                 "wear_hours": wear_h,
+                "raw_wear_hours": raw_wear_h,
+                "desk_idle_hours": round(desk_s / 3600.0, 2),
+                "desk_idle_tag": desk_tag,
+                "wear_status": wear_status,
                 "rate_per_hour": rate_h,
             })
 
@@ -2402,7 +2472,7 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
             rate = r["rate_per_hour"] if r["rate_per_hour"] is not None else 0.0
             dur_rate = (r["scratch_duration_s"] / wh) if wh >= 1.0 else 4.7
 
-            is_green = wh >= 12.0
+            is_green = wh >= _WEAR_FULL_H
             if is_green:
                 green_hist.append((ord_day, rate))
                 green_dur_per_h_hist.append((ord_day, dur_rate))
@@ -2436,10 +2506,11 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
             base_dur_h = max(base_dur_h, 0.5)
             phase = 0 if total_green < 3 else (1 if total_green < 7 else (2 if total_green < 30 else 3))
 
+            # 3 日平滑只吃正常佩戴日，未佩戴/佩戴不足日沿用前值，不把趋势线拽到 0
             if prev_ema is None:
-                ema3 = rate if wh >= 4.0 else base_rate
+                ema3 = rate if is_green else base_rate
             else:
-                ema3 = prev_ema if wh < 4.0 else (0.5 * rate + 0.5 * prev_ema)
+                ema3 = prev_ema if not is_green else (0.5 * rate + 0.5 * prev_ema)
             prev_ema = ema3
             ema3_r = round(ema3, 3)
 
@@ -2450,6 +2521,17 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
             rel_pop = round(rate / _POP_HEALTHY_RATE_PER_H, 2) if wh >= 4.0 else None
             norm_24h_sec = round(r["scratch_duration_s"] * (24.0 / max(wh, 4.0)), 1) if wh >= 4.0 else 0.0
             w_tier, c_lvl = _classify_whistle_c(r["rate_per_hour"], r["scratch_duration_s"], wh, r["max_scratch_duration_s"], rel_self)
+            ws = r["wear_status"]
+            suspect_lvl = ""
+            if ws == "unworn":
+                w_tier = "桌面静置·未佩戴" if r.get("desk_idle_tag") == "full_day_desk" else f"未佩戴({wh:.1f}h)"
+                c_lvl = "—"
+            elif ws == "short":
+                # 佩戴不足不出正式等级；仅当已折算达到 C1/C2 时提示「疑似偏高」
+                suspect_lvl = c_lvl if c_lvl in ("C1", "C2") else ""
+                w_tier = f"佩戴不足({wh:.1f}h)" + (f"·疑似{suspect_lvl}" if suspect_lvl else "")
+                c_lvl = "—"
+            r["suspect_level"] = suspect_lvl
 
             r["dynamic_baseline_rate"] = base_rate
             r["dynamic_baseline_count"] = dyn_base_count
@@ -2459,7 +2541,7 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
             r["total_green_days"] = total_green
             r["baseline_phase"] = phase
             r["baseline_phase_label"] = phase_names[phase]
-            r["quality_tier"] = "green" if wh >= 12.0 else ("yellow" if wh >= 4.0 else "red")
+            r["quality_tier"] = "green" if ws == "ok" else ("yellow" if ws == "short" else "red")
             r["ratio_vs_self"] = rel_self
             r["ratio_vs_group"] = rel_pop
             r["norm_24h_duration_s"] = norm_24h_sec
@@ -2467,9 +2549,10 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
             r["c_ref_level"] = c_lvl
             rows.append(r)
 
-        valid_days = [x for x in dlist if x["wear_hours"] >= 4.0] or dlist
+        valid_days = [x for x in dlist if x["wear_status"] == "ok"] or [x for x in dlist if x["wear_status"] == "short"] or dlist
         first_valid = valid_days[0]
         latest = valid_days[-1]
+        last_any = dlist[-1]
         lat_rate = latest["rate_per_hour"] if latest["rate_per_hour"] is not None else 0.0
         cur_base = latest["dynamic_baseline_rate"]
         avg_cnt = round(sum(x["scratch_count"] for x in valid_days) / len(valid_days), 1)
@@ -2513,9 +2596,15 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
             "sleep_interrupt_pct": round((tot_sleep_bouts / tot_sc) * 100.0, 1) if tot_sc > 0 else 0.0,
             "latest_sleep_interrupt_count": latest["sleep_interrupt_count"],
             "latest_sleep_hours": latest["sleep_hours"],
+            "last_day_date": last_any["date"],
+            "last_day_wear_status": last_any["wear_status"],
+            "last_day_wear_hours": last_any["wear_hours"],
+            "ok_days": sum(1 for x in dlist if x["wear_status"] == "ok"),
+            "short_days": sum(1 for x in dlist if x["wear_status"] == "short"),
+            "unworn_days": sum(1 for x in dlist if x["wear_status"] == "unworn"),
         })
 
-    valid_rates = [r["rate_per_hour"] for r in rows if r["rate_per_hour"] is not None and r["wear_hours"] >= 4.0]
+    valid_rates = [r["rate_per_hour"] for r in rows if r["rate_per_hour"] is not None and r["wear_status"] == "ok"]
     group_baseline = {
         "healthy_ref_rate_per_hour": _POP_HEALTHY_RATE_PER_H,
         "healthy_ref_count_24h": 15.6,
