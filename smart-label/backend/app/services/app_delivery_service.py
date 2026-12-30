@@ -23,8 +23,57 @@ from app.services.dog_name_service import dog_index
 
 TZ_CN = timezone(timedelta(hours=8))
 CACHE_DIR = Path(settings.nas_root) / "_smart_label_meta" / "app_delivery"
-_DAY_DIR_RE = re.compile(r"^(\d{4})_(\d{1,2})_(\d{1,2})_([A-Za-z0-9_-]+)$")
-_IMU_FILE_RE = re.compile(r"_imu(\d+)_raw\.csv$", re.IGNORECASE)
+_KNOWN_SITES = {"bolangwang", "yingpeng", "gouchang"}
+_YINGPENG_LEGACY_TAGS = {"raw", "resampled16hz", "onecam", "from_labelstudio"}
+_DAY_DIR_SINGLE_RE = re.compile(r"^(\d{4})_(\d{1,2})_(\d{1,2})(?:_([A-Za-z0-9_-]+))?$")
+_DAY_DIR_RANGE_RE = re.compile(r"^(\d{4})_(\d{1,2})_(\d{1,2})-(\d{1,2})(?:_([A-Za-z0-9_-]+))?$")
+_DAY_DIR_RE = _DAY_DIR_SINGLE_RE
+_IMU_FILE_RE = re.compile(r"_imu(\d+)_(?:raw|resampled16hz)\.csv$", re.IGNORECASE)
+
+
+def _parse_dir_dates_site(dir_name: str) -> tuple[list[str], str, bool] | None:
+    """解析 data_raw 子目录名 -> (date_iso 列表, site, 是否多日合集目录)。
+    兼容：
+      - 2026_12_01_bolangwang / 2026_9_9_gouchang / 2026_9_13_yingpeng
+      - 2026_7_17 ~ 2026_9_12（早期影棚无场地后缀目录）
+      - 2026_8_11_raw / 2026_8_11_resampled16hz / 2026_8_14_onecam
+      - 2026_7_14-16_from_labelstudio（多日合集目录，按文件名里的 YYYYMMDD 拆分）
+    """
+    if not dir_name or dir_name.startswith("_"):
+        return None
+    mr = _DAY_DIR_RANGE_RE.match(dir_name)
+    if mr:
+        y, mo, d1, d2, tag = int(mr.group(1)), int(mr.group(2)), int(mr.group(3)), int(mr.group(4)), (mr.group(5) or "").lower()
+        if d2 < d1 or (d2 - d1) > 15:
+            return None
+        site = tag if tag in _KNOWN_SITES else "yingpeng"
+        dates: list[str] = []
+        for d in range(d1, d2 + 1):
+            try:
+                dates.append(_date(y, mo, d).isoformat())
+            except ValueError:
+                pass
+        return (dates, site, True) if dates else None
+
+    ms = _DAY_DIR_SINGLE_RE.match(dir_name)
+    if not ms:
+        return None
+    y, mo, d, tag_raw = int(ms.group(1)), int(ms.group(2)), int(ms.group(3)), ms.group(4)
+    try:
+        date_iso = _date(y, mo, d).isoformat()
+    except ValueError:
+        return None
+    if not tag_raw:
+        site = "yingpeng"
+    else:
+        tl = tag_raw.lower()
+        if tl in _KNOWN_SITES:
+            site = tl
+        elif tl in _YINGPENG_LEGACY_TAGS:
+            site = "yingpeng"
+        else:
+            return None
+    return ([date_iso], site, False)
 
 # 交付用的是狗身上戴的 WitMotion 项圈数据，传感器跟开发板（SC7U22）不一样，动作门按它的底噪定：
 #   WitMotion 平放底噪 ~0.0006g → 未佩戴门限 0.001g（模型自带 0.00048g 比底噪还低，摘下来放着也判成静止）
@@ -95,20 +144,47 @@ def _parse_ts_sec(ts_str: str | None) -> float | None:
     return None
 
 
-def _day_dir_for(date_str: str, site: str) -> Path | None:
+def _day_dirs_for(date_str: str, site: str) -> list[Path]:
+    """返回某天某场地对应的所有原始目录（兼容无后缀影棚目录、同日拆分的 _raw/_resampled16hz/_onecam 以及多日合集目录）。"""
     raw_root = Path(settings.nas_root) / "data_raw"
     if not raw_root.is_dir():
-        return None
+        return []
     try:
         dt = _date.fromisoformat(date_str)
     except ValueError:
-        return None
-    # Try both unpadded (2026_12_7_bolangwang) and zero-padded (2026_12_07_bolangwang)
+        return []
+    out: list[Path] = []
+    # 1. 标准目录快速直查
     for name in (f"{dt.year}_{dt.month}_{dt.day}_{site}", f"{dt.year}_{dt.month:02d}_{dt.day:02d}_{site}"):
         p = raw_root / name
-        if p.is_dir():
-            return p
-    return None
+        if p.is_dir() and p not in out:
+            out.append(p)
+    # 2. 早期影棚无后缀 / 特殊后缀 / 多日合集目录
+    if site == "yingpeng":
+        for base in (f"{dt.year}_{dt.month}_{dt.day}", f"{dt.year}_{dt.month:02d}_{dt.day:02d}"):
+            for cand_name in (base, f"{base}_raw", f"{base}_resampled16hz", f"{base}_onecam"):
+                p = raw_root / cand_name
+                if p.is_dir() and p not in out:
+                    out.append(p)
+        if not out:
+            try:
+                with os.scandir(raw_root) as it:
+                    for e in it:
+                        if not e.is_dir():
+                            continue
+                        parsed = _parse_dir_dates_site(e.name)
+                        if parsed and parsed[1] == site and date_str in parsed[0]:
+                            p = Path(e.path)
+                            if p not in out:
+                                out.append(p)
+            except OSError:
+                pass
+    return out
+
+
+def _day_dir_for(date_str: str, site: str) -> Path | None:
+    dirs = _day_dirs_for(date_str, site)
+    return dirs[0] if dirs else None
 
 
 # 日历页一进来要扫 90 天的目录（每天几百个 CSV + 视频，在 NAS 上逐个 stat 很慢，~3 s）。
@@ -136,9 +212,16 @@ def _load_json_cached(path: Path) -> dict[str, Any]:
 
 
 
-def _imu_files_of(dpath: Path) -> list[str]:
+def _file_matches_day_in_dir(fname: str, date_iso: str, is_range_dir: bool) -> bool:
+    if not is_range_dir:
+        return True
+    ymd = date_iso.replace("-", "")
+    return f"_{ymd}_" in fname
+
+
+def _imu_files_of(dpath: Path, date_iso: str | None = None, is_range_dir: bool = False) -> list[str]:
     """当天目录里每个 IMU 原始 CSV 的编号（一个文件一项，带重复）。"""
-    key = str(dpath)
+    key = f"{dpath}::{date_iso if is_range_dir else '*'}"
     try:
         mt = dpath.stat().st_mtime_ns
     except OSError:
@@ -149,6 +232,8 @@ def _imu_files_of(dpath: Path) -> list[str]:
     nums: list[str] = []
     with os.scandir(dpath) as it:
         for e in it:
+            if is_range_dir and date_iso and not _file_matches_day_in_dir(e.name, date_iso, True):
+                continue
             im = _IMU_FILE_RE.search(e.name)
             if im and e.is_file():
                 nums.append(im.group(1))
@@ -161,8 +246,13 @@ def _warm_imu_scan() -> None:
     raw_root = Path(settings.nas_root) / "data_raw"
     try:
         for e in os.scandir(raw_root):
-            if e.is_dir() and _DAY_DIR_RE.match(e.name):
-                _imu_files_of(Path(e.path))
+            if not e.is_dir():
+                continue
+            parsed = _parse_dir_dates_site(e.name)
+            if parsed:
+                dates, _site, is_rng = parsed
+                for d_iso in dates:
+                    _imu_files_of(Path(e.path), d_iso, is_rng)
     except OSError:
         pass
 
@@ -186,25 +276,23 @@ async def list_available_days(db: AsyncSession, limit: int = 30, model: str = "v
     return res
 
 
-def _scan_raw_days_sync(limit: int) -> tuple[list[tuple[str, str, list[str]]], set[str], set[str]] | None:
+def _scan_raw_days_sync(limit: int) -> tuple[list[tuple[str, str, str, list[str]]], set[str], set[str]] | None:
     """在独立线程中扫描 NAS raw 目录和缓存目录，避免 SMB I/O 堵塞时卡死 FastAPI 主事件循环。"""
     raw_root = Path(settings.nas_root) / "data_raw"
     if not raw_root.is_dir():
         return None
-    found: list[tuple[str, str, Path]] = []
+    grouped: dict[tuple[str, str], list[tuple[Path, bool]]] = {}
     for entry in raw_root.iterdir():
         if not entry.is_dir():
             continue
-        m = _DAY_DIR_RE.match(entry.name)
-        if not m:
+        parsed = _parse_dir_dates_site(entry.name)
+        if not parsed:
             continue
-        y, mo, d, site = int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4)
-        try:
-            date_iso = _date(y, mo, d).isoformat()
-        except ValueError:
-            continue
-        found.append((date_iso, site, entry))
-    found.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        dates, site, is_rng = parsed
+        for date_iso in dates:
+            grouped.setdefault((date_iso, site), []).append((entry, is_rng))
+
+    keys_sorted = sorted(grouped.keys(), reverse=True)
 
     def _names(p: Path) -> set[str]:
         try:
@@ -215,7 +303,16 @@ def _scan_raw_days_sync(limit: int) -> tuple[list[tuple[str, str, list[str]]], s
 
     day_cache_names = _names(CACHE_DIR)
     dog_cache_names = _names(CACHE_DIR / "dogs")
-    scanned = [(date_iso, site, dpath.name, _imu_files_of(dpath)) for date_iso, site, dpath in found[:limit]]
+    scanned: list[tuple[str, str, str, list[str]]] = []
+    for date_iso, site in keys_sorted[:limit]:
+        dir_items = sorted(grouped[(date_iso, site)], key=lambda x: x[0].name)
+        nums_all: list[str] = []
+        dnames: list[str] = []
+        for dp, is_rng in dir_items:
+            dnames.append(dp.name)
+            nums_all.extend(_imu_files_of(dp, date_iso, is_rng))
+        if nums_all:
+            scanned.append((date_iso, site, "+".join(dnames), nums_all))
     return scanned, day_cache_names, dog_cache_names
 
 
@@ -704,20 +801,29 @@ def _bin_feats_file(p: Path) -> dict[int, tuple[float, float]]:
     import numpy as np
     import pandas as pd
 
-    # 只用加速度：自己的板子（SC7U22）只有三轴加速度，没有陀螺仪
+    # 只用加速度：自己的板子（SC7U22）只有三轴加速度，没有陀螺仪；兼容早期 UTF-8 BOM 与 pc_ms 毫秒列
     try:
-        df = pd.read_csv(p, usecols=["timestamp", "acc_x", "acc_y", "acc_z"])
+        df = pd.read_csv(
+            p,
+            encoding="utf-8-sig",
+            usecols=lambda c: str(c).strip() in ("timestamp", "pc_ms", "acc_x", "acc_y", "acc_z"),
+        )
     except Exception:
         return {}
-    if df.empty:
+    if df.empty or not {"acc_x", "acc_y", "acc_z"}.issubset(df.columns):
+        return {}
+    if "timestamp" in df.columns:
+        ts = pd.to_datetime(df["timestamp"], errors="coerce")
+        sec = (ts - pd.Timestamp("1970-01-01")).dt.total_seconds() - 8 * 3600  # 墙钟(+8) → Unix
+    elif "pc_ms" in df.columns:
+        sec = pd.to_numeric(df["pc_ms"], errors="coerce") / 1000.0
+    else:
         return {}
     if True:
-        ts = pd.to_datetime(df["timestamp"], errors="coerce")
         # 坏文件里会混进空字节（bolangwang 11-10 有一行是 '0.2\x00\x00…'），astype(float) 整个报错、
         # 连带当天所有狗的睡眠都算不出来；读不成数的当缺值，后面 dropna 丢掉
         ax, ay, az = (pd.to_numeric(df[c], errors="coerce") for c in ("acc_x", "acc_y", "acc_z"))
         a = np.sqrt(ax ** 2 + ay ** 2 + az ** 2)
-        sec = (ts - pd.Timestamp("1970-01-01")).dt.total_seconds() - 8 * 3600  # 墙钟(+8) → Unix
         mkey = (sec // SLEEP_BIN_S * SLEEP_BIN_S).to_numpy(dtype=float)
         g = pd.DataFrame({"m": mkey, "a": a.to_numpy(), "x": ax.to_numpy(), "y": ay.to_numpy(), "z": az.to_numpy()}) \
             .dropna().groupby("m").agg(std=("a", "std"), count=("a", "count"), x=("x", "mean"), y=("y", "mean"), z=("z", "mean"))
@@ -861,6 +967,72 @@ def _annotate_sleep(dog_obj: dict[str, Any], mstd: dict[str, dict[int, tuple[flo
     dog_obj["summary"]["sleep_s"] = round(sleep_s, 1)
 
 
+_FRAG_TS_RE = re.compile(r"_(\d{8})_(\d{2})\d{4,7}_", re.IGNORECASE)
+
+
+def _coalesce_fragment_csvs_sync(date_str: str, site: str, imu_id: str, rel_paths: list[str]) -> list[str]:
+    """当某路 IMU 单日包含大量 10s 级短碎片 CSV（如 2026_8_9 / 2026_8_10 数千个 10s 文件，单文件不足 M2M 16s 窗口）时，
+    按小时无损拼接去重为整点连续 CSV 并缓存在 data_raw/_merged_hourly/{date}_{site}/ 下。"""
+    if len(rel_paths) <= 80:
+        return rel_paths
+    nas_root = Path(settings.nas_root)
+    out_dir = nas_root / "data_raw" / "_merged_hourly" / f"{date_str}_{site}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ymd = date_str.replace("-", "")
+    by_hr: dict[str, list[str]] = {}
+    for rp in sorted(rel_paths):
+        m = _FRAG_TS_RE.search(Path(rp).name)
+        hr = m.group(2) if m else "00"
+        by_hr.setdefault(hr, []).append(rp)
+
+    merged_rels: list[str] = []
+    is_16hz = any("16hz" in rp.lower() for rp in rel_paths[:10])
+    suf = "resampled16hz" if is_16hz else "raw"
+    for hr, hr_paths in sorted(by_hr.items()):
+        if len(hr_paths) <= 3:
+            merged_rels.extend(hr_paths)
+            continue
+        out_name = f"multicam_{ymd}_{hr}0000000_{imu_id.lower()}_{suf}.csv"
+        out_fp = out_dir / out_name
+        if not out_fp.exists() or out_fp.stat().st_size < 128:
+            header_line: str | None = None
+            seen_ts: set[str] = set()
+            data_rows: list[tuple[str, str]] = []
+            for rp in hr_paths:
+                fp = nas_root / rp
+                try:
+                    with open(fp, "r", encoding="utf-8-sig", errors="ignore") as fh:
+                        hdr = fh.readline()
+                        if not hdr:
+                            continue
+                        if header_line is None:
+                            header_line = hdr.strip()
+                        for ln in fh:
+                            s = ln.strip()
+                            if not s:
+                                continue
+                            t_col = s.split(",", 1)[0]
+                            if t_col in seen_ts:
+                                continue
+                            seen_ts.add(t_col)
+                            data_rows.append((t_col, s))
+                except OSError:
+                    continue
+            if header_line and data_rows:
+                data_rows.sort(key=lambda x: x[0])
+                tmp_fp = out_fp.with_suffix(".tmp")
+                with open(tmp_fp, "w", encoding="utf-8") as out_fh:
+                    out_fh.write(header_line + "\n")
+                    for _, row_s in data_rows:
+                        out_fh.write(row_s + "\n")
+                os.replace(tmp_fp, out_fp)
+            else:
+                merged_rels.extend(hr_paths)
+                continue
+        merged_rels.append(f"data_raw/_merged_hourly/{date_str}_{site}/{out_name}")
+    return merged_rels
+
+
 async def generate_delivery(
     db: AsyncSession,
     date_str: str,
@@ -871,8 +1043,8 @@ async def generate_delivery(
     slice_checkpoints: bool = True,
     force: bool = False,
 ) -> dict[str, Any]:
-    dpath = _day_dir_for(date_str, site)
-    if not dpath:
+    dpaths = _day_dirs_for(date_str, site)
+    if not dpaths:
         raise ValueError(f"NAS 上找不到目录：{date_str} / {site}")
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -904,21 +1076,42 @@ async def generate_delivery(
     # 1. 收集当天所有目标狗及其 IMU CSV；已按狗缓存且非 force 的直接复用，避免重复推理
     dog_imus: dict[str, set[str]] = {}
     dog_files: dict[str, list[tuple[str, str]]] = {}  # dog_name -> [(imu_id, rel_path)]
-    for f in sorted(dpath.iterdir()):
-        if not f.is_file():
-            continue
-        im = _IMU_FILE_RE.search(f.name)
-        if not im:
-            continue
-        imu_id = f"IMU{im.group(1)}"
-        dog_name = idx.name(imu_id, site=site, date_str=date_str) or imu_id
-        if want_dogs and dog_name not in want_dogs:
-            continue
-        dog_imus.setdefault(dog_name, set()).add(imu_id)
-        dog_files.setdefault(dog_name, []).append((imu_id, f"data_raw/{dpath.name}/{f.name}"))
+    for dpath in dpaths:
+        parsed_dir = _parse_dir_dates_site(dpath.name)
+        is_rng = bool(parsed_dir and parsed_dir[2])
+        for f in sorted(dpath.iterdir()):
+            if not f.is_file():
+                continue
+            if is_rng and not _file_matches_day_in_dir(f.name, date_str, True):
+                continue
+            im = _IMU_FILE_RE.search(f.name)
+            if not im:
+                continue
+            imu_id = f"IMU{im.group(1)}"
+            dog_name = idx.name(imu_id, site=site, date_str=date_str) or imu_id
+            if want_dogs and dog_name not in want_dogs:
+                continue
+            dog_imus.setdefault(dog_name, set()).add(imu_id)
+            dog_files.setdefault(dog_name, []).append((imu_id, f"data_raw/{dpath.name}/{f.name}"))
 
     if not dog_imus:
         raise ValueError(f"{date_str} ({site}) 没有找到匹配的 IMU 原始文件")
+
+    # 若存在 10s 短碎片目录（如 2026-08-09 / 2026-08-10 数千小切片），按同狗同 IMU 自动合并为整点小时 CSV
+    if any(len(v) > 80 for v in dog_files.values()):
+        def _coalesce_all() -> dict[str, list[tuple[str, str]]]:
+            new_map: dict[str, list[tuple[str, str]]] = {}
+            for dn_k, pairs in dog_files.items():
+                by_imu: dict[str, list[str]] = {}
+                for im_k, rp_k in pairs:
+                    by_imu.setdefault(im_k, []).append(rp_k)
+                merged_pairs: list[tuple[str, str]] = []
+                for im_k, rps in sorted(by_imu.items()):
+                    for mrp in _coalesce_fragment_csvs_sync(date_str, site, im_k, rps):
+                        merged_pairs.append((im_k, mrp))
+                new_map[dn_k] = merged_pairs
+            return new_map
+        dog_files = await asyncio.to_thread(_coalesce_all)
 
     cached_dog_map: dict[str, dict[str, Any]] = {}
     items: list[dict[str, Any]] = []

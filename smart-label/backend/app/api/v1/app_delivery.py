@@ -23,7 +23,7 @@ from app.services.media_resolver import PathTraversalError, resolve_nas_path
 from app.services.range_stream import stream_file
 
 open_router = APIRouter(prefix="/app-delivery", tags=["app-delivery"])
-_VID_TS_RE = re.compile(r"multicam_(\d{8})_(\d{6})(\d{3})_.*?(cam\d+)?(?:_?imu(\d+))?_raw\.mp4$", re.IGNORECASE)
+_VID_TS_RE = re.compile(r"(?:multicam|multi)_(\d{8})_(\d{6})(\d{3})?_.*?(cam\d+)?(?:_?imu(\d+))?_(?:raw|resampled16hz)\.mp4$", re.IGNORECASE)
 _TZ_CN = timezone(timedelta(hours=8))
 
 
@@ -170,13 +170,13 @@ async def locate_video(
     # 扫描目录（含跨零点时的相邻日期目录）中覆盖 [_win_t0, _win_t1] 的全部小时录像文件，支持跨整点无缝续接
     found: list[tuple[float, float, Path, str, str, str]] = []
     import os as _os
-    _scan_dirs: list[Path] = [dpath]
+    _scan_dirs: list[Path] = list(svc._day_dirs_for(date, site))
     for _edge_ts in (_win_t0 - 15.0, _win_t1 + 15.0):
         _edge_dt = datetime.fromtimestamp(_edge_ts, _TZ_CN).strftime("%Y-%m-%d")
         if _edge_dt != date:
-            _edp = svc._day_dir_for(_edge_dt, site)
-            if _edp and _edp not in _scan_dirs:
-                _scan_dirs.append(_edp)
+            for _edp in svc._day_dirs_for(_edge_dt, site):
+                if _edp not in _scan_dirs:
+                    _scan_dirs.append(_edp)
     entries: list[Path] = []
     for _sdp in _scan_dirs:
         try:
@@ -189,11 +189,12 @@ async def locate_video(
         if not m or not (m.group(4) or m.group(5)):
             continue
         dt = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").replace(tzinfo=_TZ_CN)
-        v_start = dt.timestamp() + int(m.group(3)) / 1000.0
+        _ms3 = m.group(3) or ""
+        v_start = dt.timestamp() + int(_ms3 or 0) / 1000.0
         diff = start_ts - v_start
         # 既包含覆盖 start_ts 的本小时文件，也包含跨整点前后相邻小时的续接文件
         if (-5.0 <= diff <= 3700.0) or (v_start <= _win_t1 + 5.0 and v_start + 3700.0 >= _win_t0 - 5.0):
-            skey = f"multicam_{m.group(1)}_{m.group(2)}{m.group(3)}"
+            skey = f"multicam_{m.group(1)}_{m.group(2)}{_ms3}"
             imu_str = f"IMU{m.group(5)}" if m.group(5) else ""
             # 同场次同 cam 优先保留带 _imu 的配对文件，其次才用未配对的 _camN_raw.mp4
             found.append((diff, v_start, f, (m.group(4) or "cam").lower(), imu_str, skey))
@@ -393,7 +394,7 @@ async def locate_video(
         offset_s = round(max(0.0, d - 3.0), 1)
         end_offset_s = round(max(offset_s + 2.0, d + duration_s + 3.0), 1)
         _fm = _VID_TS_RE.search(fpath.name)
-        _skey = f"multicam_{_fm.group(1)}_{_fm.group(2)}{_fm.group(3)}" if _fm else ""
+        _skey = f"multicam_{_fm.group(1)}_{_fm.group(2)}{_fm.group(3) or ''}" if _fm else ""
         _raw_cam = (_fm.group(4) or "").lower() if _fm else ""
         _cmap = _skey_map_cache.get(_skey) if _skey else None
         return {
@@ -436,7 +437,7 @@ async def locate_video(
                         mc = _CSV_TS_RE.search(f.name)
                         if not mc or mc.group(4) != imu_num:
                             continue
-                        vs = datetime.strptime(mc.group(1) + mc.group(2), "%Y%m%d%H%M%S").replace(tzinfo=_TZ_CN).timestamp() + int(mc.group(3)) / 1000.0
+                        vs = datetime.strptime(mc.group(1) + mc.group(2), "%Y%m%d%H%M%S").replace(tzinfo=_TZ_CN).timestamp() + int(mc.group(3) or 0) / 1000.0
                         if not (vs - 5 <= chk_t1 and chk_t0 <= vs + 3700):
                             continue
                         _, nz = await _aio.to_thread(_read_single_imu_file, f, chk_t0, chk_t1, s0, s1)
@@ -472,7 +473,7 @@ async def locate_video(
     return ok(primary)
 
 
-_CSV_TS_RE = re.compile(r"multicam_(\d{8})_(\d{6})(\d{3})_.*?imu(\d+)_raw\.csv$", re.IGNORECASE)
+_CSV_TS_RE = re.compile(r"(?:multicam|multi)_(\d{8})_(\d{6})(\d{3})?_.*?imu(\d+)_(?:raw|resampled16hz)\.csv$", re.IGNORECASE)
 
 # ---------------------------------------------------------------- 复核视频：按事件截小片段
 CLIP_PRE_S = 30.0     # 事件前留多少秒（-5s 往回看、拖进度条用）
@@ -519,7 +520,7 @@ def _parse_mp4_start_ts(path: Path) -> float | None:
         return None
     try:
         dt = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").replace(tzinfo=_TZ_CN)
-        return dt.timestamp() + int(m.group(3)) / 1000.0
+        return dt.timestamp() + int(m.group(3) or 0) / 1000.0
     except Exception:
         return None
 
@@ -674,9 +675,14 @@ def _csv_ts_at(fd: int, pos: int, size: int, last: bool = False) -> tuple[int, f
         off += len(ln) + 1
         offs.append(off)
     for i in cand:
-        s = lines[i][:23].decode("ascii", "ignore")
+        col0 = lines[i].split(b",", 1)[0].lstrip(b"\xef\xbb\xbf").decode("ascii", "ignore").strip()
+        if not col0:
+            continue
         try:
-            t = datetime.strptime(s, "%Y-%m-%d %H:%M:%S.%f").replace(tzinfo=_TZ_CN).timestamp()
+            if col0[0].isdigit() and "-" not in col0:
+                t = float(col0) / 1000.0
+            else:
+                t = datetime.strptime(col0[:23], "%Y-%m-%d %H:%M:%S.%f").replace(tzinfo=_TZ_CN).timestamp()
         except ValueError:
             continue
         return offs[i - 1], t
@@ -725,23 +731,33 @@ def _read_single_imu_file(f: Path, t0: float, t1: float, s0: str, s1: str) -> tu
         fb.seek(off)
         fb.readline()  # 表头或半行
         for raw in fb:
-            line = raw.decode("utf-8", "ignore")
-            ts = line[:23]
-            if ts < s0:
-                continue
-            if ts > s1:
-                break
-            p = line.rstrip("\n").split(",")
+            line = raw.decode("utf-8-sig", "ignore")
+            p = line.rstrip("\r\n").split(",")
             if len(p) < 7:
                 continue
+            c0 = p[0].strip()
+            if not c0 or not c0[0].isdigit():
+                continue
             try:
-                dt = datetime.strptime(p[0][:23], "%Y-%m-%d %H:%M:%S.%f").replace(tzinfo=_TZ_CN)
+                if "-" not in c0:
+                    ts_sec = float(c0) / 1000.0
+                    if ts_sec < t0:
+                        continue
+                    if ts_sec > t1:
+                        break
+                else:
+                    ts_str = c0[:23]
+                    if ts_str < s0:
+                        continue
+                    if ts_str > s1:
+                        break
+                    ts_sec = datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S.%f").replace(tzinfo=_TZ_CN).timestamp()
                 vals = [float(x) for x in p[1:7]]
             except ValueError:
                 continue
             if abs(vals[0]) + abs(vals[1]) + abs(vals[2]) + abs(vals[3]) + abs(vals[4]) + abs(vals[5]) > 1e-6:
                 nonzero += 1
-            rows.append((round((dt.timestamp() - t0) * 1000), vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]))
+            rows.append((round((ts_sec - t0) * 1000), vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]))
     return rows, nonzero
 
 
@@ -814,13 +830,13 @@ async def imu_window(
     dpath = svc._day_dir_for(date, site)
     if not dpath:
         raise HTTPException(404, f"找不到目录：{date} / {site}")
-    _csv_dirs: list[Path] = [dpath]
+    _csv_dirs: list[Path] = list(svc._day_dirs_for(date, site))
     for _edge_ts in (start_ts - 15.0, end_ts + 15.0):
         _edt = datetime.fromtimestamp(_edge_ts, _TZ_CN).strftime("%Y-%m-%d")
         if _edt != date:
-            _edp = svc._day_dir_for(_edt, site)
-            if _edp and _edp not in _csv_dirs:
-                _csv_dirs.append(_edp)
+            for _edp in svc._day_dirs_for(_edt, site):
+                if _edp not in _csv_dirs:
+                    _csv_dirs.append(_edp)
     # 同一个 IMU 在同一小时可能配了几个机位（cam4_imu15 / cam7_imu15），内容一样，按起始时间去重
     picked: dict[float, Path] = {}
     for _cdp in _csv_dirs:
@@ -828,7 +844,7 @@ async def imu_window(
             m = _CSV_TS_RE.search(f.name)
             if not m or m.group(4) != m_imu.group(1):
                 continue
-            v_start = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").replace(tzinfo=_TZ_CN).timestamp() + int(m.group(3)) / 1000.0
+            v_start = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").replace(tzinfo=_TZ_CN).timestamp() + int(m.group(3) or 0) / 1000.0
             if v_start - 5 <= end_ts and start_ts <= v_start + 3700:
                 picked.setdefault(v_start, f)
     files = [picked[k] for k in sorted(picked)]
@@ -1789,9 +1805,10 @@ async def day_video_health(
                     mv = _VID_TS_RE.search(entry.name)
                     if not mv or not (mv.group(4) or mv.group(5)):
                         continue
-                    skey = f"multicam_{mv.group(1)}_{mv.group(2)}{mv.group(3)}"
+                    _ms3 = mv.group(3) or ""
+                    skey = f"multicam_{mv.group(1)}_{mv.group(2)}{_ms3}"
                     dt = datetime.strptime(mv.group(1) + mv.group(2), "%Y%m%d%H%M%S").replace(tzinfo=_TZ_CN)
-                    vs = dt.timestamp() + int(mv.group(3)) / 1000.0
+                    vs = dt.timestamp() + int(_ms3 or 0) / 1000.0
                     raw_cam = (mv.group(4) or "cam").lower()
                     imu_tag = f"IMU{mv.group(5)}" if mv.group(5) else ""
                     disk_files[entry.name] = (skey, vs, raw_cam, imu_tag)
@@ -1816,10 +1833,11 @@ async def day_video_health(
             mv = _VID_TS_RE.search(fname)
             if not mv or not (mv.group(4) or mv.group(5)):
                 continue
-            skey = f"multicam_{mv.group(1)}_{mv.group(2)}{mv.group(3)}"
+            _ms3 = mv.group(3) or ""
+            skey = f"multicam_{mv.group(1)}_{mv.group(2)}{_ms3}"
             skeys.add(skey)
             dt = datetime.strptime(mv.group(1) + mv.group(2), "%Y%m%d%H%M%S").replace(tzinfo=_TZ_CN)
-            v_start = dt.timestamp() + int(mv.group(3)) / 1000.0
+            v_start = dt.timestamp() + int(_ms3 or 0) / 1000.0
             dur = float(m["duration_sec"] or 3600.0)
             if dur <= 0:
                 dur = 3600.0
@@ -1923,7 +1941,7 @@ async def session_cam_previews(
         if want_cams and raw_cam not in want_cams:
             continue
         dt = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").replace(tzinfo=_TZ_CN)
-        v_start = dt.timestamp() + int(m.group(3)) / 1000.0
+        v_start = dt.timestamp() + int(m.group(3) or 0) / 1000.0
         diff = start_ts - v_start
         if -5.0 <= diff <= 3700.0 and raw_cam not in by_raw:
             by_raw[raw_cam] = (diff, f)

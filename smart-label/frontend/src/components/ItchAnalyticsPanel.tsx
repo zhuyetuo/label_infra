@@ -366,6 +366,20 @@ export default function ItchAnalyticsPanel({
   const [showSelfBase, setShowSelfBaseState] = useState<boolean>(() => linesProp?.self ?? true);
   const [showPopBase, setShowPopBaseState] = useState<boolean>(() => linesProp?.pop ?? true);
   const [showEma3, setShowEma3State] = useState<boolean>(() => linesProp?.ema3 ?? true);
+  const [prefSpan, setPrefSpan] = useState<number>(42); // 默认展示 ~42 天跨月滑动视窗（0 表示全部）
+  const [viewWin, setViewWin] = useState<{ dogKey: string; v0: number; v1: number } | null>(null);
+  const [isDraggingView, setIsDraggingView] = useState<boolean>(false);
+  const panDragRef = useRef<{
+    mode: "chart" | "thumb" | "left" | "right";
+    startX: number;
+    trackW: number;
+    initV0: number;
+    initV1: number;
+    maxIdx: number;
+    moved: boolean;
+  } | null>(null);
+  const suppressClickRef = useRef<boolean>(false);
+  const minimapRef = useRef<HTMLDivElement | null>(null);
 
   const setMetric = (m: MetricKey) => {
     setMetricState(m);
@@ -495,6 +509,150 @@ export default function ItchAnalyticsPanel({
       .sort((a, b) => a.date.localeCompare(b.date));
   }, [data, activeDogKey]);
 
+  const maxRowIdx = Math.max(0, dogRows.length - 1);
+  const resolvedView = useMemo((): [number, number] => {
+    if (dogRows.length <= 1) return [0, 0];
+    if (viewWin && viewWin.dogKey === activeDogKey) {
+      const minSpan = Math.min(maxRowIdx, 6);
+      let b = Math.min(maxRowIdx, Math.max(0, viewWin.v1));
+      let a = Math.max(0, Math.min(b, viewWin.v0));
+      if (b - a < minSpan) {
+        if (b + (minSpan - (b - a)) <= maxRowIdx) b = a + minSpan;
+        else a = Math.max(0, b - minSpan);
+      }
+      return [a, b];
+    }
+    if (prefSpan <= 0 || dogRows.length <= prefSpan) return [0, maxRowIdx];
+    return [Math.max(0, maxRowIdx - (prefSpan - 1)), maxRowIdx];
+  }, [dogRows.length, maxRowIdx, viewWin, activeDogKey, prefSpan]);
+
+  // 外部或底部明细表点击锁定某天时，若该天在当前滑动视窗外，自动平滑移窗到该天附近
+  useEffect(() => {
+    if (!pinnedDate || dogRows.length <= 1) return;
+    const pIdx = dogRows.findIndex((r) => r.date === pinnedDate);
+    if (pIdx < 0) return;
+    const [cur0, cur1] = resolvedView;
+    if (pIdx >= cur0 - 0.2 && pIdx <= cur1 + 0.2) return;
+    const span = Math.max(6, cur1 - cur0);
+    let nv0 = pIdx - span * 0.5;
+    let nv1 = nv0 + span;
+    if (nv0 < 0) {
+      nv0 = 0;
+      nv1 = Math.min(maxRowIdx, span);
+    } else if (nv1 > maxRowIdx) {
+      nv1 = maxRowIdx;
+      nv0 = Math.max(0, maxRowIdx - span);
+    }
+    setViewWin({ dogKey: activeDogKey, v0: nv0, v1: nv1 });
+  }, [pinnedDate, activeDogKey, dogRows.length]);
+
+  const viewRef = useRef<{ dogKey: string; v0: number; v1: number; maxIdx: number; plotW: number; pl: number }>({
+    dogKey: "",
+    v0: 0,
+    v1: 0,
+    maxIdx: 0,
+    plotW: 600,
+    pl: 44,
+  });
+
+  // 主图鼠标滚轮丝滑缩放时间跨度（以鼠标所在日期为锚点缩放，阻止页面外层误滚）
+  useEffect(() => {
+    const el = chartBoxRef.current;
+    if (!el) return;
+    const onWheel = (ev: WheelEvent) => {
+      const st = viewRef.current;
+      if (st.maxIdx <= 12) return;
+      ev.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const relX = ev.clientX - rect.left - (st.pl + 18);
+      const frac = Math.max(0, Math.min(1, st.plotW > 0 ? relX / st.plotW : 0.85));
+      const curSpan = Math.max(6, st.v1 - st.v0);
+      const factor = ev.deltaY > 0 ? 1.18 : 1 / 1.18;
+      const nextSpan = Math.max(Math.min(10, st.maxIdx), Math.min(st.maxIdx, curSpan * factor));
+      const anchor = st.v0 + frac * curSpan;
+      let nv0 = anchor - frac * nextSpan;
+      let nv1 = nv0 + nextSpan;
+      if (nv0 < 0) {
+        nv1 -= nv0;
+        nv0 = 0;
+      }
+      if (nv1 > st.maxIdx) {
+        nv0 -= nv1 - st.maxIdx;
+        nv1 = st.maxIdx;
+      }
+      nv0 = Math.max(0, nv0);
+      setViewWin({ dogKey: st.dogKey, v0: nv0, v1: nv1 });
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [data, activeDogKey]);
+
+  // 全局指针拖拽监听（支持主图直接左右拖拽平移 + 底部缩略滑块平移与左右拉伸）
+  useEffect(() => {
+    const onMove = (ev: PointerEvent) => {
+      const dr = panDragRef.current;
+      if (!dr || dr.maxIdx <= 1) return;
+      const dx = ev.clientX - dr.startX;
+      if (!dr.moved && Math.abs(dx) > 4) {
+        dr.moved = true;
+        if (dr.mode === "chart") suppressClickRef.current = true;
+      }
+      const span = dr.initV1 - dr.initV0;
+      const minSpan = Math.min(dr.maxIdx, 8);
+      if (dr.mode === "chart") {
+        // 往右拖画面 = 看更早的月份（v0 减小）
+        const deltaIdx = -(dx / Math.max(80, dr.trackW)) * span;
+        let nv0 = dr.initV0 + deltaIdx;
+        let nv1 = nv0 + span;
+        if (nv0 < 0) {
+          nv0 = 0;
+          nv1 = span;
+        } else if (nv1 > dr.maxIdx) {
+          nv1 = dr.maxIdx;
+          nv0 = Math.max(0, dr.maxIdx - span);
+        }
+        setViewWin({ dogKey: viewRef.current.dogKey, v0: nv0, v1: nv1 });
+      } else if (dr.mode === "thumb") {
+        const deltaIdx = (dx / Math.max(80, dr.trackW)) * dr.maxIdx;
+        let nv0 = dr.initV0 + deltaIdx;
+        let nv1 = nv0 + span;
+        if (nv0 < 0) {
+          nv0 = 0;
+          nv1 = span;
+        } else if (nv1 > dr.maxIdx) {
+          nv1 = dr.maxIdx;
+          nv0 = Math.max(0, dr.maxIdx - span);
+        }
+        setViewWin({ dogKey: viewRef.current.dogKey, v0: nv0, v1: nv1 });
+      } else if (dr.mode === "left") {
+        const deltaIdx = (dx / Math.max(80, dr.trackW)) * dr.maxIdx;
+        const nv0 = Math.max(0, Math.min(dr.initV1 - minSpan, dr.initV0 + deltaIdx));
+        setViewWin({ dogKey: viewRef.current.dogKey, v0: nv0, v1: dr.initV1 });
+      } else if (dr.mode === "right") {
+        const deltaIdx = (dx / Math.max(80, dr.trackW)) * dr.maxIdx;
+        const nv1 = Math.min(dr.maxIdx, Math.max(dr.initV0 + minSpan, dr.initV1 + deltaIdx));
+        setViewWin({ dogKey: viewRef.current.dogKey, v0: dr.initV0, v1: nv1 });
+      }
+    };
+    const onUp = () => {
+      if (panDragRef.current) {
+        panDragRef.current = null;
+        setIsDraggingView(false);
+        setTimeout(() => {
+          suppressClickRef.current = false;
+        }, 60);
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+  }, []);
+
   const levelCounts = useMemo(() => {
     let c0 = 0, c1 = 0, c2 = 0, na = 0;
     for (const d of filteredDogs) {
@@ -524,17 +682,45 @@ export default function ItchAnalyticsPanel({
   const focusRow: ItchDailyRow | null = activeIdx >= 0 && dogRows[activeIdx] ? dogRows[activeIdx] : null;
   const pinnedRow: ItchDailyRow | null = pinnedIdx >= 0 ? dogRows[pinnedIdx] : null;
 
-  // ── SVG 主趋势图坐标与动态基线序列（去掉右侧空白栏 PR=12，100% 铺满画布，分区徽标自动寻找曲线空白槽位停靠） ──
+  // ── SVG 主趋势图坐标与跨月连续滑动视窗 [v0, v1] ──
+  const showMinimap = dogRows.length > 20;
+  const MINIMAP_H = showMinimap ? 30 : 0;
   const W = Math.max(460, chartSize.w);
-  const H = Math.max(210, chartSize.h);
+  const H = Math.max(185, chartSize.h - MINIMAP_H);
   const PL = 44;
   const PR = 12;
   const PT = 22;
-  const PB = 26;
+  const PB = 24;
   const cw = Math.max(240, W - PL - PR);
   const ch = H - PT - PB;
   const PAD_X = 18;
   const plotW = Math.max(160, cw - PAD_X * 2);
+
+  const [v0, v1] = resolvedView;
+  const visSpan = Math.max(1, v1 - v0);
+  const visLo = Math.max(0, Math.floor(v0));
+  const visHi = Math.min(maxRowIdx, Math.ceil(v1));
+  const visCount = Math.max(1, visHi - visLo + 1);
+  viewRef.current = { dogKey: activeDogKey, v0, v1, maxIdx: maxRowIdx, plotW, pl: PL };
+
+  const applySpanPreset = (days: number) => {
+    setPrefSpan(days);
+    if (dogRows.length <= 1 || days <= 0 || dogRows.length <= days) {
+      setViewWin({ dogKey: activeDogKey, v0: 0, v1: maxRowIdx });
+      return;
+    }
+    const span = days - 1;
+    if (pinnedIdx >= 0 && (pinnedIdx < v1 - span || pinnedIdx > v1)) {
+      let nv0 = Math.max(0, pinnedIdx - Math.floor(span / 2));
+      let nv1 = Math.min(maxRowIdx, nv0 + span);
+      nv0 = Math.max(0, nv1 - span);
+      setViewWin({ dogKey: activeDogKey, v0: nv0, v1: nv1 });
+    } else {
+      const nv1 = Math.min(maxRowIdx, Math.max(span, Math.round(v1)));
+      const nv0 = Math.max(0, nv1 - span);
+      setViewWin({ dogKey: activeDogKey, v0: nv0, v1: nv1 });
+    }
+  };
 
   const wsArr = dogRows.map((r) => wearStatusOf(r));
   const isUnworn = (i: number) => wsArr[i] === "unworn";
@@ -552,15 +738,20 @@ export default function ItchAnalyticsPanel({
   const emaVals = dogRows.map((r) => r.ema3_rate_per_hour ?? r.rate_per_hour ?? 0);
 
   const hasSelfCurve = metric !== "max_scratch_duration_s" && metric !== "sleep_interrupt_count";
+  const ySliceLo = Math.max(0, visLo - 1);
+  const ySliceHi = Math.min(dogRows.length, visHi + 2);
+  const visVals = vals.slice(ySliceLo, ySliceHi);
+  const visSelfVals = dynSelfVals.slice(ySliceLo, ySliceHi);
   const yMax = Math.max(
     th.c2Line * 1.15,
-    ...vals,
-    ...(showSelfBase && hasSelfCurve ? dynSelfVals : [0]),
+    ...(visVals.length ? visVals : [0]),
+    ...(showSelfBase && hasSelfCurve && visSelfVals.length ? visSelfVals : [0]),
     showPopBase ? th.popLine * 1.2 : 0,
   ) * 1.14;
 
   const xAt = (i: number) =>
-    dogRows.length <= 1 ? PL + cw / 2 : PL + PAD_X + (i / (dogRows.length - 1)) * plotW;
+    dogRows.length <= 1 ? PL + cw / 2 : PL + PAD_X + ((i - v0) / visSpan) * plotW;
+  const isInPlotX = (x: number) => x >= PL + 3 && x <= PL + cw - 3;
   const yAt = (v: number) => PT + ch - (Math.max(0, Math.min(v, yMax)) / yMax) * ch;
 
   // 未佩戴日不把折线拽到 0：实测线只连有佩戴数据的日子；跨过未佩戴日的那一段（含首尾未戴延伸段）改成浅灰虚线，× 沿着虚线走
@@ -640,9 +831,10 @@ export default function ItchAnalyticsPanel({
         samples.push({ x: xAt(0), y: ys[0] });
         return;
       }
-      for (let i = 0; i < ys.length - 1; i++) {
+      for (let i = Math.max(0, visLo - 1); i < Math.min(ys.length - 1, visHi + 1); i++) {
         const x0 = xAt(i), y0 = ys[i];
         const x1 = xAt(i + 1), y1 = ys[i + 1];
+        if (Math.max(x0, x1) < PL - 24 || Math.min(x0, x1) > PL + cw + 24) continue;
         const steps = Math.max(2, Math.ceil(Math.abs(x1 - x0) / 4));
         for (let s = 0; s <= steps; s++) {
           const t = s / steps;
@@ -667,11 +859,15 @@ export default function ItchAnalyticsPanel({
     const yPop = showPopBase && th.popLine <= yMax ? yAt(th.popLine) : -999;
     for (let i = 0; i < dogRows.length; i++) {
       const isHov = hoverIdx === i;
-      const show =
-        !isUnworn(i) && (dogRows.length <= 16 || isHov || i === dogRows.length - 1 || i % Math.ceil(dogRows.length / 10) === 0);
+      const isPin = pinnedIdx === i;
       const x = xAt(i);
       const y = yAt(vals[i]);
-      const hasTwoLines = dogRows.length <= 14;
+      const inView = i >= visLo && i <= visHi && isInPlotX(x);
+      const show =
+        inView &&
+        !isUnworn(i) &&
+        (visCount <= 18 || isHov || isPin || i === visHi || (i - visLo) % Math.max(1, Math.ceil(visCount / 10)) === 0);
+      const hasTwoLines = visCount <= 15;
       const aboveCenterY = hasTwoLines ? Math.max(PT + 14, y - 12) : Math.max(PT + 9, y - 10);
       const belowCenterY = hasTwoLines ? Math.min(PT + ch - 10, y + 18) : Math.min(PT + ch - 5, y + 13);
 
@@ -797,9 +993,10 @@ export default function ItchAnalyticsPanel({
             const dist = Math.hypot(dx, dy);
             if (dist < minClear) minClear = dist;
           }
-          // 避开每个数据点（含虚线上的未佩戴 ×）与已排好的点数值文字盒
-          for (let pi = 0; pi < dogRows.length; pi++) {
+          // 避开视窗内每个数据点（含虚线上的未佩戴 ×）与已排好的点数值文字盒
+          for (let pi = visLo; pi <= visHi; pi++) {
             const px = xAt(pi);
+            if (!isInPlotX(px)) continue;
             const py = pointYs[pi];
             const dDot = Math.hypot(Math.max(0, Math.abs(px - cx) - (halfW + 5)), Math.max(0, Math.abs(py - cy) - 9));
             if (dDot < minClear) minClear = dDot;
@@ -1339,28 +1536,110 @@ export default function ItchAnalyticsPanel({
                       </Checkbox>
                     </Tooltip>
                   </div>
-                  <Segmented
-                    size="small"
-                    style={{ flexShrink: 0 }}
-                    value={metric}
-                    onChange={(v) => setMetric(v as MetricKey)}
-                    options={[
-                      { label: "频率(次/h)", value: "rate_per_hour" },
-                      { label: "次数", value: "scratch_count" },
-                      { label: "总时长(秒)", value: "scratch_duration_s" },
-                      { label: "最长单次", value: "max_scratch_duration_s" },
-                      { label: "🛌睡眠打断", value: "sleep_interrupt_count" },
-                    ]}
-                  />
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                    {showMinimap && (
+                      <div
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 2,
+                          padding: "1px 3px",
+                          borderRadius: 5,
+                          background: pal.surfaceTrack,
+                          border: `1px solid ${pal.borderSoft}`,
+                          fontSize: 11,
+                        }}
+                      >
+                        {[
+                          { label: "30天", val: 30 },
+                          { label: "45天", val: 42 },
+                          { label: "90天", val: 90 },
+                          { label: "全部", val: 0 },
+                        ].map((opt) => {
+                          const isAll = opt.val === 0 && visLo === 0 && visHi === maxRowIdx;
+                          const isMatch =
+                            opt.val === 0
+                              ? isAll
+                              : !isAll && Math.abs(visSpan + 1 - opt.val) <= 6;
+                          return (
+                            <span
+                              key={opt.label}
+                              onClick={() => applySpanPreset(opt.val)}
+                              style={{
+                                cursor: "pointer",
+                                padding: "1px 6px",
+                                borderRadius: 4,
+                                fontWeight: isMatch ? 700 : 400,
+                                color: isMatch ? pal.blue : pal.textSub,
+                                background: isMatch ? pal.selBg : "transparent",
+                              }}
+                            >
+                              {opt.label}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
+                    <Segmented
+                      size="small"
+                      style={{ flexShrink: 0 }}
+                      value={metric}
+                      onChange={(v) => setMetric(v as MetricKey)}
+                      options={[
+                        { label: "频率(次/h)", value: "rate_per_hour" },
+                        { label: "次数", value: "scratch_count" },
+                        { label: "总时长(秒)", value: "scratch_duration_s" },
+                        { label: "最长单次", value: "max_scratch_duration_s" },
+                        { label: "🛌睡眠打断", value: "sleep_interrupt_count" },
+                      ]}
+                    />
+                  </div>
                 </div>
 
-                <div ref={chartBoxRef} style={{ flex: 1, minHeight: 0, position: "relative", width: "100%" }}>
-                  <svg width={W} height={H} viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "100%", display: "block" }}>
+                <div
+                  ref={chartBoxRef}
+                  style={{
+                    flex: 1,
+                    minHeight: 0,
+                    position: "relative",
+                    width: "100%",
+                    display: "flex",
+                    flexDirection: "column",
+                    userSelect: "none",
+                  }}
+                >
+                  <svg
+                    width={W}
+                    height={H}
+                    viewBox={`0 0 ${W} ${H}`}
+                    style={{
+                      width: "100%",
+                      height: H,
+                      display: "block",
+                      cursor: showMinimap ? (isDraggingView ? "grabbing" : "grab") : "default",
+                    }}
+                    onPointerDown={(e) => {
+                      if (!showMinimap || e.button !== 0) return;
+                      panDragRef.current = {
+                        mode: "chart",
+                        startX: e.clientX,
+                        trackW: plotW,
+                        initV0: v0,
+                        initV1: v1,
+                        maxIdx: maxRowIdx,
+                        moved: false,
+                      };
+                      setIsDraggingView(true);
+                    }}
+                  >
                     <defs>
                       <linearGradient id="itchAreaGrad" x1="0" y1="0" x2="0" y2="1">
                         <stop offset="0%" stopColor={th.lineColor} stopOpacity={0.30} />
                         <stop offset="100%" stopColor={th.lineColor} stopOpacity={0.02} />
                       </linearGradient>
+                      <clipPath id="itchPlotClip">
+                        <rect x={PL} y={PT - 2} width={cw} height={ch + 4} />
+                      </clipPath>
                     </defs>
 
                     {/* C2 / C1 / C0 高辨识度绿·橙·红分区色带 + 左侧色条 + 清晰阈值分界虚线 */}
@@ -1461,45 +1740,83 @@ export default function ItchAnalyticsPanel({
 
 
 
-                    {/* 逐日实时演进的动态个体基线曲线 */}
-                    {showSelfBase && hasSelfCurve && dogRows.length > 0 && (
-                      <g>
-                        {dogRows.length > 1 && (
-                          <path d={selfPath} fill="none" stroke={pal.blueSoft} strokeWidth={1.8} strokeDasharray="6,3" />
-                        )}
-                        {dogRows.map((r, i) => (
-                          <circle
-                            key={`sb-${r.date}`}
-                            cx={xAt(i)}
-                            cy={yAt(dynSelfVals[i])}
-                            r={2.5}
-                            fill={pal.dotStroke}
-                            stroke={pal.blueSoft}
-                            strokeWidth={1.5}
+                    {/* 跨月分界竖虚线与月份微标（滑动跨月时一眼识别月份衔接） */}
+                    {dogRows.map((r, i) => {
+                      if (i <= 0 || i < visLo || i > visHi) return null;
+                      const ym = r.date.slice(0, 7);
+                      if (ym === dogRows[i - 1].date.slice(0, 7)) return null;
+                      const mx = xAt(i);
+                      if (mx < PL + 16 || mx > PL + cw - 16) return null;
+                      const mLabel = `${Number(ym.slice(5))}月`;
+                      return (
+                        <g key={`msep-${ym}-${i}`} pointerEvents="none">
+                          <line
+                            x1={mx}
+                            y1={PT}
+                            x2={mx}
+                            y2={PT + ch}
+                            stroke={isDark ? "rgba(255,255,255,0.16)" : "rgba(0,0,0,0.13)"}
+                            strokeWidth={1}
+                            strokeDasharray="3,3"
                           />
-                        ))}
-                      </g>
-                    )}
+                          <text x={mx + 3} y={PT + 10} fontSize={10} fontWeight={600} fill={pal.textMute}>
+                            {mLabel}
+                          </text>
+                        </g>
+                      );
+                    })}
 
-                    {/* 3 日指数平滑线 */}
-                    {showEma3 && metric === "rate_per_hour" && dogRows.length > 1 && (
-                      <path d={emaPath} fill="none" stroke={pal.peach} strokeWidth={1.5} strokeDasharray="3,3" />
-                    )}
+                    {/* 裁剪在绘图区内的曲线层（左右拖拽跨月时平滑进出视窗边界，绝不越界压住Y轴） */}
+                    <g clipPath="url(#itchPlotClip)">
+                      {/* 逐日实时演进的动态个体基线曲线 */}
+                      {showSelfBase && hasSelfCurve && dogRows.length > 0 && (
+                        <g>
+                          {dogRows.length > 1 && (
+                            <path d={selfPath} fill="none" stroke={pal.blueSoft} strokeWidth={1.8} strokeDasharray="6,3" />
+                          )}
+                          {dogRows.map((r, i) => {
+                            if (i < visLo - 1 || i > visHi + 1) return null;
+                            return (
+                              <circle
+                                key={`sb-${r.date}`}
+                                cx={xAt(i)}
+                                cy={yAt(dynSelfVals[i])}
+                                r={2.5}
+                                fill={pal.dotStroke}
+                                stroke={pal.blueSoft}
+                                strokeWidth={1.5}
+                              />
+                            );
+                          })}
+                        </g>
+                      )}
 
-                    {/* 当日实测主面积 + 主折线（跨未佩戴日用浅灰虚线衔接） */}
-                    {areaPath && <path d={areaPath} fill="url(#itchAreaGrad)" />}
-                    {gapPath && <path d={gapPath} fill="none" stroke={greyCol} strokeWidth={1.2} strokeDasharray="3,4" />}
-                    {drawnIdx.length > 1 && <path d={mainPath} fill="none" stroke={th.lineColor} strokeWidth={2.5} />}
+                      {/* 3 日指数平滑线 */}
+                      {showEma3 && metric === "rate_per_hour" && dogRows.length > 1 && (
+                        <path d={emaPath} fill="none" stroke={pal.peach} strokeWidth={1.5} strokeDasharray="3,3" />
+                      )}
+
+                      {/* 当日实测主面积 + 主折线（跨未佩戴日用浅灰虚线衔接） */}
+                      {areaPath && <path d={areaPath} fill="url(#itchAreaGrad)" />}
+                      {gapPath && <path d={gapPath} fill="none" stroke={greyCol} strokeWidth={1.2} strokeDasharray="3,4" />}
+                      {drawnIdx.length > 1 && <path d={mainPath} fill="none" stroke={th.lineColor} strokeWidth={2.5} />}
+                    </g>
 
                     {/* 实测圆点与点击锁定/播放热区层（单击锁定日期以查看右侧24h详情，再次单击已锁定点或双击直接播视频） */}
                     {dogRows.map((r, i) => {
+                      if (i < visLo || i > visHi) return null;
                       const x = xAt(i);
+                      if (!isInPlotX(x)) return null;
                       const y = yAt(vals[i]);
                       const pCol = pointColor(r);
                       const isHov = hoverIdx === i;
                       const isPin = pinnedIdx === i;
                       const showDate =
-                        isPin || isHov || dogRows.length <= 18 || i % Math.ceil(dogRows.length / 13) === 0 || i === dogRows.length - 1;
+                        isPin ||
+                        isHov ||
+                        visCount <= 18 ||
+                        (i - visLo) % Math.max(1, Math.ceil(visCount / 12)) === 0 ||
+                        i === visHi;
                       const fireVideo = () =>
                         onPreviewClip
                           ? onPreviewClip(
@@ -1510,6 +1827,7 @@ export default function ItchAnalyticsPanel({
                                 : undefined,
                             )
                           : onJumpDayDog?.(r.date, r.dog_key);
+                      const hitHalfW = Math.max(4, Math.min(16, plotW / Math.max(2, visCount * 2)));
                       return (
                         <g
                           key={r.date}
@@ -1517,6 +1835,7 @@ export default function ItchAnalyticsPanel({
                           onMouseEnter={() => setHoverIdx(i)}
                           onMouseLeave={() => setHoverIdx(null)}
                           onClick={() => {
+                            if (suppressClickRef.current) return;
                             if (pinnedDate === r.date) {
                               fireVideo();
                             } else {
@@ -1526,6 +1845,7 @@ export default function ItchAnalyticsPanel({
                             }
                           }}
                           onDoubleClick={() => {
+                            if (suppressClickRef.current) return;
                             setPinnedDate(r.date);
                             onSelectDate?.(r.date);
                             fireVideo();
@@ -1542,7 +1862,7 @@ export default function ItchAnalyticsPanel({
                               strokeDasharray={isPin ? "4,2" : "2,2"}
                             />
                           )}
-                          <rect x={x - 16} y={PT} width={32} height={ch} fill="transparent" />
+                          <rect x={x - hitHalfW} y={PT} width={hitHalfW * 2} height={ch} fill="transparent" />
                           {(() => {
                             const ws = wsArr[i];
                             if (ws === "unworn") {
@@ -1664,7 +1984,7 @@ export default function ItchAnalyticsPanel({
                             >
                               {primaryTxt}
                             </text>
-                            {dogRows.length <= 14 && (!placeBelow || y + 27 <= PT + ch) && (
+                            {visCount <= 15 && (!placeBelow || y + 27 <= PT + ch) && (
                               <text
                                 x={x}
                                 y={ySub}
@@ -1681,6 +2001,233 @@ export default function ItchAnalyticsPanel({
                       })}
                     </g>
                   </svg>
+
+                  {/* 底部全周期跨月缩略导航滑轨（Minimap Slider：支持拖滑块跨月巡航、拉两端手柄缩放天数、点任意月份直接跳过去） */}
+                  {showMinimap && (() => {
+                    const mH = 26;
+                    const miniMax = Math.max(th.c2Line, ...vals, 0.5) * 1.08;
+                    const mxAt = (i: number) => (maxRowIdx <= 0 ? cw / 2 : (i / maxRowIdx) * cw);
+                    const myAt = (v: number) => mH - 3 - (Math.max(0, Math.min(v, miniMax)) / miniMax) * (mH - 7);
+                    const miniPts = drawnIdx.map((i) => `${mxAt(i).toFixed(1)},${myAt(vals[i]).toFixed(1)}`);
+                    const miniLine = miniPts.length > 1 ? `M${miniPts.join(" L")}` : "";
+                    const miniArea =
+                      miniPts.length > 1
+                        ? `M${mxAt(drawnIdx[0]).toFixed(1)},${mH - 2} L${miniPts.join(" L")} L${mxAt(drawnIdx[drawnIdx.length - 1]).toFixed(1)},${mH - 2} Z`
+                        : "";
+                    const tx0 = Math.max(0, Math.min(cw - 12, (v0 / Math.max(1, maxRowIdx)) * cw));
+                    const tx1 = Math.max(tx0 + 14, Math.min(cw, (v1 / Math.max(1, maxRowIdx)) * cw));
+                    const tw = Math.max(14, tx1 - tx0);
+                    const monthMarks: Array<{ ym: string; x: number; label: string }> = [];
+                    for (let i = 0; i < dogRows.length; i++) {
+                      const ym = dogRows[i].date.slice(0, 7);
+                      if (i === 0 || ym !== dogRows[i - 1].date.slice(0, 7)) {
+                        monthMarks.push({ ym, x: mxAt(i), label: `${ym.slice(2, 4)}.${ym.slice(5)}` });
+                      }
+                    }
+                    const dStartStr = dogRows[visLo]?.date.slice(5) ?? "";
+                    const dEndStr = dogRows[visHi]?.date.slice(5) ?? "";
+                    return (
+                      <div
+                        ref={minimapRef}
+                        style={{
+                          marginLeft: PL,
+                          marginRight: PR,
+                          height: mH,
+                          marginTop: 2,
+                          position: "relative",
+                          borderRadius: 5,
+                          background: pal.surfaceTrack,
+                          border: `1px solid ${pal.border}`,
+                          overflow: "hidden",
+                        }}
+                        onPointerDown={(e) => {
+                          if (e.button !== 0) return;
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const clickX = e.clientX - rect.left;
+                          const span = v1 - v0;
+                          const centerIdx = (clickX / Math.max(80, rect.width)) * maxRowIdx;
+                          let nv0 = centerIdx - span * 0.5;
+                          let nv1 = nv0 + span;
+                          if (nv0 < 0) {
+                            nv0 = 0;
+                            nv1 = Math.min(maxRowIdx, span);
+                          } else if (nv1 > maxRowIdx) {
+                            nv1 = maxRowIdx;
+                            nv0 = Math.max(0, maxRowIdx - span);
+                          }
+                          setViewWin({ dogKey: activeDogKey, v0: nv0, v1: nv1 });
+                          panDragRef.current = {
+                            mode: "thumb",
+                            startX: e.clientX,
+                            trackW: rect.width,
+                            initV0: nv0,
+                            initV1: nv1,
+                            maxIdx: maxRowIdx,
+                            moved: true,
+                          };
+                          setIsDraggingView(true);
+                        }}
+                      >
+                        <svg width={cw} height={mH} viewBox={`0 0 ${cw} ${mH}`} style={{ width: "100%", height: "100%", display: "block" }}>
+                          {miniArea && <path d={miniArea} fill={th.lineColor} fillOpacity={0.16} />}
+                          {miniLine && <path d={miniLine} fill="none" stroke={th.lineColor} strokeWidth={1.2} strokeOpacity={0.8} />}
+                          {/* 全局 C1/C2 异常高发日微红/黄刻度提示 */}
+                          {dogRows.map((r, i) => {
+                            if (wearStatusOf(r) !== "ok") return null;
+                            if (r.c_ref_level !== "C2" && r.c_ref_level !== "C1") return null;
+                            const col = r.c_ref_level === "C2" ? "#ff4d4f" : "#faad14";
+                            const x = mxAt(i);
+                            return <line key={`mk-${i}`} x1={x} y1={mH - 5} x2={x} y2={mH} stroke={col} strokeWidth={1.6} strokeOpacity={0.85} />;
+                          })}
+                          {/* 月份刻度分割线与月份名 */}
+                          {monthMarks.map((mm, idx) => (
+                            <g key={mm.ym}>
+                              {idx > 0 && (
+                                <line
+                                  x1={mm.x}
+                                  y1={0}
+                                  x2={mm.x}
+                                  y2={mH}
+                                  stroke={isDark ? "rgba(255,255,255,0.22)" : "rgba(0,0,0,0.18)"}
+                                  strokeDasharray="2,2"
+                                />
+                              )}
+                              <text
+                                x={mm.x + 4}
+                                y={10}
+                                fontSize={9.5}
+                                fontWeight={600}
+                                fill={pal.textSub}
+                                style={{ pointerEvents: "none" }}
+                              >
+                                {mm.label}
+                              </text>
+                            </g>
+                          ))}
+                          {/* 视窗左右遮罩帘 */}
+                          {tx0 > 0 && (
+                            <rect x={0} y={0} width={tx0} height={mH} fill={isDark ? "rgba(0,0,0,0.46)" : "rgba(15,23,42,0.12)"} />
+                          )}
+                          {tx1 < cw && (
+                            <rect x={tx1} y={0} width={cw - tx1} height={mH} fill={isDark ? "rgba(0,0,0,0.46)" : "rgba(15,23,42,0.12)"} />
+                          )}
+                        </svg>
+
+                        {/* 可平滑拖拽平移与左右拉伸的视窗滑块 */}
+                        <div
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            if (e.button !== 0) return;
+                            const trackW = minimapRef.current?.getBoundingClientRect().width || cw;
+                            panDragRef.current = {
+                              mode: "thumb",
+                              startX: e.clientX,
+                              trackW,
+                              initV0: v0,
+                              initV1: v1,
+                              maxIdx: maxRowIdx,
+                              moved: false,
+                            };
+                            setIsDraggingView(true);
+                          }}
+                          title={`当前视窗：${dStartStr} ~ ${dEndStr}（共 ${visCount}/${dogRows.length} 天 · 左右拖动看前后月，滚轮或拉边缘调跨度）`}
+                          style={{
+                            position: "absolute",
+                            left: `${(tx0 / cw) * 100}%`,
+                            width: `${(tw / cw) * 100}%`,
+                            top: 0,
+                            bottom: 0,
+                            border: `1.5px solid ${pal.blue}`,
+                            background: isDark ? "rgba(22,119,255,0.15)" : "rgba(22,119,255,0.10)",
+                            borderRadius: 4,
+                            cursor: isDraggingView ? "grabbing" : "grab",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            boxSizing: "border-box",
+                          }}
+                        >
+                          {/* 左拉伸手柄 */}
+                          <div
+                            onPointerDown={(e) => {
+                              e.stopPropagation();
+                              if (e.button !== 0) return;
+                              const trackW = minimapRef.current?.getBoundingClientRect().width || cw;
+                              panDragRef.current = {
+                                mode: "left",
+                                startX: e.clientX,
+                                trackW,
+                                initV0: v0,
+                                initV1: v1,
+                                maxIdx: maxRowIdx,
+                                moved: false,
+                              };
+                              setIsDraggingView(true);
+                            }}
+                            style={{
+                              width: 7,
+                              height: "100%",
+                              cursor: "ew-resize",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "center",
+                              background: isDark ? "rgba(105,177,255,0.28)" : "rgba(22,119,255,0.22)",
+                            }}
+                          >
+                            <div style={{ width: 1.5, height: 10, borderRadius: 1, background: pal.blue }} />
+                          </div>
+
+                          {tw >= 92 && (
+                            <span
+                              style={{
+                                fontSize: 9.5,
+                                fontWeight: 700,
+                                color: pal.blue,
+                                background: isDark ? "rgba(15,23,42,0.72)" : "rgba(255,255,255,0.82)",
+                                padding: "0 5px",
+                                borderRadius: 3,
+                                lineHeight: "14px",
+                                pointerEvents: "none",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {dStartStr} ~ {dEndStr} ({visCount}天)
+                            </span>
+                          )}
+
+                          {/* 右拉伸手柄 */}
+                          <div
+                            onPointerDown={(e) => {
+                              e.stopPropagation();
+                              if (e.button !== 0) return;
+                              const trackW = minimapRef.current?.getBoundingClientRect().width || cw;
+                              panDragRef.current = {
+                                mode: "right",
+                                startX: e.clientX,
+                                trackW,
+                                initV0: v0,
+                                initV1: v1,
+                                maxIdx: maxRowIdx,
+                                moved: false,
+                              };
+                              setIsDraggingView(true);
+                            }}
+                            style={{
+                              width: 7,
+                              height: "100%",
+                              cursor: "ew-resize",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "center",
+                              background: isDark ? "rgba(105,177,255,0.28)" : "rgba(22,119,255,0.22)",
+                            }}
+                          >
+                            <div style={{ width: 1.5, height: 10, borderRadius: 1, background: pal.blue }} />
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   {/* 悬停浮窗详情（悬停左半区时自动靠右停靠，绝不遮挡当前鼠标悬停点） */}
                   {hoverIdx !== null && dogRows[hoverIdx] && (() => {
