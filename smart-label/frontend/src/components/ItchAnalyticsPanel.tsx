@@ -563,24 +563,55 @@ export default function ItchAnalyticsPanel({
     dogRows.length <= 1 ? PL + cw / 2 : PL + PAD_X + (i / (dogRows.length - 1)) * plotW;
   const yAt = (v: number) => PT + ch - (Math.max(0, Math.min(v, yMax)) / yMax) * ch;
 
-  // 未佩戴日不画点、不把折线拽到 0：实测线只连有佩戴数据的日子；跨过未佩戴日的那一段改成浅灰虚线
+  // 未佩戴日不把折线拽到 0：实测线只连有佩戴数据的日子；跨过未佩戴日的那一段（含首尾未戴延伸段）改成浅灰虚线，× 沿着虚线走
   const drawnIdx = dogRows.map((_, i) => i).filter((i) => !isUnworn(i));
+  const pointYs: number[] = (() => {
+    if (drawnIdx.length === 0) return dogRows.map(() => PT + ch - 5);
+    const ys = new Array<number>(dogRows.length);
+    const firstValid = drawnIdx[0];
+    const lastValid = drawnIdx[drawnIdx.length - 1];
+    for (let i = 0; i <= firstValid; i++) ys[i] = yAt(vals[firstValid]);
+    for (let k = 0; k < drawnIdx.length - 1; k++) {
+      const a = drawnIdx[k];
+      const b = drawnIdx[k + 1];
+      const ya = yAt(vals[a]);
+      const yb = yAt(vals[b]);
+      ys[a] = ya;
+      for (let i = a + 1; i < b; i++) {
+        const t = (i - a) / (b - a);
+        ys[i] = ya + (yb - ya) * t;
+      }
+    }
+    ys[lastValid] = yAt(vals[lastValid]);
+    for (let i = lastValid + 1; i < dogRows.length; i++) ys[i] = yAt(vals[lastValid]);
+    return ys;
+  })();
+
   let mainPath = "";
   let gapPath = "";
+  if (drawnIdx.length > 0 && drawnIdx[0] > 0) {
+    const f = drawnIdx[0];
+    gapPath += `M${xAt(0).toFixed(1)},${pointYs[0].toFixed(1)} L${xAt(f).toFixed(1)},${pointYs[f].toFixed(1)} `;
+  }
   for (let k = 0; k < drawnIdx.length; k++) {
     const i = drawnIdx[k];
-    const pt = `${xAt(i).toFixed(1)},${yAt(vals[i]).toFixed(1)}`;
+    const pt = `${xAt(i).toFixed(1)},${pointYs[i].toFixed(1)}`;
     if (k === 0) {
       mainPath += `M${pt}`;
       continue;
     }
     const prev = drawnIdx[k - 1];
     if (i - prev > 1) {
-      gapPath += `M${xAt(prev).toFixed(1)},${yAt(vals[prev]).toFixed(1)} L${pt} `;
+      gapPath += `M${xAt(prev).toFixed(1)},${pointYs[prev].toFixed(1)} L${pt} `;
       mainPath += ` M${pt}`;
     } else {
       mainPath += ` L${pt}`;
     }
+  }
+  if (drawnIdx.length > 0 && drawnIdx[drawnIdx.length - 1] < dogRows.length - 1) {
+    const l = drawnIdx[drawnIdx.length - 1];
+    const end = dogRows.length - 1;
+    gapPath += `M${xAt(l).toFixed(1)},${pointYs[l].toFixed(1)} L${xAt(end).toFixed(1)},${pointYs[end].toFixed(1)} `;
   }
   const areaPath =
     drawnIdx.length > 1
@@ -619,19 +650,8 @@ export default function ItchAnalyticsPanel({
         }
       }
     };
-    {
-      // 只按实际画出的点采样（未佩戴日不画）
-      for (let k = 0; k < drawnIdx.length - 1; k++) {
-        const a = drawnIdx[k], b = drawnIdx[k + 1];
-        const x0 = xAt(a), y0 = yAt(vals[a]), x1 = xAt(b), y1 = yAt(vals[b]);
-        const steps = Math.max(2, Math.ceil(Math.abs(x1 - x0) / 4));
-        for (let s = 0; s <= steps; s++) {
-          const t = s / steps;
-          samples.push({ x: x0 + (x1 - x0) * t, y: y0 + (y1 - y0) * t });
-        }
-      }
-      if (drawnIdx.length === 1) samples.push({ x: xAt(drawnIdx[0]), y: yAt(vals[drawnIdx[0]]) });
-    }
+    // 采样整条主路径（含跨未佩戴日的虚线过渡段），避免文字或分区徽标压到虚线上的 ×
+    addPolyline(pointYs);
     if (showSelfBase && hasSelfCurve) {
       addPolyline(dogRows.map((_, i) => yAt(dynSelfVals[i])));
     }
@@ -777,11 +797,10 @@ export default function ItchAnalyticsPanel({
             const dist = Math.hypot(dx, dy);
             if (dist < minClear) minClear = dist;
           }
-          // 避开每个数据点的圆点本身与已排好的点数值文字盒
+          // 避开每个数据点（含虚线上的未佩戴 ×）与已排好的点数值文字盒
           for (let pi = 0; pi < dogRows.length; pi++) {
-            if (isUnworn(pi)) continue;
             const px = xAt(pi);
-            const py = yAt(vals[pi]);
+            const py = pointYs[pi];
             const dDot = Math.hypot(Math.max(0, Math.abs(px - cx) - (halfW + 5)), Math.max(0, Math.abs(py - cy) - 9));
             if (dDot < minClear) minClear = dDot;
             const pl = pointLabelLayouts[pi];
@@ -967,7 +986,7 @@ export default function ItchAnalyticsPanel({
           {levelCounts.c1 > 0 && <Tag color="warning" style={{ margin: 0, fontWeight: 600, fontSize: 11 }}>C1 {levelCounts.c1}只</Tag>}
           <Tag color="success" style={{ margin: 0, fontSize: 11 }}>C0 {levelCounts.c0}只</Tag>
           {levelCounts.na > 0 && <Tag style={{ margin: 0, fontSize: 11 }}>未评级 {levelCounts.na}只</Tag>}
-          <Tooltip title="佩戴三档：≥12h 实心点正式评级｜4~12h 虚线空心点“佩戴不足”不评级｜<4h 或项圈静置桌面 判“未佩戴”不画点（底部灰×）。后两档都不计入个体基线与3日平滑。">
+          <Tooltip title="佩戴三档：≥12h 实心点正式评级｜4~12h 虚线空心点“佩戴不足”不评级｜<4h 或项圈静置桌面 判“未佩戴”不评级（沿过渡虚线标灰×）。后两档都不计入个体基线与3日平滑。">
             <Tag style={{ margin: 0, fontSize: 11, cursor: "help" }}>● 满戴 ◌ 不足 × 未戴</Tag>
           </Tooltip>
         </div>
@@ -1527,12 +1546,19 @@ export default function ItchAnalyticsPanel({
                           {(() => {
                             const ws = wsArr[i];
                             if (ws === "unworn") {
-                              // 未佩戴：不画数据点，只在底部标一个灰色小叉
-                              const by = PT + ch - 5;
+                              // 未佩戴：灰 × 直接沿着跨接虚线走，一眼对应到具体缺失段
+                              const by = pointYs[i];
+                              const s = isHov || isPin ? 3.8 : 2.9;
                               return (
                                 <g>
                                   {isPin && <circle cx={x} cy={by} r={8} fill="rgba(255,133,192,0.20)" stroke="#ff85c0" strokeWidth={1.5} />}
-                                  <path d={`M${x - 3},${by - 3} L${x + 3},${by + 3} M${x + 3},${by - 3} L${x - 3},${by + 3}`} stroke={greyCol} strokeWidth={1.4} />
+                                  <circle cx={x} cy={by} r={s + 1.4} fill={pal.dotStroke} fillOpacity={0.82} />
+                                  <path
+                                    d={`M${(x - s).toFixed(1)},${(by - s).toFixed(1)} L${(x + s).toFixed(1)},${(by + s).toFixed(1)} M${(x + s).toFixed(1)},${(by - s).toFixed(1)} L${(x - s).toFixed(1)},${(by + s).toFixed(1)}`}
+                                    stroke={isHov || isPin ? pal.text : greyCol}
+                                    strokeWidth={isHov || isPin ? 1.8 : 1.45}
+                                    strokeLinecap="round"
+                                  />
                                 </g>
                               );
                             }
