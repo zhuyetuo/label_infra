@@ -72,6 +72,95 @@ async def create_project(
     return ok(ProjectOut.model_validate(project).model_dump())
 
 
+class AutoDailyProjectConfigIn(BaseModel):
+    enabled: bool | None = None
+    primary_mode: str | None = None
+    aux_modes: list[str] | None = None
+    template_id: int | None = None
+    clear_template: bool = False
+    assigned_to: int | None = None
+    clear_assigned_to: bool = False
+    earliest_hour: int | None = Field(None, ge=0, le=23)
+    earliest_minute: int | None = Field(None, ge=0, le=59)
+    quiet_minutes: int | None = Field(None, ge=0, le=60)
+    require_all_sites: bool | None = None
+    auto_supplement: bool | None = None
+    auto_from_date: str | None = None
+
+
+class AutoDailyProjectRunIn(BaseModel):
+    dates: list[str] | None = None
+    force_ignore_nas: bool = False
+    trigger: str = "manual"
+
+
+@router.get("/auto-daily", dependencies=[Depends(require_role(UserRole.admin, UserRole.super_admin))])
+async def get_auto_daily_project_status(db: AsyncSession = Depends(get_db)):
+    from app.services import auto_daily_project_service as adps
+    return ok(await adps.get_dashboard_status(db))
+
+
+@router.post("/auto-daily", dependencies=[Depends(require_role(UserRole.admin, UserRole.super_admin))])
+async def update_auto_daily_project_config(
+    body: AutoDailyProjectConfigIn,
+    db: AsyncSession = Depends(get_db),
+):
+    import asyncio, re
+    from app.services import auto_daily_project_service as adps
+
+    patch: dict = {}
+    if body.enabled is not None:
+        patch["enabled"] = bool(body.enabled)
+    if body.primary_mode is not None and body.primary_mode.strip():
+        patch["primary_mode"] = body.primary_mode.strip()
+    if body.aux_modes is not None:
+        patch["aux_modes"] = [str(m).strip() for m in body.aux_modes if str(m).strip()]
+    if body.clear_template:
+        patch["template_id"] = None
+    elif body.template_id is not None:
+        patch["template_id"] = int(body.template_id)
+    if body.clear_assigned_to:
+        patch["assigned_to"] = None
+    elif body.assigned_to is not None:
+        patch["assigned_to"] = int(body.assigned_to)
+    if body.earliest_hour is not None:
+        patch["earliest_hour"] = int(body.earliest_hour)
+    if body.earliest_minute is not None:
+        patch["earliest_minute"] = int(body.earliest_minute)
+    if body.quiet_minutes is not None:
+        patch["quiet_minutes"] = int(body.quiet_minutes)
+    if body.require_all_sites is not None:
+        patch["require_all_sites"] = bool(body.require_all_sites)
+    if body.auto_supplement is not None:
+        patch["auto_supplement"] = bool(body.auto_supplement)
+    if body.auto_from_date is not None:
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", body.auto_from_date.strip()):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "起始日期格式必须为 YYYY-MM-DD")
+        patch["auto_from_date"] = body.auto_from_date.strip()
+
+    if patch:
+        await asyncio.to_thread(adps.save_config, patch)
+    return ok(await adps.get_dashboard_status(db))
+
+
+@router.post("/auto-daily/run", dependencies=[Depends(require_role(UserRole.admin, UserRole.super_admin))])
+async def trigger_auto_daily_project_run(
+    body: AutoDailyProjectRunIn,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(get_current_user),
+):
+    from app.services import auto_daily_project_service as adps
+
+    res = await adps.run_for_dates(
+        dates=body.dates,
+        force_ignore_nas=bool(body.force_ignore_nas),
+        trigger=(body.trigger if body.trigger in ("manual", "schedule") else "manual"),
+        actor_user_id=admin.id,
+    )
+    dash = await adps.get_dashboard_status(db)
+    return ok({**res, "dashboard": dash})
+
+
 @router.patch("/{project_id}", dependencies=[Depends(require_role(UserRole.admin, UserRole.super_admin))])
 async def update_project(project_id: int, body: ProjectUpdate, db: AsyncSession = Depends(get_db)):
     project = await db.get(Project, project_id)

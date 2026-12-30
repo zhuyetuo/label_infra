@@ -54,6 +54,11 @@ import {
   getProjectsStaleCheck,
   syncAndPrelabelProject,
   type StaleProjectsResp,
+  getAutoDailyProject,
+  updateAutoDailyProject,
+  runAutoDailyProject,
+  type AutoDailyDashboard,
+  type AutoDailyDayInfo,
   deleteProgress,
   type DeleteProgress,
   splitProjectByDate,
@@ -119,9 +124,11 @@ import { INFER_SELECT_PROPS, useInferModes } from "@/hooks/useInferModes";
 // 上次用的预标注版本：用惯哪个就默认哪个，省得每次重选
 const PRELABEL_MODE_KEY = "smart-label:prelabel-mode";
 const CREATE_MODE_KEY = "smart-label:create-infer-mode";
-const CREATE_AUX_KEY = "smart-label:create-aux-infer-modes-v2"; // v2：换了默认组合，旧的空选择不再沿用
+const CREATE_AUX_KEY = "smart-label:create-aux-infer-modes-v3"; // v3：默认跟「每日自动建项」同一套主+辅，旧的空选择作废
 // 辅补漏默认组合（没手动改过时用）：训练#83 + 默认 RF，都用「稳定版v2·抓挠严格」
 const DEFAULT_AUX_MODES = ["srv:train83@viterbi_strict", "viterbi_strict"];
+const DEFAULT_PRIMARY_MODE = "srv:train60@viterbi_strict";
+const DEFAULT_TEMPLATE_ID = 3;
 // 新建项目时上次选的标签模板：一段时间里建的项目基本都套同一个模板，
 // 每次都要从下拉里重新找一遍很烦。存 "none" 表示上次是特意清掉不套的。
 const CREATE_TEMPLATE_KEY = "smart-label:create-template-id";
@@ -434,6 +441,54 @@ export default function Projects() {
   };
   const prevCleanStatusRef = useRef<string>("idle");
 
+  // 每日自动建项并跑 AI：后端严格等 NAS 传完、字节校验通过、目录静默后才建
+  const [autoDaily, setAutoDaily] = useState<AutoDailyDashboard | null>(null);
+  const [autoDailyOpen, setAutoDailyOpen] = useState(false);
+  const [autoDailyLoading, setAutoDailyLoading] = useState(false);
+  const [autoDailyRunning, setAutoDailyRunning] = useState<string>("");
+  const [autoPickDates, setAutoPickDates] = useState<string[]>([]);
+  const loadAutoDaily = async () => {
+    setAutoDailyLoading(true);
+    try {
+      setAutoDaily(await getAutoDailyProject());
+    } catch { /* 下次再试 */ } finally {
+      setAutoDailyLoading(false);
+    }
+  };
+  useEffect(() => {
+    if (!isAdmin) return;
+    void loadAutoDaily();
+    const t = setInterval(() => { void loadAutoDaily(); }, autoDailyOpen ? 15_000 : 120_000);
+    return () => clearInterval(t);
+  }, [isAdmin, autoDailyOpen]); // eslint-disable-line react-hooks/exhaustive-deps
+  const patchAutoDaily = async (patch: Parameters<typeof updateAutoDailyProject>[0]) => {
+    try {
+      setAutoDaily(await updateAutoDailyProject(patch));
+    } catch (e) {
+      message.error(`保存失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+  const doRunAutoDaily = async (dates: string[], force = false) => {
+    setAutoDailyRunning(dates.join(",") || "auto");
+    try {
+      const r = await runAutoDailyProject(dates.length ? dates : undefined, force);
+      setAutoDaily(r.dashboard);
+      const made = r.results.filter((x) => x.action === "created" || x.action === "supplemented");
+      const wait = r.results.filter((x) => x.action === "waiting_nas");
+      if (made.length) message.success(made.map((x) => x.reason).join("；"), 8);
+      if (wait.length) message.warning(`暂不建项（等 NAS 传完）：${wait.map((x) => x.reason).join("；")}`, 8);
+      if (!made.length && !wait.length) message.info(r.message || r.results.map((x) => x.reason).join("；") || "没有需要建的项目", 6);
+      const pids = made.map((x) => x.project_id).filter((x): x is number => typeof x === "number");
+      if (pids.length) setTimeout(() => pollPrelabel(pids), 800);
+      setAutoPickDates([]);
+      refresh();
+    } catch (e) {
+      message.error(`自动建项失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setAutoDailyRunning("");
+    }
+  };
+
   // 管理员打开页面时拉取每日自动检测结果与后台智能处理进度
   useEffect(() => {
     if (!isAdmin) return;
@@ -684,7 +739,7 @@ export default function Projects() {
   // 版本下拉的选项（线上 + 端侧）。端侧有哪几个是问服务拿的，不写死
   const { options: inferOptions, edgeOffline } = useInferModes();
   const [createInferMode, setCreateInferMode] = useState<InferMode>(
-    () => (getSavedText(CREATE_MODE_KEY, DEFAULT_INFER_MODE) as InferMode)
+    () => (getSavedText(CREATE_MODE_KEY + "-v3", DEFAULT_PRIMARY_MODE) as InferMode)
   );
   // 辅补漏模型：主模型跑完按顺序再跑，只补主模型漏掉的前景行为。
   // 跟主模型一样记住上次的组合，建项目基本都套同一套主+辅
@@ -1053,11 +1108,18 @@ export default function Projects() {
 
   const openCreate = () => {
     setEditing(null);
+    const tplIds = templates?.map((t) => t.id) ?? [];
+    const savedTpl = defaultTemplateId(getSavedText(CREATE_TEMPLATE_KEY, ""), tplIds);
     form.setFieldsValue({
       name: "",
       description: "",
-      templateId: defaultTemplateId(getSavedText(CREATE_TEMPLATE_KEY, ""), templates?.map((t) => t.id) ?? []),
+      templateId: savedTpl ?? (tplIds.includes(DEFAULT_TEMPLATE_ID) ? DEFAULT_TEMPLATE_ID : undefined),
     });
+    // 默认模型跟「每日自动建项」同一套（#60·严 + #83·严 + RF·严），不用每次重选
+    const cfgP = autoDaily?.config?.primary_mode || DEFAULT_PRIMARY_MODE;
+    const cfgA = autoDaily?.config?.aux_modes?.length ? autoDaily.config.aux_modes : DEFAULT_AUX_MODES;
+    setCreateInferMode(cfgP as InferMode);
+    setCreateAuxModes([...cfgA]);
     setCreateSelected(new Set());
     setCreateTaskType("ai_assisted");
     // 默认指派给自己（管理员/超管建项目大多是自己先调试），不想要就在下拉里清掉进公共池
@@ -1776,6 +1838,41 @@ export default function Projects() {
             🔍 检测补传/遗漏{staleCheck && staleCheck.stale_count > 0 ? ` (${staleCheck.stale_count})` : ""}
           </Button>
         )}
+        {isAdmin && (() => {
+          const cfg = autoDaily?.config;
+          const on = !!cfg?.enabled;
+          const y = autoDaily?.yesterday;
+          const label = !cfg
+            ? "自动建项"
+            : !on
+              ? "自动建项·已关"
+              : cfg.running
+                ? "自动建项·运行中"
+                : y?.existing_project_id
+                  ? `自动建项·${y.date.slice(5)}已建`
+                  : y?.ready
+                    ? `自动建项·${y.date.slice(5)}可建`
+                    : `自动建项·等NAS`;
+          return (
+            <Tooltip title={cfg ? `${on ? "已开启" : "已关闭"}：每天 ${String(cfg.earliest_hour).padStart(2, "0")}:${String(cfg.earliest_minute).padStart(2, "0")} 起每 5 分钟检查一次，前一天数据 NAS 确认传完（字节校验通过、无传输中任务、目录静默 ${cfg.quiet_minutes} 分钟）才自动建项目并跑 AI。${cfg.last_message ? `\n最近：${cfg.last_message}` : ""}` : "读取中"}>
+              <Button
+                style={on ? { borderColor: "#52c41a", color: "#52c41a" } : undefined}
+                loading={autoDailyLoading && !autoDaily}
+                onClick={() => { setAutoDailyOpen(true); void loadAutoDaily(); }}
+              >
+                <Space size={6}>
+                  <Switch
+                    size="small"
+                    checked={on}
+                    onClick={(_, e) => e.stopPropagation()}
+                    onChange={(v) => void patchAutoDaily({ enabled: v })}
+                  />
+                  {label}
+                </Space>
+              </Button>
+            </Tooltip>
+          );
+        })()}
         {/* 现在重点补什么：每人一个，只影响自己。左边菜单的角标、每个项目行的「xx 未通过 / 未审」都按它统计 */}
         <Tooltip title={<div style={{ maxWidth: 360 }}>
           你现在看的重点：{focus?.hint ?? focusName}。左边菜单「项目」上的角标、每个项目行的「{focusName} 未通过 / 未审 / 全部通过」都按它统计。
@@ -4941,7 +5038,7 @@ export default function Projects() {
                     {...INFER_SELECT_PROPS}
                     style={{ width: 420, maxWidth: "100%" }}
                     value={createInferMode}
-                    onChange={(v) => { setCreateInferMode(v); saveText(CREATE_MODE_KEY, v); if (nameAuto && !perDate) form.setFieldsValue({ name: autoName(createSelected, v) }); }}
+                    onChange={(v) => { setCreateInferMode(v); saveText(CREATE_MODE_KEY + "-v3", v); if (nameAuto && !perDate) form.setFieldsValue({ name: autoName(createSelected, v) }); }}
                     options={inferOptions}
                     title={hintOf(createInferMode)}
                   />
@@ -5054,6 +5151,199 @@ export default function Projects() {
           </div>
           </div>
         </Form>
+      </Modal>
+
+      <Modal
+        title="每日自动建项目 + AI 预标注（等 NAS 传完才跑）"
+        open={autoDailyOpen}
+        onCancel={() => setAutoDailyOpen(false)}
+        footer={null}
+        width={900}
+        destroyOnClose
+      >
+        {!autoDaily ? (
+          <Spin />
+        ) : (() => {
+          const cfg = autoDaily.config;
+          const stageMeta: Record<string, { color: string; text: string }> = {
+            ready: { color: "success", text: "已传完" },
+            recording: { color: "processing", text: "录制中" },
+            transferring: { color: "warning", text: "传输中" },
+            settling: { color: "warning", text: "等静默" },
+            unsynced: { color: "error", text: "未传完" },
+            collector_offline: { color: "error", text: "采集机离线" },
+          };
+          const dayRow = (d: AutoDailyDayInfo, pickable: boolean) => {
+            const sm = stageMeta[d.stage] ?? { color: "default", text: d.stage };
+            const busy = autoDailyRunning.split(",").includes(d.date);
+            return (
+              <div key={d.date} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "6px 10px", borderRadius: 6, background: "var(--sl-subtle-bg)", border: "1px solid var(--sl-subtle-border)", fontSize: 12 }}>
+                <Space size={6} wrap style={{ minWidth: 0 }}>
+                  {pickable && (
+                    <Checkbox
+                      checked={autoPickDates.includes(d.date)}
+                      disabled={!!d.existing_project_id && d.missing_in_project === 0}
+                      onChange={(e) => setAutoPickDates((p) => (e.target.checked ? [...p, d.date] : p.filter((x) => x !== d.date)))}
+                    />
+                  )}
+                  <b>{d.date}</b>
+                  <Tag color={sm.color} style={{ margin: 0 }}>{sm.text}</Tag>
+                  {d.existing_project_id ? (
+                    <Tag color="blue" style={{ margin: 0 }}>
+                      已建 #{d.existing_project_id}（{d.existing_project_tasks} 任务{d.missing_in_project > 0 ? ` · 差 ${d.missing_in_project}` : ""}）
+                    </Tag>
+                  ) : (
+                    <Tag style={{ margin: 0 }}>未建项目</Tag>
+                  )}
+                  {d.prelabel_status === "running" && <Tag color="processing" style={{ margin: 0 }}>AI 预标中</Tag>}
+                  <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                    NAS {d.nas_csv_files} CSV · 库 {d.db_samples_count} 样本 · {d.reason}
+                  </Typography.Text>
+                </Space>
+                {pickable && (
+                  <Space size={4} style={{ flex: "none" }}>
+                    <Button
+                      size="small"
+                      type={d.ready ? "primary" : "default"}
+                      disabled={!d.ready || (!!d.existing_project_id && d.missing_in_project === 0) || !!autoDailyRunning}
+                      loading={busy}
+                      onClick={() => void doRunAutoDaily([d.date])}
+                    >
+                      {d.existing_project_id ? "补入并跑 AI" : "建项并跑 AI"}
+                    </Button>
+                    {!d.ready && d.stage !== "recording" && !d.existing_project_id && (
+                      <Popconfirm
+                        title={`${d.date} 的 NAS 还没确认传完，确定强制建项？`}
+                        description="没传完的文件后面传完会自动补入项目并补跑 AI（开了「补传自动补入」时）"
+                        onConfirm={() => void doRunAutoDaily([d.date], true)}
+                      >
+                        <Button size="small" danger type="link" disabled={!!autoDailyRunning}>强制</Button>
+                      </Popconfirm>
+                    )}
+                  </Space>
+                )}
+              </div>
+            );
+          };
+          const pickableDays = autoDaily.recent_days;
+          return (
+            <Space direction="vertical" size={12} style={{ width: "100%" }}>
+              <Alert
+                type={cfg.enabled ? "success" : "warning"}
+                showIcon
+                message={
+                  <Space wrap>
+                    <Switch checked={cfg.enabled} onChange={(v) => void patchAutoDaily({ enabled: v })} />
+                    <b>{cfg.enabled ? "自动建项已开启" : "自动建项已关闭"}</b>
+                    <span style={{ fontSize: 12 }}>
+                      每天 {String(cfg.earliest_hour).padStart(2, "0")}:{String(cfg.earliest_minute).padStart(2, "0")} 起每 5 分钟检查；前一天的数据
+                      <b>全部采集机字节校验通过 + 无传输中任务 + 目录静默 {cfg.quiet_minutes} 分钟</b> 后才自动建项目并跑 AI
+                    </span>
+                  </Space>
+                }
+                description={cfg.last_message ? <span style={{ fontSize: 12 }}>最近（{cfg.last_check_at}）：{cfg.last_message}</span> : undefined}
+              />
+              <div style={{ display: "grid", gridTemplateColumns: "110px 1fr", gap: "8px 12px", alignItems: "center", fontSize: 13 }}>
+                <span>主模型</span>
+                <Select
+                  {...INFER_SELECT_PROPS}
+                  style={{ width: "100%" }}
+                  value={cfg.primary_mode}
+                  options={inferOptions}
+                  onChange={(v) => void patchAutoDaily({ primary_mode: String(v) })}
+                />
+                <span>辅补漏</span>
+                <Select
+                  {...INFER_SELECT_PROPS}
+                  mode="multiple"
+                  style={{ width: "100%" }}
+                  value={cfg.aux_modes}
+                  options={inferOptions}
+                  optionFilterProp="label"
+                  onChange={(v: string[]) => void patchAutoDaily({ aux_modes: v })}
+                />
+                <span>标签模板</span>
+                <Select
+                  allowClear
+                  style={{ width: "100%" }}
+                  value={cfg.template_id ?? undefined}
+                  options={templates?.map((t) => ({ value: t.id, label: `${t.name}（${t.items.length} 个标签）` }))}
+                  onChange={(v) => void patchAutoDaily(v == null ? { clear_template: true } : { template_id: Number(v) })}
+                />
+                <span>指派给</span>
+                <Select
+                  allowClear
+                  placeholder="留空进公共池"
+                  style={{ width: "100%" }}
+                  value={cfg.assigned_to ?? undefined}
+                  options={users?.filter((u) => u.is_active).map((u) => ({ value: u.id, label: u.display_name || u.username }))}
+                  onChange={(v) => void patchAutoDaily(v == null ? { clear_assigned_to: true } : { assigned_to: Number(v) })}
+                />
+                <span>其他</span>
+                <Space wrap size={12}>
+                  <span>
+                    最早{" "}
+                    <InputNumber size="small" min={0} max={23} value={cfg.earliest_hour} style={{ width: 60 }}
+                      onChange={(v) => v != null && void patchAutoDaily({ earliest_hour: Number(v) })} /> 点起检查
+                  </span>
+                  <span>
+                    静默{" "}
+                    <InputNumber size="small" min={0} max={60} value={cfg.quiet_minutes} style={{ width: 60 }}
+                      onChange={(v) => v != null && void patchAutoDaily({ quiet_minutes: Number(v) })} /> 分钟
+                  </span>
+                  <Checkbox checked={cfg.require_all_sites} onChange={(e) => void patchAutoDaily({ require_all_sites: e.target.checked })}>
+                    必须博朗旺1/2 + 影棚都传完
+                  </Checkbox>
+                  <Checkbox checked={cfg.auto_supplement} onChange={(e) => void patchAutoDaily({ auto_supplement: e.target.checked })}>
+                    后续补传自动补入并补跑 AI
+                  </Checkbox>
+                  <span>
+                    自动起始日{" "}
+                    <DatePicker size="small" allowClear={false} value={cfg.auto_from_date ? dayjs(cfg.auto_from_date) : null}
+                      onChange={(v) => v && void patchAutoDaily({ auto_from_date: v.format("YYYY-MM-DD") })} />
+                  </span>
+                </Space>
+              </div>
+              <div>
+                <Typography.Text strong>今天 / 昨天</Typography.Text>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6 }}>
+                  {dayRow(autoDaily.today, false)}
+                </div>
+              </div>
+              <div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <Typography.Text strong>最近日期（可勾选批量建项）</Typography.Text>
+                  <Space size={6}>
+                    <Button size="small" onClick={() => setAutoPickDates(pickableDays.filter((d) => d.ready && !d.existing_project_id).map((d) => d.date))}>
+                      勾选全部已传完未建的
+                    </Button>
+                    <Button size="small" type="primary" disabled={!autoPickDates.length || !!autoDailyRunning}
+                      loading={!!autoDailyRunning && autoDailyRunning !== "auto" && autoPickDates.length > 1}
+                      onClick={() => void doRunAutoDaily(autoPickDates)}>
+                      建项并跑 AI（{autoPickDates.length} 天）
+                    </Button>
+                    <Button size="small" icon={<span>↻</span>} loading={autoDailyLoading} onClick={() => void loadAutoDaily()} />
+                  </Space>
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6, maxHeight: 360, overflowY: "auto" }}>
+                  {pickableDays.map((d) => dayRow(d, true))}
+                </div>
+              </div>
+              {cfg.history?.length > 0 && (
+                <div>
+                  <Typography.Text strong style={{ fontSize: 12 }}>自动建项记录</Typography.Text>
+                  <div style={{ fontSize: 12, color: "var(--sl-text2)", marginTop: 4, maxHeight: 120, overflowY: "auto" }}>
+                    {cfg.history.slice(0, 10).map((h, i) => (
+                      <div key={i}>
+                        {h.at} · {h.date} · {h.action === "created" ? "新建" : "补入"} #{h.project_id}（{h.tasks} 任务）· {h.trigger === "schedule" ? "自动" : "手动"}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </Space>
+          );
+        })()}
       </Modal>
 
       <Modal

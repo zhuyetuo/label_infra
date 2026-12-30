@@ -55,6 +55,158 @@ async def list_days(limit: int = Query(365, ge=1, le=500), model: str = Query("v
     return ok(await svc.list_available_days(db, limit=limit, model=model))
 
 
+class ImuBindingUpdateIn(BaseModel):
+    date: str
+    site: str
+    imu: str
+    dog_id: int | None = None
+    reset_default: bool = False
+    regenerate: bool = True
+    model: str = "srv:edge_m2m_16s_3ax_ssl_best@viterbi_strict"
+    gap_mode: str = Field("bridge_short", pattern="^(strict|bridge_short|smooth_demo)$")
+    slice_checkpoints: bool = True
+
+
+@router.get("/imu-bindings")
+async def get_imu_bindings(
+    date: str = Query(...),
+    site: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+):
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", date or ""):
+        raise HTTPException(status_code=400, detail="非法日期格式")
+    return ok(await svc.get_day_imu_bindings_detail(db, date, site))
+
+
+@router.post("/imu-bindings")
+async def update_imu_binding(
+    body: ImuBindingUpdateIn,
+    db: AsyncSession = Depends(get_db),
+    user=Depends(require_role(UserRole.admin, UserRole.super_admin)),
+):
+    import asyncio
+    from datetime import date as _date_cls
+    from sqlalchemy import or_, select, update
+    from app.models.dog import Dog
+    from app.models.sample import Sample
+
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", body.date or ""):
+        raise HTTPException(status_code=400, detail="非法日期格式")
+    imu_u = (body.imu or "").strip().upper()
+    if not re.match(r"^IMU\d+$", imu_u):
+        raise HTTPException(status_code=400, detail=f"非法项圈编号: {body.imu}")
+
+    dog_obj = None
+    if not body.reset_default and body.dog_id is not None:
+        dog_obj = await db.get(Dog, body.dog_id)
+        if dog_obj is None:
+            raise HTTPException(status_code=400, detail="指定的狗狗不存在")
+
+    actor = getattr(user, "username", None) or getattr(user, "name", None) or "admin"
+    target_unbound = (not body.reset_default) and (body.dog_id is None)
+    target_dog_name = (dog_obj.name or "").strip() if dog_obj else None
+
+    await asyncio.to_thread(
+        svc.save_imu_override_sync,
+        body.date,
+        body.site,
+        imu_u,
+        dog_id=dog_obj.id if dog_obj else None,
+        dog_name=target_dog_name,
+        unbound=target_unbound,
+        reset_default=body.reset_default,
+        updated_by=str(actor),
+    )
+
+    # 同步更新 samples 表中该日该场地该项圈的所有样本，保持与「样本」列表页 100% 一致
+    dt_obj = _date_cls.fromisoformat(body.date)
+    dpaths = svc._day_dirs_for(body.date, body.site)
+    conds = [Sample.session_date == dt_obj]
+    for dp in dpaths:
+        pref = f"data_raw/{dp.name}/%"
+        conds.append(Sample.imu_csv_path.like(pref))
+        conds.append(Sample.video_cam1_path.like(pref))
+    cand_rows = (await db.execute(
+        select(Sample.id, Sample.sample_code, Sample.session_date, Sample.video_cam1_path, Sample.imu_csv_path)
+        .where(or_(*conds))
+    )).all()
+    matched_sample_ids = [
+        sid
+        for sid, scode, sdate, cam1, csvp in cand_rows
+        if svc.extract_sample_date_site_imu(scode, sdate, cam1, csvp) == (body.date, body.site, imu_u)
+    ]
+    sample_dog_val = dog_obj.id if dog_obj else None
+    if matched_sample_ids:
+        await db.execute(
+            update(Sample).where(Sample.id.in_(matched_sample_ids)).values(dog_id=sample_dog_val)
+        )
+        await db.commit()
+
+    # 若当日已有人工复核条目且 source_imu == imu_u，同步迁移复核记录归属的 dog_name，不丢复核工作
+    await asyncio.to_thread(svc.invalidate_day_delivery_caches, body.date, body.site)
+    _ITCH_ANALYTICS_CACHE.clear()
+
+    detail = await svc.get_day_imu_bindings_detail(db, body.date, body.site)
+    resolved_item = next((it for it in detail["items"] if it["imu"] == imu_u), None)
+    new_display_dog = (resolved_item or {}).get("display_name") or (target_dog_name or f"未关联·{imu_u}")
+
+    def _migrate_reviews_for_imu() -> int:
+        fp = REVIEWS_DIR / f"{body.date}.json"
+        if not fp.is_file():
+            return 0
+        moved = 0
+
+        def _mut(cur: dict):
+            nonlocal moved
+            items: dict = cur.get("items") or {}
+            to_add: dict[str, dict] = {}
+            to_del: list[str] = []
+            for k, v in list(items.items()):
+                if not isinstance(v, dict):
+                    continue
+                if v.get("site") == body.site and str(v.get("source_imu") or "").upper() == imu_u and v.get("dog_name") != new_display_dog:
+                    nv = dict(v)
+                    ts_i = int(round(float(nv.get("start_ts") or 0)))
+                    cls_i = int(nv.get("pred_class_id") if nv.get("pred_class_id") is not None else 3)
+                    nk = f"{body.site}::{new_display_dog}::{cls_i}::{ts_i}"
+                    nv["dog_name"] = new_display_dog
+                    nv["key"] = nk
+                    to_del.append(k)
+                    to_add[nk] = nv
+                    moved += 1
+            for k in to_del:
+                items.pop(k, None)
+            items.update(to_add)
+
+        _mutate_date_reviews_sync(body.date, _mut)
+        return moved
+
+    migrated_reviews = await asyncio.to_thread(_migrate_reviews_for_imu)
+
+    delivery = None
+    if body.regenerate:
+        try:
+            delivery = await svc.generate_delivery(
+                db=db,
+                date_str=body.date,
+                site=body.site,
+                model=body.model,
+                gap_mode=body.gap_mode,
+                slice_checkpoints=body.slice_checkpoints,
+                force=True,
+            )
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"关联已保存，但重算当日交付数据失败：{e}")
+
+    return ok({
+        "bindings": detail,
+        "updated_samples": len(matched_sample_ids),
+        "migrated_reviews": migrated_reviews,
+        "resolved_dog_name": new_display_dog,
+        "delivery": delivery,
+    })
+
+
 @router.post("/generate")
 async def generate(body: GenerateIn, db: AsyncSession = Depends(get_db)):
     try:
@@ -2215,7 +2367,7 @@ def _compute_itch_analytics_sync(model: str, gap_mode: str = "bridge_short", sli
             day_start_ts = 0.0
         for dog in (dp.get("dogs") or []):
             dn = str(dog.get("dog_name") or "").strip()
-            if not dn:
+            if not dn or svc.is_unbound_dog_name(dn):
                 continue
             d_site = str(dog.get("site") or site)
             summ = dog.get("summary") or {}
@@ -2653,13 +2805,21 @@ async def _refresh_itch_analytics_bg(ck: tuple[str, str, bool]) -> None:
         _ITCH_ANALYTICS_REFRESHING.discard(ck)
 
 
+_ITCH_ANALYTICS_EPOCH: int = -1
+
+
 @router.get("/itch-analytics")
 async def get_itch_analytics(
     model: str = Query("srv:edge_m2m_16s_3ax_ssl_best@viterbi_strict"),
     gap_mode: str = Query("bridge_short"),
     slice_checkpoints: bool = Query(True),
 ):
+    global _ITCH_ANALYTICS_EPOCH
     import asyncio, time as _t
+    cur_ep = svc.get_binding_epoch()
+    if cur_ep != _ITCH_ANALYTICS_EPOCH:
+        _ITCH_ANALYTICS_EPOCH = cur_ep
+        _ITCH_ANALYTICS_CACHE.clear()
     ck = (model, gap_mode, bool(slice_checkpoints))
     now_m = _t.monotonic()
     hit = _ITCH_ANALYTICS_CACHE.get(ck)

@@ -39,16 +39,17 @@ export function imuColor(imu: string): string {
   const n = parseInt((imu || "").replace(/\D/g, ""), 10);
   return Number.isFinite(n) ? IMU_PALETTE[n % IMU_PALETTE.length] : "#8c8c8c";
 }
-export function ImuTag({ imu }: { imu: string }) {
+export function ImuTag({ imu, interactive }: { imu: string; interactive?: boolean }) {
   const c = imuColor(imu);
   return (
     <span
       style={{
         display: "inline-block", padding: "0 8px", marginRight: 6, lineHeight: "20px", fontSize: 12, fontWeight: 600,
         color: c, border: `1.5px solid ${c}`, background: c + "22", borderRadius: 4, whiteSpace: "nowrap",
+        cursor: interactive ? "pointer" : undefined,
       }}
     >
-      ● {imu || "?"}
+      ● {imu || "?"}{interactive ? " ▾" : ""}
     </span>
   );
 }
@@ -57,6 +58,7 @@ export interface DeliveryImuWaveProps {
   date: string;
   site: string;
   imu: string;
+  imuNode?: React.ReactNode;
   /** 波形窗口（unix 秒） */
   winStartTs: number;
   winEndTs: number;
@@ -340,7 +342,7 @@ export default function DeliveryImuWave(p: DeliveryImuWaveProps) {
     <div style={{ marginTop: 5 }}>
       <Space size={12} style={{ marginBottom: 2 }}>
         <span style={{ fontSize: 12 }}>
-          <ImuTag imu={p.imu} />
+          {p.imuNode ?? <ImuTag imu={p.imu} />}
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
             波形（0s = 事件开始，按住拖动黄色播放头可跳转）
           </Typography.Text>

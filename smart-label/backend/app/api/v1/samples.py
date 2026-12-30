@@ -275,6 +275,53 @@ async def set_sensitive_bulk(body: SampleSensitiveBulk, db: AsyncSession = Depen
     return ok({"updated": result.rowcount or 0})
 
 
+async def _sync_app_delivery_for_samples(
+    db: AsyncSession,
+    sample_ids: list[int],
+    dog: Dog | None,
+    *,
+    reset_default: bool = False,
+) -> None:
+    """当在「样本」页或工作台修改样本关联狗狗时，同步刷新 App 数据交付按日项圈关联与缓存。"""
+    if not sample_ids:
+        return
+    from app.services import app_delivery_service as ad_svc
+
+    rows = (await db.execute(
+        select(Sample.sample_code, Sample.session_date, Sample.video_cam1_path, Sample.imu_csv_path)
+        .where(Sample.id.in_(sample_ids))
+    )).all()
+    groups: set[tuple[str, str, str]] = set()
+    for scode, sdate, cam1, csvp in rows:
+        d_iso, site, imu_u = ad_svc.extract_sample_date_site_imu(scode, sdate, cam1, csvp)
+        if d_iso and site and imu_u:
+            groups.add((d_iso, site, imu_u))
+    if not groups:
+        return
+    dog_id = dog.id if dog else None
+    dog_name = (dog.name or "").strip() if dog else None
+    unbound = (dog is None) and (not reset_default)
+
+    def _apply_sync() -> None:
+        affected_days: set[tuple[str, str]] = set()
+        for d_iso, site, imu_u in groups:
+            ad_svc.save_imu_override_sync(
+                d_iso,
+                site,
+                imu_u,
+                dog_id=dog_id,
+                dog_name=dog_name,
+                unbound=unbound,
+                reset_default=reset_default,
+                updated_by="samples_page",
+            )
+            affected_days.add((d_iso, site))
+        for d_iso, site in affected_days:
+            ad_svc.invalidate_day_delivery_caches(d_iso, site)
+
+    await asyncio.to_thread(_apply_sync)
+
+
 @router.patch("/dog")
 async def set_dog_bulk(body: SampleDogBulk, db: AsyncSession = Depends(get_db)):
     """
@@ -289,12 +336,16 @@ async def set_dog_bulk(body: SampleDogBulk, db: AsyncSession = Depends(get_db)):
     """
     if not body.sample_ids:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "没有选中任何样本")
-    if body.dog_id is not None and await db.get(Dog, body.dog_id) is None:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "狗不存在")
+    dog = None
+    if body.dog_id is not None:
+        dog = await db.get(Dog, body.dog_id)
+        if dog is None:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "狗不存在")
     result = await db.execute(
         update(Sample).where(Sample.id.in_(body.sample_ids)).values(dog_id=body.dog_id)
     )
     await db.commit()
+    await _sync_app_delivery_for_samples(db, list(body.sample_ids), dog, reset_default=False)
     return ok({"updated": result.rowcount or 0})
 
 
@@ -329,6 +380,7 @@ async def pick_dog(sample_id: int, body: SampleDogPick, db: AsyncSession = Depen
                if dog_name_service.imu_of(code) == imu and site_layout.site_of(code, cam1, csv) == site] or ids
     await db.execute(update(Sample).where(Sample.id.in_(ids)).values(dog_id=body.dog_id))
     await db.commit()
+    await _sync_app_delivery_for_samples(db, ids, dog, reset_default=(body.dog_id is None))
     label = dog_name_service.dog_label_of(
         sample.sample_code, (dog.name or "").strip() if dog else None,
         await dog_name_service.imu_dog_map(), await dog_name_service.site_imu_dog_map(), sample.video_cam1_path)

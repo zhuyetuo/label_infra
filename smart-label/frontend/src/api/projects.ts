@@ -403,6 +403,66 @@ export const syncAndPrelabelProject = (projectId: number, overwriteAi = false) =
     { overwrite_ai: overwriteAi },
   );
 
+export interface AutoDailyDayInfo {
+  date: string;
+  ready: boolean;
+  stage: "recording" | "transferring" | "collector_offline" | "unsynced" | "settling" | "ready";
+  reason: string;
+  scan_age_s: number;
+  collectors: { collector_id: string; day_dir: string; keep_files: number; synced_files: number; missing_files: number; mismatch_files: number; nas_status: string }[];
+  active_jobs: { collector_id: string; action: string; status: string; percent: number; copied_files: number; need_files: number; message: string }[];
+  nas_dirs: string[];
+  nas_csv_files: number;
+  nas_mp4_files: number;
+  nas_temp_files: number;
+  quiet_sec: number;
+  db_samples_count: number;
+  existing_project_id: number | null;
+  existing_project_tasks: number;
+  missing_in_project: number;
+  prelabel_status: string;
+}
+
+export interface AutoDailyConfig {
+  enabled: boolean;
+  primary_mode: string;
+  aux_modes: string[];
+  template_id: number | null;
+  assigned_to: number | null;
+  earliest_hour: number;
+  earliest_minute: number;
+  quiet_minutes: number;
+  require_all_sites: boolean;
+  auto_supplement: boolean;
+  auto_from_date: string;
+  running: boolean;
+  last_check_at: string;
+  last_status: string;
+  last_target_date: string;
+  last_message: string;
+  history: { at: string; date: string; action: string; project_id: number; tasks: number; primary_mode: string; aux_modes: string[]; trigger: string }[];
+}
+
+export interface AutoDailyDashboard {
+  config: AutoDailyConfig;
+  today: AutoDailyDayInfo;
+  yesterday: AutoDailyDayInfo;
+  recent_days: AutoDailyDayInfo[];
+}
+
+export const getAutoDailyProject = () =>
+  request.get<never, AutoDailyDashboard>("/projects/auto-daily", { silent: true, timeout: 60000 } as never);
+
+export const updateAutoDailyProject = (patch: Partial<AutoDailyConfig> & { clear_template?: boolean; clear_assigned_to?: boolean }) =>
+  request.post<never, AutoDailyDashboard>("/projects/auto-daily", patch, { timeout: 60000 } as never);
+
+export const runAutoDailyProject = (dates?: string[], forceIgnoreNas = false) =>
+  request.post<never, { started: boolean; message?: string; results: { date: string; action: string; project_id?: number; tasks_added?: number; reason: string }[]; dashboard: AutoDailyDashboard }>(
+    "/projects/auto-daily/run",
+    { dates, force_ignore_nas: forceIgnoreNas, trigger: "manual" },
+    { timeout: 600000 } as never,
+  );
+
 export interface AllProjectsJobsStatus {
   prelabel: Record<string, PrelabelProgress>;
   seek: Record<string, VisionSeekProgress>;

@@ -264,8 +264,404 @@ _threading.Thread(target=_warm_imu_scan, name="app-delivery-warm", daemon=True).
 
 _RAW_SCAN_CACHE: dict[int, tuple[float, Any]] = {}
 
+# ── 按天 (date, site, IMU) ↔ 狗狗 双向关联同步（优先顺序：手动指定/解除 > 样本列表已关联 > 早期影棚4项圈默认 > 狗档案默认） ──
+IMU_OVERRIDES_FILE = CACHE_DIR / "imu_dog_overrides.json"
+BINDING_EPOCH_FILE = CACHE_DIR / ".binding_epoch"
+_IMU_OVERRIDES_LOCK = _threading.Lock()
+_IMU_OVERRIDES_MEM: tuple[int, dict[str, dict[str, Any]]] = (-1, {})
+_SAMPLES_IMU_BIND_CACHE: dict[str, Any] = {"at": 0.0, "epoch": -1, "map": {}, "dogs": {}}
+_LAST_SEEN_EPOCH: int = -1
+
+# 2026-09-13 之前公司影棚为单狗单项圈（IMU1..4 分别戴在 4 只狗身上，视频 OSD 实印 [Bibi/imu1] [Bali/imu2] [lulu/imu3] [Xima/imu4]）；
+# 2026-09-13 起升级为每狗双项圈轮换（IMU1..8）。若当天样本表或手动关联指定了别的狗，则优先按指定/样本表走。
+_LEGACY_YINGPENG_4IMU_CUTOFF = "2026-09-13"
+_LEGACY_YINGPENG_4IMU_MAP: dict[str, str] = {
+    "IMU1": "bibi",
+    "IMU2": "巴利",
+    "IMU3": "lulu",
+    "IMU4": "小满",
+}
+_UNBOUND_DOG_RE = re.compile(r"^(?:未关联|IMU\d+$)", re.IGNORECASE)
+_SAMPLE_CODE_IMU_RE = re.compile(r"(?:^|_)(imu\d+)(?:_|$|\.)", re.IGNORECASE)
+_SAMPLE_PATH_IMU_RE = re.compile(r"_(imu\d+)_", re.IGNORECASE)
+_SAMPLE_PATH_DIR_RE = re.compile(r"data_raw/([^/]+)/")
+_SAMPLE_ANY_DATE_RE = re.compile(r"(202\d)[-_]?(0[1-9]|1[0-2])[-_]?(0[1-9]|[12]\d|3[01])")
+
+
+def is_unbound_dog_name(dog_name: str | None) -> bool:
+    dn = (dog_name or "").strip()
+    return not dn or bool(_UNBOUND_DOG_RE.match(dn))
+
+
+def get_binding_epoch() -> int:
+    try:
+        return BINDING_EPOCH_FILE.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _check_binding_epoch() -> None:
+    global _LAST_SEEN_EPOCH
+    ep = get_binding_epoch()
+    if ep != _LAST_SEEN_EPOCH:
+        _LAST_SEEN_EPOCH = ep
+        _DAYS_LIST_CACHE.clear()
+        _RAW_SCAN_CACHE.clear()
+        _DELIVERY_MEM_CACHE.clear()
+        _SAMPLES_IMU_BIND_CACHE["at"] = 0.0
+
+
+def bump_binding_epoch() -> int:
+    global _LAST_SEEN_EPOCH
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = BINDING_EPOCH_FILE.with_suffix(f".tmp.{os.getpid()}")
+        tmp.write_text(str(time.time_ns()), encoding="utf-8")
+        os.replace(tmp, BINDING_EPOCH_FILE)
+    except OSError:
+        pass
+    ep = get_binding_epoch()
+    _LAST_SEEN_EPOCH = ep
+    _DAYS_LIST_CACHE.clear()
+    _RAW_SCAN_CACHE.clear()
+    _DELIVERY_MEM_CACHE.clear()
+    _SAMPLES_IMU_BIND_CACHE["at"] = 0.0
+    return ep
+
+
+def load_imu_overrides_sync() -> dict[str, dict[str, Any]]:
+    global _IMU_OVERRIDES_MEM
+    try:
+        mt = IMU_OVERRIDES_FILE.stat().st_mtime_ns
+    except OSError:
+        return {}
+    if _IMU_OVERRIDES_MEM[0] == mt:
+        return _IMU_OVERRIDES_MEM[1]
+    try:
+        raw = json.loads(IMU_OVERRIDES_FILE.read_text(encoding="utf-8"))
+        data = raw if isinstance(raw, dict) else {}
+    except Exception:
+        data = {}
+    _IMU_OVERRIDES_MEM = (mt, data)
+    return data
+
+
+def save_imu_override_sync(
+    date_str: str,
+    site: str,
+    imu_id: str,
+    *,
+    dog_id: int | None = None,
+    dog_name: str | None = None,
+    unbound: bool = False,
+    reset_default: bool = False,
+    updated_by: str = "",
+) -> dict[str, Any] | None:
+    global _IMU_OVERRIDES_MEM
+    imu_u = imu_id.strip().upper()
+    if not imu_u.startswith("IMU"):
+        imu_u = f"IMU{imu_u}"
+    key = f"{date_str}|{site}|{imu_u}"
+    with _IMU_OVERRIDES_LOCK:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        cur = dict(load_imu_overrides_sync())
+        if reset_default:
+            cur.pop(key, None)
+            entry = None
+        else:
+            entry = {
+                "date": date_str,
+                "site": site,
+                "imu": imu_u,
+                "dog_id": None if unbound else dog_id,
+                "dog_name": None if unbound else (dog_name or None),
+                "unbound": bool(unbound),
+                "updated_by": updated_by,
+                "updated_at": datetime.now(TZ_CN).strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            cur[key] = entry
+        tmp = IMU_OVERRIDES_FILE.with_suffix(f".tmp.{os.getpid()}.{time.time_ns()}")
+        tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, IMU_OVERRIDES_FILE)
+        try:
+            _IMU_OVERRIDES_MEM = (IMU_OVERRIDES_FILE.stat().st_mtime_ns, cur)
+        except OSError:
+            _IMU_OVERRIDES_MEM = (-1, cur)
+    return entry
+
+
+def extract_sample_date_site_imu(
+    sample_code: str | None,
+    session_date: Any,
+    video_cam1_path: str | None,
+    imu_csv_path: str | None,
+) -> tuple[str | None, str | None, str | None]:
+    from app.services import site_layout
+
+    p = imu_csv_path or video_cam1_path or ""
+    d_iso: str | None = None
+    if session_date is not None:
+        d_iso = session_date.isoformat() if hasattr(session_date, "isoformat") else str(session_date)[:10]
+    if not d_iso:
+        for s in (sample_code, p):
+            if s:
+                md = _SAMPLE_ANY_DATE_RE.search(s)
+                if md:
+                    d_iso = f"{md.group(1)}-{md.group(2)}-{md.group(3)}"
+                    break
+
+    m_imu = _SAMPLE_CODE_IMU_RE.search(sample_code or "") or _SAMPLE_PATH_IMU_RE.search(p)
+    imu_u = m_imu.group(1).upper() if m_imu else None
+
+    site: str | None = None
+    m_dir = _SAMPLE_PATH_DIR_RE.search(p)
+    if m_dir:
+        dname = m_dir.group(1)
+        if dname == "_merged_hourly":
+            m_sub = re.search(r"_merged_hourly/\d{4}-\d{2}-\d{2}_([A-Za-z0-9_-]+)/", p)
+            if m_sub:
+                site = m_sub.group(1).lower()
+        else:
+            parsed = _parse_dir_dates_site(dname)
+            if parsed:
+                site = parsed[1]
+    if not site:
+        site = site_layout.site_of(sample_code, video_cam1_path, imu_csv_path)
+    return d_iso, site, imu_u
+
+
+async def get_samples_imu_bindings(
+    db: AsyncSession,
+) -> tuple[dict[tuple[str, str, str], tuple[int, str, int]], dict[int, dict[str, Any]]]:
+    """返回 ((date_iso, site, imu_u) -> (majority_dog_id, dog_name, bound_cnt), dogs_by_id)。"""
+    _check_binding_epoch()
+    now = time.time()
+    ep = get_binding_epoch()
+    if (
+        _SAMPLES_IMU_BIND_CACHE["epoch"] == ep
+        and (now - float(_SAMPLES_IMU_BIND_CACHE["at"])) < 15.0
+        and _SAMPLES_IMU_BIND_CACHE["dogs"]
+    ):
+        return _SAMPLES_IMU_BIND_CACHE["map"], _SAMPLES_IMU_BIND_CACHE["dogs"]
+
+    from collections import defaultdict
+    from sqlalchemy import text as _sql_text
+    from app.services import site_layout
+
+    dog_rows = (await db.execute(_sql_text(
+        "SELECT id, dog_code, name, imu, site, imu_start_date, imu_end_date FROM dogs ORDER BY id"
+    ))).fetchall()
+    dogs_by_id: dict[int, dict[str, Any]] = {}
+    for r in dog_rows:
+        m = r._mapping
+        did = int(m["id"])
+        nm = (m["name"] or "").strip()
+        sk = site_layout.site_key_of_name(m["site"])
+        dogs_by_id[did] = {
+            "id": did,
+            "dog_code": m["dog_code"] or str(did),
+            "name": nm,
+            "imu": m["imu"] or "",
+            "site_name": m["site"] or "",
+            "site_key": sk or "",
+        }
+
+    s_rows = (await db.execute(_sql_text(
+        "SELECT sample_code, session_date, video_cam1_path, imu_csv_path, dog_id FROM samples WHERE dog_id IS NOT NULL"
+    ))).fetchall()
+    counts: dict[tuple[str, str, str], dict[int, int]] = defaultdict(lambda: defaultdict(int))
+    for r in s_rows:
+        did = int(r.dog_id)
+        if did not in dogs_by_id:
+            continue
+        d_iso, site, imu_u = extract_sample_date_site_imu(
+            r.sample_code, r.session_date, r.video_cam1_path, r.imu_csv_path
+        )
+        if d_iso and site and imu_u:
+            counts[(d_iso, site, imu_u)][did] += 1
+
+    bind_map: dict[tuple[str, str, str], tuple[int, str, int]] = {}
+    for k, dcnts in counts.items():
+        best_did, best_cnt = max(dcnts.items(), key=lambda kv: (kv[1], -kv[0]))
+        bind_map[k] = (best_did, dogs_by_id[best_did]["name"], best_cnt)
+
+    _SAMPLES_IMU_BIND_CACHE.update({
+        "at": time.time(),
+        "epoch": ep,
+        "map": bind_map,
+        "dogs": dogs_by_id,
+    })
+    return bind_map, dogs_by_id
+
+
+def _find_dog_id_by_name(dogs_by_id: dict[int, dict[str, Any]], site: str, dog_name: str) -> int | None:
+    for did, info in dogs_by_id.items():
+        if info["name"] == dog_name and info["site_key"] == site:
+            return did
+    for did, info in dogs_by_id.items():
+        if info["name"] == dog_name:
+            return did
+    return None
+
+
+def resolve_imu_dog_name(
+    date_str: str,
+    site: str,
+    imu_id: str,
+    idx: Any,
+    samples_map: dict[tuple[str, str, str], tuple[int, str, int]],
+    overrides_map: dict[str, dict[str, Any]],
+    dogs_by_id: dict[int, dict[str, Any]],
+) -> tuple[str, str, int | None]:
+    """解析某天某场地某个项圈归属哪只狗 -> (dog_name, source, dog_id)。
+    source 取值: 'override' | 'unbound' | 'samples' | 'legacy_default' | 'profile_default'
+    """
+    imu_u = imu_id.strip().upper()
+    ov = overrides_map.get(f"{date_str}|{site}|{imu_u}")
+    if ov:
+        if ov.get("unbound"):
+            return (f"未关联·{imu_u}", "unbound", None)
+        did = ov.get("dog_id")
+        if isinstance(did, int) and did in dogs_by_id and dogs_by_id[did]["name"]:
+            return (dogs_by_id[did]["name"], "override", did)
+        ov_name = str(ov.get("dog_name") or "").strip()
+        if ov_name:
+            return (ov_name, "override", _find_dog_id_by_name(dogs_by_id, site, ov_name))
+
+    sb = samples_map.get((date_str, site, imu_u))
+    if sb:
+        did, dname, _cnt = sb
+        real_name = dogs_by_id.get(did, {}).get("name") or dname
+        if real_name:
+            return (real_name, "samples", did)
+
+    if site == "yingpeng" and date_str < _LEGACY_YINGPENG_4IMU_CUTOFF and imu_u in _LEGACY_YINGPENG_4IMU_MAP:
+        dname = _LEGACY_YINGPENG_4IMU_MAP[imu_u]
+        return (dname, "legacy_default", _find_dog_id_by_name(dogs_by_id, site, dname))
+
+    dname = idx.name(imu_u, site=site, date_str=date_str)
+    if dname:
+        return (dname, "profile_default", _find_dog_id_by_name(dogs_by_id, site, dname))
+    return (f"未关联·{imu_u}", "unbound", None)
+
+
+def resolve_default_imu_dog(
+    date_str: str,
+    site: str,
+    imu_id: str,
+    idx: Any,
+    dogs_by_id: dict[int, dict[str, Any]],
+) -> tuple[str | None, int | None]:
+    """仅看默认规则（早期影棚4项圈 + 狗档案默认），用于在 UI 中提示默认归属。"""
+    imu_u = imu_id.strip().upper()
+    if site == "yingpeng" and date_str < _LEGACY_YINGPENG_4IMU_CUTOFF and imu_u in _LEGACY_YINGPENG_4IMU_MAP:
+        dn = _LEGACY_YINGPENG_4IMU_MAP[imu_u]
+        return dn, _find_dog_id_by_name(dogs_by_id, site, dn)
+    dn = idx.name(imu_u, site=site, date_str=date_str)
+    if dn:
+        return dn, _find_dog_id_by_name(dogs_by_id, site, dn)
+    return None, None
+
+
+def invalidate_day_delivery_caches(date_str: str, site: str) -> int:
+    """删除某天某场地所有模型的交付缓存文件，并刷新跨进程绑定版本号与护理缓存。"""
+    removed = 0
+    for folder in (CACHE_DIR, CACHE_DIR / "dogs"):
+        if not folder.is_dir():
+            continue
+        try:
+            for p in folder.glob(f"{date_str}_{site}_*.json"):
+                try:
+                    p.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    bump_binding_epoch()
+    try:
+        from app.services.care_sequence_service import invalidate_care_cache
+        invalidate_care_cache()
+    except Exception:
+        pass
+    return removed
+
+
+async def get_day_imu_bindings_detail(db: AsyncSession, date_str: str, site: str) -> dict[str, Any]:
+    """查询某天某场地所有实际存在的项圈、当前关联狗狗、关联来源、样本表数量与候选狗狗列表。"""
+    from collections import Counter
+    from sqlalchemy import text as _sql_text
+
+    dpaths = _day_dirs_for(date_str, site)
+    idx = await dog_index(db)
+    samples_map, dogs_by_id = await get_samples_imu_bindings(db)
+    overrides_map = load_imu_overrides_sync()
+
+    csv_counts: Counter[str] = Counter()
+    for dpath in dpaths:
+        parsed_dir = _parse_dir_dates_site(dpath.name)
+        is_rng = bool(parsed_dir and parsed_dir[2])
+        for num in _imu_files_of(dpath, date_str, is_rng):
+            csv_counts[f"IMU{num}"] += 1
+
+    # 统计 samples 表中该日该场地各 IMU 的样本总数与已绑定数
+    sample_tot_by_imu: Counter[str] = Counter()
+    sample_bound_by_imu: dict[str, Counter[int]] = {}
+    s_rows = (await db.execute(
+        _sql_text("SELECT id, sample_code, session_date, video_cam1_path, imu_csv_path, dog_id FROM samples WHERE session_date = :dt"),
+        {"dt": date_str},
+    )).fetchall()
+    for r in s_rows:
+        d_iso, r_site, imu_u = extract_sample_date_site_imu(
+            r.sample_code, r.session_date, r.video_cam1_path, r.imu_csv_path
+        )
+        if d_iso == date_str and r_site == site and imu_u:
+            sample_tot_by_imu[imu_u] += 1
+            if r.dog_id is not None:
+                sample_bound_by_imu.setdefault(imu_u, Counter())[int(r.dog_id)] += 1
+
+    all_imus = sorted(
+        set(csv_counts.keys()) | set(sample_tot_by_imu.keys()),
+        key=lambda x: int(x[3:]) if x[3:].isdigit() else 999,
+    )
+    items: list[dict[str, Any]] = []
+    for imu_u in all_imus:
+        dog_name, src, dog_id = resolve_imu_dog_name(
+            date_str, site, imu_u, idx, samples_map, overrides_map, dogs_by_id
+        )
+        def_name, def_id = resolve_default_imu_dog(date_str, site, imu_u, idx, dogs_by_id)
+        bc = sample_bound_by_imu.get(imu_u) or Counter()
+        mixed = len(bc) > 1
+        items.append({
+            "imu": imu_u,
+            "csv_count": csv_counts.get(imu_u, 0),
+            "sample_count": sample_tot_by_imu.get(imu_u, 0),
+            "bound_sample_count": sum(bc.values()),
+            "mixed_samples": mixed,
+            "dog_id": dog_id,
+            "dog_name": None if src == "unbound" else dog_name,
+            "display_name": dog_name,
+            "unbound": src == "unbound",
+            "source": src,
+            "default_dog_id": def_id,
+            "default_dog_name": def_name,
+        })
+
+    # 候选狗：本场地优先，再排其他场地
+    cand_dogs = sorted(
+        dogs_by_id.values(),
+        key=lambda d: (0 if d["site_key"] == site else 1, d["id"]),
+    )
+    return {
+        "date": date_str,
+        "site": site,
+        "items": items,
+        "dogs": cand_dogs,
+    }
+
 
 async def list_available_days(db: AsyncSession, limit: int = 30, model: str = "v11_micro_kd61_b045") -> list[dict[str, Any]]:
+    _check_binding_epoch()
     _ck = (limit, model)
     _now = time.time()
     _hit = _DAYS_LIST_CACHE.get(_ck)
@@ -318,6 +714,8 @@ def _scan_raw_days_sync(limit: int) -> tuple[list[tuple[str, str, str, list[str]
 
 async def _list_available_days_uncached(db: AsyncSession, limit: int = 30, model: str = "v11_micro_kd61_b045") -> list[dict[str, Any]]:
     idx = await dog_index(db)
+    samples_bind_map, dogs_by_id = await get_samples_imu_bindings(db)
+    overrides_map = await asyncio.to_thread(load_imu_overrides_sync)
     _rnow = time.time()
     _rhit = _RAW_SCAN_CACHE.get(limit)
     if _rhit and (_rnow - _rhit[0]) < 120.0:
@@ -338,7 +736,9 @@ async def _list_available_days_uncached(db: AsyncSession, limit: int = 30, model
         for imu_num in imu_nums:
             csv_count += 1
             imu_id = f"IMU{imu_num}"
-            dog_name = idx.name(imu_id, site=site, date_str=date_iso) or imu_id
+            dog_name, _bsrc, _bdid = resolve_imu_dog_name(
+                date_iso, site, imu_id, idx, samples_bind_map, overrides_map, dogs_by_id
+            )
             dog_imus.setdefault(dog_name, set()).add(imu_id)
             dog_csvs[dog_name] = dog_csvs.get(dog_name, 0) + 1
         if csv_count == 0:
@@ -1071,6 +1471,8 @@ async def generate_delivery(
             pass
 
     idx = await dog_index(db)
+    samples_bind_map, dogs_by_id = await get_samples_imu_bindings(db)
+    overrides_map = await asyncio.to_thread(load_imu_overrides_sync)
     want_dogs = set(dog_names) if dog_names else None
 
     # 1. 收集当天所有目标狗及其 IMU CSV；已按狗缓存且非 force 的直接复用，避免重复推理
@@ -1088,7 +1490,9 @@ async def generate_delivery(
             if not im:
                 continue
             imu_id = f"IMU{im.group(1)}"
-            dog_name = idx.name(imu_id, site=site, date_str=date_str) or imu_id
+            dog_name, _bsrc, _bdid = resolve_imu_dog_name(
+                date_str, site, imu_id, idx, samples_bind_map, overrides_map, dogs_by_id
+            )
             if want_dogs and dog_name not in want_dogs:
                 continue
             dog_imus.setdefault(dog_name, set()).add(imu_id)

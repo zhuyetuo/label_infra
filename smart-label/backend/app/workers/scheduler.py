@@ -106,8 +106,9 @@ async def _warm_zero_signal_cache() -> None:
 
 
 async def _auto_daily_app_delivery_check() -> None:
-    """每日定时自动补跑前一天（最新完整日）的全部 App 交付模型（已缓存自动跳过）。"""
+    """每日定时自动补跑前一天（最新完整日）的全部 App 交付模型（严格等待 NAS 回传完备后再启动）。"""
     from app.services import app_delivery_service as ads
+    from app.services import auto_daily_project_service as adps
 
     try:
         cfg = ads.get_auto_daily_config()
@@ -121,11 +122,74 @@ async def _auto_daily_app_delivery_check() -> None:
         run_m = int(cfg.get("run_minute", 30))
         if (now_cn.hour, now_cn.minute) < (run_h, run_m):
             return
-        logger.info("触发每日自动跑 App 交付全部模型：目标日期=%s", ads.yesterday_cn())
+        target_d = ads.yesterday_cn()
+        rd = await asyncio.to_thread(adps.inspect_nas_readiness_sync, target_d, trigger_rescan_if_stale=True)
+        if not rd.get("ready"):
+            logger.info("App 交付每日自动推理等待 NAS 传输完成 (%s): %s", target_d, rd.get("reason"))
+            return
+        logger.info("触发每日自动跑 App 交付全部模型（NAS 已确认传完）：目标日期=%s", target_d)
         res = await ads.run_auto_daily_all_models(trigger="schedule")
         logger.info("每日自动跑 App 交付结束：status=%s summary=%s", res.get("last_status"), res.get("last_summary"))
     except Exception:  # noqa: BLE001
         logger.exception("每日自动跑 App 交付异常")
+
+
+async def _auto_daily_project_check() -> None:
+    """每 5 分钟巡检一次每日自动建项目与 AI 预标注：严格等 NAS 回传与字节校验 100% 完备后由主 API 实例执行建项与预标注流水线。"""
+    import httpx
+    from app.core.security import create_access_token
+    from app.services import auto_daily_project_service as adps
+
+    try:
+        cfg = await asyncio.to_thread(adps.get_config)
+        if not cfg.get("enabled") or cfg.get("running"):
+            return
+        now_cn = adps.cn_now()
+        eh = int(cfg.get("earliest_hour", 2))
+        em = int(cfg.get("earliest_minute", 0))
+        if (now_cn.hour, now_cn.minute) < (eh, em):
+            return
+
+        async with SessionLocal() as db:
+            admin = (
+                await db.execute(
+                    select(User)
+                    .where(User.is_active == True, User.role.in_((UserRole.super_admin, UserRole.admin)))  # noqa: E712
+                    .order_by(User.id)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+        if admin is None:
+            return
+        role_str = admin.role.value if hasattr(admin.role, "value") else str(admin.role)
+        tok = create_access_token(admin.id, role_str)
+        headers = {"Authorization": f"Bearer {tok}"}
+
+        # 优先调主 api 容器（确保前端项目页能实时看到该项目的预标注进度条），若主容器正在重启则兜底 api_b
+        triggered = False
+        async with httpx.AsyncClient(timeout=180.0) as client:
+            for base_url in ("http://api:8283", "http://api_b:8283"):
+                try:
+                    resp = await client.post(
+                        f"{base_url}/api/v1/projects/auto-daily/run",
+                        json={"trigger": "schedule"},
+                        headers=headers,
+                    )
+                    if resp.status_code == 200:
+                        data = (resp.json() or {}).get("data") or {}
+                        for r in (data.get("results") or []):
+                            if r.get("action") in ("created", "supplemented"):
+                                logger.info("每日自动建项预标注完成: %s", r.get("reason"))
+                            elif r.get("action") == "waiting_nas":
+                                logger.info("每日自动建项等待 NAS 回传: %s", r.get("reason"))
+                        triggered = True
+                        break
+                except Exception:
+                    continue
+        if not triggered:
+            await adps.run_for_dates(trigger="schedule", actor_user_id=admin.id)
+    except Exception:  # noqa: BLE001
+        logger.exception("每日自动建项目与预标注巡检异常")
 
 
 
@@ -152,11 +216,13 @@ async def main() -> None:
     scheduler.add_job(_daily_smart_clean_scan, "cron", hour=3, minute=0, id="daily_smart_clean_scan", next_run_time=datetime.now())
     # 每天凌晨 03:10（及启动后后台静默）补全无信号 CSV 缓存，不卡前台一键智能处理
     scheduler.add_job(_warm_zero_signal_cache, "cron", hour=3, minute=10, id="warm_zero_signal_cache", next_run_time=datetime.now())
-    # 每 10 分钟检查一次「每日自动跑 App 交付全部模型」开关（默认 04:30 执行前一天）
+    # 每 5 分钟巡检一次「项目页·每日等NAS传完自动建项并跑AI预标注」
+    scheduler.add_job(_auto_daily_project_check, "interval", minutes=5, id="auto_daily_project_check", next_run_time=datetime.now())
+    # 每 10 分钟检查一次「每日自动跑 App 交付全部模型」开关（默认 04:30 起等 NAS 传完后执行前一天）
     scheduler.add_job(_auto_daily_app_delivery_check, "interval", minutes=10, id="auto_daily_app_delivery")
     scheduler.add_job(_resume_interrupted_batch_once, "date", run_date=datetime.now(), id="resume_interrupted_batch")
     scheduler.start()
-    logger.info("定时任务已启动：超时回收(每2分钟) + NAS样本自动扫描(每10分钟) + 本地模型计数采集(每5分钟) + 每日智能清理检测(03:00) + 无信号CSV缓存(03:10) + App交付每日自动全模型检查(每10分钟)")
+    logger.info("定时任务已启动：超时回收(每2分钟) + NAS样本自动扫描(每10分钟) + 每日等NAS传完自动建项跑AI(每5分钟) + 本地模型计数采集(每5分钟) + 每日智能清理检测(03:00) + 无信号CSV缓存(03:10) + App交付每日自动全模型检查(每10分钟)")
     await asyncio.Event().wait()  # 常驻进程
 
 

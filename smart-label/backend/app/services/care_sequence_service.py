@@ -1201,6 +1201,11 @@ async def compute_care_analytics(
     ck = (model, gap_mode, bool(slice_checkpoints))
     now = time.time()
     dpath = _disk_cache_path(model, gap_mode, bool(slice_checkpoints))
+    cur_ep = svc.get_binding_epoch()
+    if getattr(compute_care_analytics, "_last_ep", -1) != cur_ep:
+        setattr(compute_care_analytics, "_last_ep", cur_ep)
+        with _CARE_CACHE_LOCK:
+            _CARE_ANALYTICS_CACHE.clear()
     if not force:
         with _CARE_CACHE_LOCK:
             hit = _CARE_ANALYTICS_CACHE.get(ck)
@@ -1316,6 +1321,8 @@ async def compute_care_analytics(
             for dog in (dp.get("dogs") or []):
                 d_site = str(dog.get("site") or site)
                 dn_s = str(dog.get("dog_name") or "").strip()
+                if not dn_s or svc.is_unbound_dog_name(dn_s):
+                    continue
                 if dog.get("events"):
                     scanned.add((ds, dn_s))
                 all_eps.extend(_scan_dog_day_candidates(

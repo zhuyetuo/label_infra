@@ -215,6 +215,7 @@ interface Props {
   selectedDogKey: string;
   categoryProp: string;
   engineProp: CareEngineView;
+  refreshSeq?: number;
   onSelectDog: (dogKey: string) => void;
   onChangeCategory: (cat: string) => void;
   onChangeEngine: (eng: CareEngineView) => void;
@@ -387,6 +388,7 @@ export default function CareAnalyticsPanel({
   selectedDogKey,
   categoryProp,
   engineProp,
+  refreshSeq,
   onSelectDog,
   onChangeCategory,
   onChangeEngine,
@@ -460,8 +462,8 @@ export default function CareAnalyticsPanel({
   };
 
   useEffect(() => {
-    void loadAnalytics(false);
-  }, [model]);
+    void loadAnalytics((refreshSeq ?? 0) > 0);
+  }, [model, refreshSeq]);
 
   useEffect(() => {
     if (!sandboxOpen) return;

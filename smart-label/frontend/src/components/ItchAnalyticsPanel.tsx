@@ -236,6 +236,7 @@ export default function ItchAnalyticsPanel({
   metricProp,
   barScopeProp,
   linesProp,
+  refreshSeq,
   onSelectDog,
   onSelectDate,
   onChangeMetric,
@@ -251,6 +252,7 @@ export default function ItchAnalyticsPanel({
   metricProp?: ItchMetricKey;
   barScopeProp?: "day" | "all";
   linesProp?: { self: boolean; pop: boolean; ema3: boolean };
+  refreshSeq?: number;
   onSelectDog?: (dogKey: string) => void;
   onSelectDate?: (date: string) => void;
   onChangeMetric?: (m: ItchMetricKey) => void;
@@ -456,7 +458,7 @@ export default function ItchAnalyticsPanel({
         if (alive) setLoading(false);
       });
     return () => { alive = false; };
-  }, [model]);
+  }, [model, refreshSeq]);
 
   const filteredDogs = useMemo(() => {
     const list = data?.dog_baselines ?? [];

@@ -206,6 +206,45 @@ interface ReviewsSummaryPayload {
   }>;
 }
 
+interface ImuBindingRow {
+  imu: string;
+  csv_count: number;
+  sample_count: number;
+  bound_sample_count: number;
+  mixed_samples?: boolean;
+  dog_id: number | null;
+  dog_name: string | null;
+  display_name: string;
+  unbound: boolean;
+  source: "override" | "unbound" | "samples" | "legacy_default" | "profile_default";
+  default_dog_id: number | null;
+  default_dog_name: string | null;
+}
+
+interface ImuCandidateDog {
+  id: number;
+  dog_code: string;
+  name: string;
+  imu: string;
+  site_name: string;
+  site_key: string;
+}
+
+interface DayImuBindingsResp {
+  date: string;
+  site: string;
+  items: ImuBindingRow[];
+  dogs: ImuCandidateDog[];
+}
+
+interface ImuBindingUpdateResp {
+  bindings: DayImuBindingsResp;
+  updated_samples: number;
+  migrated_reviews: number;
+  resolved_dog_name: string;
+  delivery: DeliveryPayload | null;
+}
+
 const NOT_SCRATCH_QUICK_TAGS = [
   "走路/小跑",
   "舔毛/啃咬自身",
@@ -1438,6 +1477,299 @@ export default function AppDelivery() {
   const userRole = useAuthStore((s) => s.userInfo?.role);
   const isSuper = userRole === "super_admin";
   const canCalibrateCam = userRole === "admin" || userRole === "super_admin";
+  const [analyticsRefreshSeq, setAnalyticsRefreshSeq] = useState<number>(0);
+  const [imuBindMap, setImuBindMap] = useState<Record<string, DayImuBindingsResp>>({});
+  const [imuBindLoadingKey, setImuBindLoadingKey] = useState<string>("");
+  const [imuBindSavingKey, setImuBindSavingKey] = useState<string>("");
+
+  const fetchDayImuBindings = async (dt: string, st: string) => {
+    if (!dt || !st || st === "__all") return;
+    const ck = `${dt}|${st}`;
+    setImuBindLoadingKey(ck);
+    try {
+      const res = await request.get<never, DayImuBindingsResp>("/app-delivery/imu-bindings", {
+        params: { date: dt, site: st },
+        silent: true,
+      } as never);
+      if (res?.items) {
+        setImuBindMap((prev) => ({ ...prev, [ck]: res }));
+      }
+    } catch (e) {
+      message.error(`读取当日项圈关联失败：${errMsg(e)}`);
+    } finally {
+      setImuBindLoadingKey((cur) => (cur === ck ? "" : cur));
+    }
+  };
+
+  const applyImuBinding = async (
+    dt: string,
+    st: string,
+    imu: string,
+    dogId: number | null,
+    resetDefault = false,
+  ) => {
+    if (!dt || !st || !imu) return;
+    const saveKey = `${dt}|${st}|${imu.toUpperCase()}`;
+    setImuBindSavingKey(saveKey);
+    const hide = message.loading(`正在同步 ${dt} ${imu} 关联并重算当日数据...`, 0);
+    try {
+      const res = await request.post<never, ImuBindingUpdateResp>(
+        "/app-delivery/imu-bindings",
+        {
+          date: dt,
+          site: st,
+          imu,
+          dog_id: dogId,
+          reset_default: resetDefault,
+          regenerate: true,
+          model: edgeModel,
+          gap_mode: gapMode,
+          slice_checkpoints: sliceCkpt,
+        },
+        { timeout: 180_000 },
+      );
+      if (res?.bindings) {
+        setImuBindMap((prev) => ({ ...prev, [`${dt}|${st}`]: res.bindings }));
+      }
+      locCacheRef.current.clear();
+      setCmpProdDog({});
+
+      if (res?.delivery) {
+        const newSiteDogs = (res.delivery.dogs || []).map((d) => ({ ...d, site: st }));
+        setData((prev) => {
+          if (!prev || prev.date !== dt) {
+            return { ...res.delivery!, site: st, dogs: newSiteDogs };
+          }
+          const otherSiteDogs = prev.dogs.filter((d) => (d.site || prev.site) !== st);
+          const mergedDogs = [...otherSiteDogs, ...newSiteDogs].sort((a, b) =>
+            compareBySiteAndImu(a.site, a.source_imus, a.dog_name, b.site, b.source_imus, b.dog_name),
+          );
+          return { ...prev, dogs: mergedDogs };
+        });
+
+        // 若视频复核弹窗正打开在同一天同一场地，无缝更新当前弹窗归属狗名与事件列表，不打断视频观看
+        const imuU = imu.toUpperCase();
+        setVidModal((old) => {
+          if (!old.open || !old.dog || !old.ev) return old;
+          const oldDt = old.ev.start_time?.slice(0, 10) || data?.date || "";
+          const oldSt = old.dog.site || data?.site || "";
+          if (oldDt !== dt || oldSt !== st) return old;
+          const curEvImu = (old.ev.source_imu || old.info?.imu || "").toUpperCase();
+          const nextDog =
+            curEvImu === imuU
+              ? newSiteDogs.find((d) => d.dog_name === res.resolved_dog_name) ??
+                newSiteDogs.find((d) => d.source_imus.some((x) => x.toUpperCase() === imuU))
+              : newSiteDogs.find((d) => d.dog_name === old.dog?.dog_name) ??
+                newSiteDogs.find((d) => d.source_imus.some((x) => x.toUpperCase() === curEvImu));
+          if (!nextDog) return old;
+          const oldEv = old.ev;
+          const nextEv =
+            nextDog.events.find((e) => e.class_id === oldEv.class_id && Math.abs(e.start_ts - oldEv.start_ts) <= 2) ??
+            nextDog.events.find((e) => Math.abs(e.start_ts - oldEv.start_ts) <= 5) ??
+            oldEv;
+          const wasSingleCls = old.list.length > 0 && old.list.every((e) => e.class_id === oldEv.class_id);
+          const nextList = wasSingleCls
+            ? nextDog.events.filter((e) => e.class_id === nextEv.class_id)
+            : nextDog.events;
+          const effList = nextList.length > 0 ? nextList : [nextEv];
+          const nextIdx = effList.findIndex((e) => e.seq === nextEv.seq && e.start_ts === nextEv.start_ts);
+          return {
+            ...old,
+            dog: nextDog,
+            ev: nextEv,
+            list: effList,
+            idx: nextIdx >= 0 ? nextIdx : 0,
+          };
+        });
+
+        const targetDogKey = `${st}::${res.resolved_dog_name}`;
+        if (newSiteDogs.some((d) => `${st}::${d.dog_name}` === targetDogKey)) {
+          setActiveDog(targetDogKey);
+        }
+      }
+
+      const smpTip = res.updated_samples > 0 ? `，同步更新样本列表 ${res.updated_samples} 个样本` : "";
+      if (resetDefault) {
+        message.success(`已恢复 ${dt} ${imu.toUpperCase()} 默认关联 → ${res.resolved_dog_name}${smpTip}`);
+      } else if (dogId == null) {
+        message.success(`已解除 ${dt} ${imu.toUpperCase()} 的狗狗关联（设为 ${res.resolved_dog_name}${smpTip}）`);
+      } else {
+        message.success(`已将 ${dt} ${imu.toUpperCase()} 关联到 ${res.resolved_dog_name}${smpTip}`);
+      }
+      void loadDays(false);
+      void loadDateReviews(dt);
+      void loadReviewsSummary(edgeModel, gapMode, sliceCkpt);
+      setAnalyticsRefreshSeq((s) => s + 1);
+    } catch (e) {
+      message.error(`调整项圈关联失败：${errMsg(e)}`);
+    } finally {
+      hide();
+      setImuBindSavingKey("");
+    }
+  };
+
+  const renderImuBindingPopover = (
+    dt: string,
+    st: string,
+    highlightImu: string | undefined,
+    triggerNode: ReactNode,
+  ) => {
+    if (!dt || !st || st === "__all") return <>{triggerNode}</>;
+    const ck = `${dt}|${st}`;
+    const info = imuBindMap[ck];
+    const isLoading = imuBindLoadingKey === ck && !info;
+    const hlUpper = (highlightImu || "").trim().toUpperCase();
+    const dogOpts = (info?.dogs ?? []).map((dg) => {
+      const sameSite = dg.site_key === st;
+      const siteTag = SITE_SHORT[dg.site_key] || dg.site_name || "";
+      return {
+        value: dg.id,
+        label: `${dg.dog_code || dg.id} (${dg.name})${siteTag ? ` · ${siteTag}${sameSite ? "" : " [跨场]"}` : ""}`,
+      };
+    });
+    const srcLabelMap: Record<ImuBindingRow["source"], { text: string; color: string }> = {
+      override: { text: "手动关联", color: "blue" },
+      samples: { text: "样本已关联", color: "blue" },
+      legacy_default: { text: "早期4圈默认", color: "cyan" },
+      profile_default: { text: "档案默认", color: "default" },
+      unbound: { text: "未关联", color: "warning" },
+    };
+
+    return (
+      <Popover
+        trigger="click"
+        placement="bottomLeft"
+        onOpenChange={(vis) => {
+          if (vis) void fetchDayImuBindings(dt, st);
+        }}
+        content={
+          <div style={{ width: 510, maxWidth: "90vw" }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+              <Space size={6}>
+                <SitePill site={st} />
+                <Text strong style={{ fontSize: 13 }}>
+                  {dt} · {SITE_LABEL[st] || st} 项圈↔狗狗关联
+                </Text>
+              </Space>
+              <Button
+                size="small"
+                type="text"
+                icon={<ReloadOutlined />}
+                loading={imuBindLoadingKey === ck}
+                onClick={() => void fetchDayImuBindings(dt, st)}
+              />
+            </div>
+            <div style={{ fontSize: 11.5, color: token.colorTextSecondary, marginBottom: 8 }}>
+              修改或解除后自动同步至「样本」列表，并立即重算当日交付、瘙痒分析与日常护理数据。
+            </div>
+            {isLoading ? (
+              <div style={{ padding: "18px 0", textAlign: "center" }}>
+                <Spin size="small" tip="读取当日项圈关联..." />
+              </div>
+            ) : !info || info.items.length === 0 ? (
+              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="未扫描到当日项圈数据" />
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 340, overflowY: "auto" }}>
+                {info.items.map((it) => {
+                  const isHl = hlUpper && it.imu.toUpperCase() === hlUpper;
+                  const rowSaving = imuBindSavingKey === `${dt}|${st}|${it.imu.toUpperCase()}`;
+                  const anySaving = Boolean(imuBindSavingKey);
+                  const sm = srcLabelMap[it.source] || srcLabelMap.profile_default;
+                  return (
+                    <div
+                      key={it.imu}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 6,
+                        padding: "5px 8px",
+                        borderRadius: 6,
+                        background: isHl ? "rgba(250, 173, 20, 0.14)" : token.colorFillQuaternary,
+                        border: isHl ? "1.5px solid #faad14" : `1px solid ${token.colorBorderSecondary}`,
+                      }}
+                    >
+                      <Space size={6} wrap style={{ minWidth: 0 }}>
+                        <ImuTag imu={it.imu} />
+                        <Text type="secondary" style={{ fontSize: 11.5 }}>
+                          {it.sample_count > 0 ? `${it.sample_count}样本` : `${it.csv_count}文件`}
+                        </Text>
+                        {it.unbound ? (
+                          <Tag color="warning" style={{ margin: 0, borderStyle: "dashed" }}>
+                            未关联
+                          </Tag>
+                        ) : (
+                          <Tag color={sm.color} style={{ margin: 0 }}>
+                            {it.dog_id ? `${it.dog_id} (${it.dog_name})` : it.dog_name}
+                            {it.source === "profile_default" || it.source === "legacy_default" ? ` · ${sm.text}` : ""}
+                          </Tag>
+                        )}
+                        {isHl && (
+                          <Tag color="gold" style={{ margin: 0, fontSize: 10.5, lineHeight: "16px", padding: "0 4px" }}>
+                            当前
+                          </Tag>
+                        )}
+                      </Space>
+                      {canCalibrateCam ? (
+                        <Space size={4} style={{ flex: "none" }}>
+                          {!it.unbound && (
+                            <Button
+                              size="small"
+                              type="link"
+                              danger
+                              loading={rowSaving}
+                              disabled={anySaving && !rowSaving}
+                              style={{ padding: "0 4px", fontSize: 12 }}
+                              onClick={() => void applyImuBinding(dt, st, it.imu, null, false)}
+                            >
+                              解除
+                            </Button>
+                          )}
+                          <Select
+                            size="small"
+                            style={{ width: 168 }}
+                            placeholder={`整组关联到...`}
+                            value={null}
+                            options={dogOpts}
+                            showSearch
+                            optionFilterProp="label"
+                            disabled={anySaving}
+                            getPopupContainer={(n) => n.parentElement || document.body}
+                            onChange={(val) => {
+                              if (val != null) void applyImuBinding(dt, st, it.imu, Number(val), false);
+                            }}
+                          />
+                          {(it.source === "override" || it.source === "unbound") && it.default_dog_name && (
+                            <Tooltip title={`恢复默认归属：${it.default_dog_name}`}>
+                              <Button
+                                size="small"
+                                type="link"
+                                disabled={anySaving}
+                                style={{ padding: "0 2px", fontSize: 11 }}
+                                onClick={() => void applyImuBinding(dt, st, it.imu, null, true)}
+                              >
+                                默认
+                              </Button>
+                            </Tooltip>
+                          )}
+                        </Space>
+                      ) : (
+                        <Text type="secondary" style={{ fontSize: 11 }}>仅管理员可改</Text>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        }
+      >
+        <span style={{ display: "inline-flex", alignItems: "center", cursor: "pointer" }} onClick={(e) => e.stopPropagation()}>
+          {triggerNode}
+        </span>
+      </Popover>
+    );
+  };
   type CamCalPreview = { raw_cam: string; filename: string; video_url: string; offset_s: number; event_offset_s: number; end_offset_s: number; health?: { verdict: string; dark_frames?: number; sampled?: number } | null };
   const [camCal, setCamCal] = useState<{ open: boolean; saving: boolean; loading: boolean; sessionKey: string; groupCams: number[]; mapping: Record<string, number>; previews: CamCalPreview[] }>({
     open: false, saving: false, loading: false, sessionKey: "", groupCams: [], mapping: {}, previews: [],
@@ -3835,6 +4167,7 @@ export default function AppDelivery() {
                 selectedDogKey={activeDog}
                 categoryProp={careCategory}
                 engineProp={careEngine}
+                refreshSeq={analyticsRefreshSeq}
                 onSelectDog={(dk) => setActiveDog(dk)}
                 onChangeCategory={(c) => setCareCategory(c)}
                 onChangeEngine={(eg) => setCareEngine(eg)}
@@ -3862,6 +4195,7 @@ export default function AppDelivery() {
                 metricProp={itchMetric}
                 barScopeProp={itchBarScope}
                 linesProp={itchLines}
+                refreshSeq={analyticsRefreshSeq}
                 onSelectDog={(dk) => setActiveDog(dk)}
                 onSelectDate={(dt) => { setSelectedDate(dt); if (dt) setActiveMonth(dt.slice(0, 7)); }}
                 onChangeMetric={(m) => setItchMetric(m)}
@@ -4494,6 +4828,16 @@ export default function AppDelivery() {
                         覆盖 {dog.coverage.raw_coverage_pct}% ⓘ
                       </Text>
                     </Tooltip>
+                    {renderImuBindingPopover(
+                      data.date,
+                      dog.site || data.site || "",
+                      dog.source_imus[0],
+                      <Tooltip title="查看或调整当日该场地各 IMU 项圈与狗狗的关联关系（与样本页双向同步）">
+                        <Button size="small" style={{ fontSize: 11.5, height: 22, padding: "0 7px" }}>
+                          🐕 项圈关联 ({dog.source_imus.join("+")}) ▾
+                        </Button>
+                      </Tooltip>,
+                    )}
                     {imuView !== "" && (
                       <Tag color="blue" closable onClose={() => setImuViewMap((o) => ({ ...o, [dKey]: "" }))} style={{ margin: 0 }}>
                         视角：{imuView === CMP_VIEW ? "双项圈对比" : `只看 ${imuView}`}
@@ -5002,7 +5346,24 @@ export default function AppDelivery() {
                         ),
                       },
                       { title: "置信度", dataIndex: "confidence", width: 72, render: (v: number, r) => (r.class_id === NODATA_CLS ? "—" : `${v}%`) },
-                      { title: "来源", dataIndex: "source_imu", width: 92, render: (v: string, r) => r.interpolated ? <Tag color="orange">断档桥接</Tag> : <ImuTag imu={v} /> },
+                      {
+                        title: "来源",
+                        dataIndex: "source_imu",
+                        width: 102,
+                        render: (v: string, r) =>
+                          r.interpolated ? (
+                            <Tag color="orange">断档桥接</Tag>
+                          ) : (
+                            renderImuBindingPopover(
+                              data.date,
+                              dog.site || data.site || "",
+                              v,
+                              <Tooltip title="点击查看或调整该项圈当日关联的狗狗">
+                                <span><ImuTag imu={v} interactive /></span>
+                              </Tooltip>,
+                            )
+                          ),
+                      },
                       {
                         title: "人工复核 / 解释说明", key: "rev", width: 260,
                         render: (_: unknown, r) => {
@@ -5534,6 +5895,27 @@ export default function AppDelivery() {
               >
                 🔗 复制片段链接
               </Button>
+              {(() => {
+                const modalDt = vidModal.ev!.start_time?.slice(0, 10) || curDay?.date || data?.date || "";
+                const modalSt = vidModal.dog!.site || data?.site || "";
+                const modalImu = vidModal.ev!.source_imu || vidModal.info?.imu || vidModal.dog!.source_imus?.[0] || "";
+                const isUnbound = vidModal.dog!.dog_name.startsWith("未关联");
+                return renderImuBindingPopover(
+                  modalDt,
+                  modalSt,
+                  modalImu,
+                  <Tooltip title="发现未关联或关联错了？点此顺手调整当日该项圈关联的狗狗（与样本列表页实时同步）">
+                    <Button
+                      size="small"
+                      type={isUnbound ? "primary" : "default"}
+                      danger={isUnbound}
+                      style={{ fontSize: 11, height: 22, padding: "0 8px" }}
+                    >
+                      🐕 {modalImu ? `${modalImu} → ${vidModal.dog!.dog_name}` : "项圈关联"} ▾
+                    </Button>
+                  </Tooltip>,
+                );
+              })()}
               {isSuper && (() => {
                 const stSite = vidModal.dog!.site || data?.site || "";
                 const hit = findHiddenMatch(curDay?.date || data?.date || "", stSite, vidModal.ev!.start_ts, vidModal.ev!.duration_s);
@@ -5968,11 +6350,22 @@ export default function AppDelivery() {
               const we = triCtx
                 ? Math.min(triCtx.winEndTs, clipMaxEndTs, ws + 1800)
                 : Math.min(ws + vidModal.ev.duration_s, clipMaxEndTs, ws + 1800);
+              const waveDt = vidModal.ev.start_time?.slice(0, 10) || data?.date || "";
+              const waveSt = vidModal.dog?.site || data?.site || "";
+              const waveImu = vidModal.ev.source_imu || curCam.imu;
               return (
                 <DeliveryImuWave
-                  date={vidModal.ev.start_time?.slice(0, 10) || data?.date || ""}
-                  site={vidModal.dog?.site || data?.site || ""}
-                  imu={vidModal.ev.source_imu || curCam.imu}
+                  date={waveDt}
+                  site={waveSt}
+                  imu={waveImu}
+                  imuNode={renderImuBindingPopover(
+                    waveDt,
+                    waveSt,
+                    waveImu,
+                    <Tooltip title="点击顺手调整该项圈当日关联的狗狗（同步更新样本列表并重算）">
+                      <span><ImuTag imu={waveImu} interactive /></span>
+                    </Tooltip>,
+                  )}
                   winStartTs={ws}
                   winEndTs={we}
                   evStartTs={vidModal.ev.start_ts}
